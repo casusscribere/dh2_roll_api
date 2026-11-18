@@ -440,8 +440,15 @@ test('parser: the `declare …` namespace covers every record-producing verb', (
         type: 'Action', action: 'emit', name: 'Boom', text: 'it went off',
     });
     assert.equal(acts('declare event "Boom"').text, null);
+    // ship_build (RT voidships): findings and modifier-list entries
+    const f = acts('declare finding "slot" "Prow only." value component.location expected "prow"');
+    assert.deepEqual([f.action, f.kind, f.message.value, f.value.name, f.expected.value], ['declare_finding', 'slot', 'Prow only.', 'location', 'prow']);
+    assert.equal(acts('declare finding "x", "m"').value, null);
+    const m = acts('declare modifier "Detection" 5 core "detection" set 2 text "+5 Detection."');
+    assert.deepEqual([m.action, m.target, m.value.value, m.core, m.set.value, m.text], ['declare_modifier', 'Detection', 5, 'detection', 2, '+5 Detection.']);
+    assert.equal(acts('declare modifier "BS", 10').core, null);
     throwsDsl(() => parse('quality "X" {\n  on ON_HIT\n  then declare victory\n}'), {
-        message: /^Expected 'test', 'status', 'table_roll', 'armour_damage', 'damage', 'smoke', 'scatter_hit' or 'event' after declare$/,
+        message: /^Expected 'test', 'status', 'table_roll', 'armour_damage', 'damage', 'smoke', 'scatter_hit', 'finding', 'modifier' or 'event' after declare$/,
         line: 3, col: 16,
     });
 });
@@ -987,7 +994,7 @@ test('compiler: valuedNames finds level/severity accessors anywhere in the tree'
 // =============================================================================
 
 /** typeof for each declared vocabulary type. */
-const TYPEOF = { bool: 'boolean', number: 'number', string: 'string' };
+const TYPEOF = { bool: 'boolean', number: 'number', string: 'string', list: 'object' };   // list: an array (extras_named)
 
 /**
  * Five contexts chosen to drive BOTH sides of every `??` / `||` fallback in the
@@ -1266,7 +1273,7 @@ test('vocabulary: the derived doc lists mirror the definitions exactly', () => {
     assert.deepEqual(FLAG_DOCS.map((f) => f.name), Object.keys(FLAG_DEFS));
     assert.deepEqual(FACT_DOCS.map((d) => d.name), FACT_DEFS.filter((d) => d.scopes.attacker).map((d) => d.name));
     assert.deepEqual(FUNCTION_DOCS.map((d) => d.name), FUNCTION_DEFS.filter((d) => d.scopes.attacker).map((d) => d.name));
-    assert.deepEqual(SCOPED_ONLY_DOCS.map((d) => d.name).sort(), ['armour', 'has_hull', 'has_variable', 'house_rules', 'hull_class', 'present', 'quality', 'unnatural_toughness', 'variable', 'working']);
+    assert.deepEqual(SCOPED_ONLY_DOCS.map((d) => d.name).sort(), ['armour', 'capacity_printed', 'category', 'first_only', 'has_capacity', 'has_hull', 'has_variable', 'house_rules', 'hull_class', 'hull_name', 'hull_record', 'in_weapon_slot', 'is_hull', 'present', 'quality', 'unnatural_toughness', 'variable', 'working']);
     for (const d of SCOPED_ONLY_DOCS) {
         assert.ok(!d.scopes.includes('attacker'), `${d.name} is listed as scope-only but has an attacker getter`);
     }

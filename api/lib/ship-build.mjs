@@ -9,6 +9,11 @@
  *     parts: [{ name, refs: ["text:…", …], working, quality, variable, location }],
  *     situations: ["…"],        // conditional effects in force (situation("…"))
  *     houseRules: bool,         // ship.house_rules (DERIVED rules gate on it)
+ *     // optional, for the modifier list, the checks and the totals:
+ *     source, category, hull: { …, name, label, capacity: {prow: n, …} | null, capacityPrinted },
+ *     modifierSources: [{ name, refs, kind: "component" | "card" | "printed" | "other", fromComponent, firstOnly, text }],
+ *     extras: [{ name, kind }],                     // upgrades / histories / complications (extras_count, extras_named)
+ *     loadout: [{ space, power, powerGenerated, drawsPower, option, isHull }], powerTotal, powerTotalPrinted, spaceTotal,
  *   }
  *
  * Order: BASE (once; base values every vessel has) → COMPONENTS (once per part, running only the rules whose
@@ -19,20 +24,25 @@
  */
 import { CHECKPOINTS, runCheckpoint } from './pipeline.mjs';
 import { RollContext } from './context.mjs';
+import { policyFor } from './policies.mjs';
 
 const BASE_STATS = ['speed', 'manoeuvrability', 'detection', 'armour', 'turrets', 'integrity'];
 
 /** Index a registry's COMPONENTS effects by their `meta { ref }` (bound) — unbound ones run for every part. */
 export function indexShipRules(registry) {
-    const bound = new Map();
-    const unbound = [];
-    for (const e of registry.at(CHECKPOINTS.SHIP_COMPONENTS)) {
-        if (e.ref) {
-            if (!bound.has(e.ref)) bound.set(e.ref, []);
-            bound.get(e.ref).push(e);
-        } else unbound.push(e);
-    }
-    return { bound, unbound };
+    const one = (checkpoint) => {
+        const bound = new Map();
+        const unbound = [];
+        for (const e of registry.at(checkpoint)) {
+            if (e.ref) {
+                if (!bound.has(e.ref)) bound.set(e.ref, []);
+                bound.get(e.ref).push(e);
+            } else unbound.push(e);
+        }
+        return { bound, unbound };
+    };
+    const c = one(CHECKPOINTS.SHIP_COMPONENTS);
+    return { bound: c.bound, unbound: c.unbound, modifiers: one(CHECKPOINTS.SHIP_MODIFIERS), validate: one(CHECKPOINTS.SHIP_VALIDATE) };
 }
 
 function runEffects(effects, ctx) {
@@ -53,17 +63,85 @@ function fold(base, contributions, onlyWorking) {
     return s;
 }
 
+/** The modifier list: each source's rules declare entries; a whole-text source (firstOnly) is one entry. */
+export function shipModifiers(registry, ship, { index = null, system = 'rt1' } = {}) {
+    const idx = (index ?? indexShipRules(registry)).modifiers;
+    const policy = policyFor(system).ship;
+    const list = [];
+    for (const src of ship.modifierSources ?? []) {
+        const ctx = new RollContext({ ship, system, part: src, declaredModifiers: [] });
+        runEffects(idx.unbound, ctx);
+        for (const ref of src.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
+        const items = ctx.declaredModifiers;
+        const entry = (text, its) => ({ text, parsed: its.map((x) => ({ stat: x.target, delta: x.delta, core: x.core, ...(x.set !== null ? { set: x.set } : {}) })),
+            source: src.name, kind: src.kind, fromComponent: !!src.fromComponent });
+        if (src.firstOnly) list.push(entry(src.text ?? null, items));
+        else {
+            for (const x of items) {                              // consecutive items of one sentence form one entry
+                const last = list[list.length - 1];
+                if (last && last._src === src && last.text === x.text) last.parsed.push(entry(null, [x]).parsed[0]);
+                else list.push(Object.assign(entry(x.text, [x]), { _src: src }));
+            }
+        }
+    }
+    const tally = {};
+    const powerAdjustments = [];
+    for (const m of list) {
+        const src = m._src ?? m;
+        for (const p of m.parsed) {
+            if (policy && policy.countsInTally(ship, src) && p.core && p.set === undefined) tally[p.core] = (tally[p.core] ?? 0) + p.delta;
+            if (policy && policy.adjustsPower(src, { target: p.stat })) powerAdjustments.push({ source: String(m.source).split(': ').slice(1).join(': ') || m.source, delta: p.delta, text: m.text });
+        }
+        delete m._src;
+    }
+    return { modifiers: list, tally, powerAdjustments };
+}
+
+/** The checks (ship_build.VALIDATE): bound rules per part, then the ship-level rules once -> findings. */
+export function shipFindings(registry, ship, { index = null, system = 'rt1' } = {}) {
+    const idx = (index ?? indexShipRules(registry)).validate;
+    const ctx = new RollContext({ ship, system, part: null, findings: [] });
+    (ship.parts ?? []).forEach((part, i) => {
+        ctx.part = { ...part, index: part.index ?? i };
+        for (const ref of part.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
+    });
+    ctx.part = null;
+    runEffects(idx.unbound, ctx);
+    return ctx.findings;
+}
+
+/** Space and Power: sums over the loadout (engine mechanism; the rules' Power adjustments come from shipModifiers). */
+export function shipTotals(ship, powerAdjustments = []) {
+    let usedS = 0, usedP = 0, gen = 0, unknown = 0, idle = 0;
+    for (const c of ship.loadout ?? []) {
+        if (c.isHull || c.option) continue;                  // an unchosen option costs nothing
+        if (c.powerGenerated != null) gen += c.powerGenerated;
+        else if (c.power != null) usedP += c.power;
+        if (c.space != null) usedS += c.space;
+        if (c.space == null && c.power == null && c.powerGenerated == null) unknown += 1;
+        if (c.drawsPower === false && c.power != null) idle += c.power;
+    }
+    let total = ship.powerTotal != null ? ship.powerTotal : (gen || ship.powerTotalPrinted) ?? null;
+    if (total != null && powerAdjustments.length) total += powerAdjustments.reduce((a, x) => a + x.delta, 0);
+    return {
+        space_used: usedS, power_used: usedP, power_total: total,
+        space_remaining: ship.spaceTotal != null ? ship.spaceTotal - usedS : null,
+        power_remaining: total != null ? total - usedP : null,
+        components_without_values: unknown, power_idle: idle,
+    };
+}
+
 /**
  * -> { base, nominal, current, contributions, log }. `index` (from indexShipRules) may be passed in to reuse it
  * across ships.
  */
-export function buildShip(registry, ship, { index = null } = {}) {
+export function buildShip(registry, ship, { index = null, system = 'rt1' } = {}) {
     const idx = index ?? indexShipRules(registry);
     const stats = ship.hull?.stats ?? null;
     const base = { shields: null, morale: null, population: null };
     for (const k of BASE_STATS) base[k] = stats && typeof stats[k] === 'number' ? stats[k] : null;
 
-    const ctx = new RollContext({ ship, shipStats: base, shipContributions: [], shipFolded: false, part: null });
+    const ctx = new RollContext({ ship, system, shipStats: base, shipContributions: [], shipFolded: false, part: null });
     runCheckpoint(registry, CHECKPOINTS.SHIP_BASE, ctx);      // e.g. Morale and Crew Population start at 100
     // BASE contributions with no part are the base itself
     for (const c of ctx.shipContributions.splice(0)) {
@@ -78,15 +156,19 @@ export function buildShip(registry, ship, { index = null } = {}) {
     ctx.part = null;
     const contributions = ctx.shipContributions;
     const derived = (line) => {
-        const d = new RollContext({ ship, shipStats: { ...line }, shipContributions: [], shipFolded: true, part: null });
+        const d = new RollContext({ ship, system, shipStats: { ...line }, shipContributions: [], shipFolded: true, part: null });
         runCheckpoint(registry, CHECKPOINTS.SHIP_DERIVED, d);
         return d.shipStats;
     };
-    return {
+    const out = {
         base,
         nominal: derived(fold(base, contributions, false)),
         current: derived(fold(base, contributions, true)),
         contributions,
         log: ctx.log,
     };
+    if (ship.modifierSources) Object.assign(out, shipModifiers(registry, ship, { index: idx, system }));
+    if (ship.loadout) out.totals = shipTotals(ship, out.powerAdjustments ?? []);
+    out.findings = shipFindings(registry, ship, { index: idx, system });
+    return out;
 }

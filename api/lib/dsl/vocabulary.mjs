@@ -140,6 +140,8 @@ export const FACT_DEFS = [
         attacker: (c) => !!c.combat?.firingOffhand || hasNamed(c.configs ?? c.firingModes, 'DualWield (off-hand)') } },
     { name: 'firing_both', type: 'bool', summary: 'Firing both weapons this turn (set via combat.firingBoth).', scopes: {
         attacker: (c) => !!c.combat?.firingBoth } },
+    { name: 'system', type: 'string', summary: 'The rule system in force ("dh2", "rt1"): the policy object the request selected (POLICIES, lib/policies.mjs). Gate behaviour that differs between lines on it.', scopes: {
+        attacker: (c) => String(c.system ?? 'dh2') } },
     // --- ship_build pipeline (RT voidships): the part being read and the ship --
     { name: 'working', type: 'bool', summary: 'ship_build.COMPONENTS: the part is working (not damaged, destroyed, unpowered, depressurised or disabled). Stat effects need NOT gate on it: the engine counts a broken part\'s contributions in the nominal line and leaves them out of the current one. Use it for effects that exist only while broken (or only while working, in both lines). Scope: component.', scopes: {
         component: (c) => c.part?.working !== false } },
@@ -153,6 +155,22 @@ export const FACT_DEFS = [
         ship: (c) => !!c.ship?.houseRules } },
     { name: 'has_hull', type: 'bool', summary: 'ship_build: the ship has a hull with a stat block (else hull stats are unknown and stay blank). Scope: ship.', scopes: {
         ship: (c) => !!c.ship?.hull?.stats } },
+    { name: 'first_only', type: 'bool', summary: 'ship_build.MODIFIERS: this source keeps only the first modifier its text gives (a card ability, a printed modifier line). Scope: component.', scopes: {
+        component: (c) => !!c.part?.firstOnly } },
+    { name: 'is_hull', type: 'bool', summary: 'ship_build: the part is the hull itself. Scope: component.', scopes: {
+        component: (c) => !!c.part?.isHull } },
+    { name: 'in_weapon_slot', type: 'bool', summary: 'ship_build: the part is fitted in a weapon slot (prow, dorsal, port, starboard, keel, aft). Scope: component.', scopes: {
+        component: (c) => ['prow', 'dorsal', 'port', 'starboard', 'keel', 'aft'].includes(c.part?.location) } },
+    { name: 'category', type: 'string', summary: 'ship_build: the hull class letter — T, R, F, LC, C, BC, GC, or U (unknown). Scope: ship.', scopes: {
+        ship: (c) => String(c.ship?.category ?? 'U') } },
+    { name: 'hull_name', type: 'string', summary: 'ship_build: the ship\'s hull as it names it ("Sword-class Frigate"); "" if none. Scope: ship.', scopes: {
+        ship: (c) => String(c.ship?.hull?.label ?? '') } },
+    { name: 'hull_record', type: 'string', summary: 'ship_build: the hull record\'s name; "" if none. Scope: ship.', scopes: {
+        ship: (c) => String(c.ship?.hull?.name ?? '') } },
+    { name: 'has_capacity', type: 'bool', summary: 'ship_build: the hull record prints a Weapon Capacity. Scope: ship.', scopes: {
+        ship: (c) => !!c.ship?.hull?.capacity } },
+    { name: 'capacity_printed', type: 'string', summary: 'ship_build: the hull\'s Weapon Capacity as printed ("Prow 1, Port 1, Starboard 1"). Scope: ship.', scopes: {
+        ship: (c) => String(c.ship?.hull?.capacityPrinted ?? '') } },
     { name: 'hull_class', type: 'string', summary: 'ship_build: the hull class ("transport", "raider", "frigate", "light_cruiser", "cruiser", …; "" if unknown). Scope: ship.', scopes: {
         ship: (c) => String(c.ship?.hull?.hullClass ?? '') } },
 ];
@@ -254,6 +272,20 @@ const FUNCTION_DEFS_RAW = [
         attacker: (c, [n]) => num(c.shipStats?.[String(n)]) } },
     { name: 'has_stat', params: [str('Name')], returns: 'bool', summary: 'ship_build: the ship stat has a value (a hull without a stat block leaves Speed, Armour, … unknown; Void Shields are known only once a component provides them).', scopes: {
         attacker: (c, [n]) => c.shipStats?.[String(n)] !== null && c.shipStats?.[String(n)] !== undefined } },
+    { name: 'weapons_at', params: [str('Location')], returns: 'number', summary: 'ship_build: how many parts (not the hull) are fitted at that weapon location.', scopes: {
+        attacker: (c, [l]) => (c.ship?.parts ?? []).filter((p) => !p.isHull && p.location === String(l)).length } },
+    { name: 'capacity_at', params: [str('Location')], returns: 'number', summary: 'ship_build: the hull\'s Weapon Capacity at that location (0 if none).', scopes: {
+        attacker: (c, [l]) => num(c.ship?.hull?.capacity?.[String(l)]) } },
+    { name: 'has_role', params: [str('Role')], returns: 'bool', summary: 'ship_build: some part fills that essential role ("Plasma Drive", "Void Shields", …; the part\'s `role`).', scopes: {
+        attacker: (c, [r]) => (c.ship?.parts ?? []).some((p) => p.role === String(r)) } },
+    { name: 'extras_count', params: [str('Kind')], returns: 'number', summary: 'ship_build: how many of the ship\'s extras (upgrades, histories, complications) are of that kind.', scopes: {
+        attacker: (c, [k]) => (c.ship?.extras ?? []).filter((x) => x.kind === String(k)).length } },
+    { name: 'extras_named', params: [str('Kind')], returns: 'list', summary: 'ship_build: the names of the ship\'s extras of that kind (a list; join() makes it text).', scopes: {
+        attacker: (c, [k]) => (c.ship?.extras ?? []).filter((x) => x.kind === String(k)).map((x) => x.name) } },
+    { name: 'join', params: [val('list'), str('Separator')], returns: 'string', summary: 'The items of a list as text, e.g. join(extras_named("past_history"), ", ").', scopes: {
+        attacker: (c, [l, sep]) => (Array.isArray(l) ? l : []).join(String(sep)) } },
+    { name: 'hull_name_has', params: [str('Text')], returns: 'bool', summary: 'ship_build: the ship\'s hull name contains the text (case-blind) — "Valid hulls: Sword-class only".', scopes: {
+        attacker: (c, [t]) => String(c.ship?.hull?.label ?? '').toLowerCase().includes(String(t).toLowerCase()) } },
     { name: 'situation', params: [str('Text')], returns: 'bool', summary: 'ship_build: the named situation is in force for this stat line (from ship.situations). Conditional effects ("+10 Detection while in orbit") are gated on it, so they count only when the GM says so.', scopes: {
         attacker: (c, [n]) => (c.ship?.situations ?? []).includes(String(n)) } },
 ];

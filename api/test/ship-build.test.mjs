@@ -96,3 +96,87 @@ test('DERIVED rules act on the folded line (house rules)', () => {
 test('ship stat slots refuse to run outside ship_build', () => {
     assert.throws(() => compile('component "X" { on MODIFIERS then set armour += 1 }')[0].apply({}), /ship_build/);
 });
+
+// --- modifier list, totals, checks, policy -----------------------------------------------------------------------
+import { shipModifiers, shipTotals, shipFindings } from '../lib/ship-build.mjs';
+import { POLICIES, policyFor } from '../lib/policies.mjs';
+
+const MORE = `
+component "Gunnery deck" {
+  meta { ref "gun" }
+  on ship_build.MODIFIERS
+  when not component.first_only then declare modifier "Ballistic Skill Tests" 10 text "+10 BS."; declare modifier "Detection" 5 core "detection" text "+5 Detection."
+  when component.first_only then declare modifier "Ballistic Skill Tests" 10 text "+10 BS."
+}
+ship "Leaky reactor" {
+  meta { ref "leak" }
+  on ship_build.MODIFIERS
+  then declare modifier "Power" -2 text "The ship suffers -2 Power."
+}
+component "Lance (checks)" {
+  meta { ref "rec:lance" }
+  on ship_build.VALIDATE
+  when component.in_weapon_slot and (ship.category == "F" or ship.category == "R") and not (component.location == "prow") then declare finding "slot" "Lances go in the prow on small ships." value component.location expected "prow"
+}
+ship "Weapon capacity" {
+  on ship_build.VALIDATE
+  when ship.has_capacity and weapons_at("prow") > capacity_at("prow") then declare finding "capacity" ship.hull_record + " has " + capacity_at("prow") + " prow weapon slot(s)." value weapons_at("prow") expected capacity_at("prow")
+}
+ship "Essentials" {
+  on ship_build.VALIDATE
+  when not has_role("Warp Engine") then declare finding "essential_missing" "No Warp Engine." value "Warp Engine"
+}
+ship "One history" {
+  on ship_build.VALIDATE
+  when extras_count("past_history") > 1 then declare finding "complication_limit" "Lists " + extras_count("past_history") + ": " + join(extras_named("past_history"), ", ") + "." value extras_named("past_history")
+}
+mechanic "System gate" {
+  on ship_build.VALIDATE
+  when system == "rt1" then declare finding "note" "rt1 rules"
+}
+`;
+const reg2 = () => new Registry().addAll(compile(MORE));
+
+test('modifier list: sentences become entries; first-only sources keep their whole text; tally and Power per policy', () => {
+    const ship = { source: 'book', modifierSources: [
+        { name: 'Component: Gunnery deck', refs: ['gun'], kind: 'component', fromComponent: true },
+        { name: 'Card ability', refs: ['gun'], kind: 'card', firstOnly: true, text: 'Gunnery deck: +10 BS, +5 Detection' },
+        { name: 'Hull: Rusty — Leaky reactor', refs: ['leak'], kind: 'other' },
+    ] };
+    const m = shipModifiers(reg2(), ship);
+    assert.deepEqual(m.modifiers.map((x) => [x.source, x.text, x.parsed.length]), [
+        ['Component: Gunnery deck', '+10 BS.', 1], ['Component: Gunnery deck', '+5 Detection.', 1],
+        ['Card ability', 'Gunnery deck: +10 BS, +5 Detection', 1], ['Hull: Rusty — Leaky reactor', 'The ship suffers -2 Power.', 1]]);
+    assert.deepEqual(m.tally, {});                               // a book ship's stat line already has its components
+    assert.deepEqual(shipModifiers(reg2(), { ...ship, source: 'custom' }).tally, { detection: 5 });
+    assert.deepEqual(m.powerAdjustments, [{ source: 'Rusty — Leaky reactor', delta: -2, text: 'The ship suffers -2 Power.' }]);
+});
+
+test('totals: Space and Power sums, unchosen options free, generated Power, adjustments', () => {
+    const t = shipTotals({ spaceTotal: 40, loadout: [
+        { space: 12, powerGenerated: 40 }, { space: 5, power: 10 }, { space: 2, power: 3, drawsPower: false },
+        { space: 9, power: 9, option: true }, { isHull: true, space: 99 }, {}] }, [{ delta: -2 }]);
+    assert.deepEqual(t, { space_used: 19, power_used: 13, power_total: 38, space_remaining: 21, power_remaining: 25, components_without_values: 1, power_idle: 3 });
+});
+
+test('checks: per-part rules, ship rules, text built from facts; the system fact', () => {
+    const ship = { category: 'F', hull: { name: 'Sword-class Frigate', capacity: { prow: 1 } },
+        parts: [{ name: 'Lance', refs: ['rec:lance'], location: 'dorsal' }, { name: 'Macro', location: 'prow' }, { name: 'Macro 2', location: 'prow' },
+            { name: 'Warp drive', role: 'Plasma Drive' }],
+        extras: [{ name: 'Wolf in Sheep\'s Clothing', kind: 'past_history' }, { name: 'Haunted', kind: 'past_history' }] };
+    const f = shipFindings(reg2(), ship);
+    assert.deepEqual(f.map((x) => [x.kind, x.message, x.value, x.expected]), [
+        ['slot', 'Lances go in the prow on small ships.', 'dorsal', 'prow'],
+        ['capacity', 'Sword-class Frigate has 1 prow weapon slot(s).', 2, 1],
+        ['essential_missing', 'No Warp Engine.', 'Warp Engine', null],
+        ['complication_limit', 'Lists 2: Wolf in Sheep\'s Clothing, Haunted.', ['Wolf in Sheep\'s Clothing', 'Haunted'], null],
+        ['note', 'rt1 rules', null, null]]);
+    assert.ok(!shipFindings(reg2(), ship, { system: 'dh2' }).some((x) => x.kind === 'note'));
+});
+
+test('POLICIES: DH2 and RT count degrees differently; unknown systems fall back to dh2', () => {
+    assert.equal(POLICIES.dh2.degrees(45, 23, true), 3);       // 1 + (4 − 2)
+    assert.equal(POLICIES.rt1.degrees(45, 23, true), 2);       // tens difference
+    assert.equal(policyFor('nope'), POLICIES.dh2);
+    assert.equal(POLICIES.dh2.ship, null);
+});

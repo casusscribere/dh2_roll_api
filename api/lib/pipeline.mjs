@@ -63,6 +63,8 @@ export const CHECKPOINTS = Object.freeze({
     SHIP_BASE: 'ship_build.BASE',             // once per ship, before the parts (base values every vessel has)
     SHIP_COMPONENTS: 'ship_build.COMPONENTS', // once per part (hull, component, upgrade/history), component scope bound
     SHIP_DERIVED: 'ship_build.DERIVED',       // once per stat line, after the fold (house rules: `set armour = …`)
+    SHIP_MODIFIERS: 'ship_build.MODIFIERS',   // once per modifier source (a rules text on the ship): `declare modifier …`
+    SHIP_VALIDATE: 'ship_build.VALIDATE',     // checks: once per part (bound rules) and once for the ship: `declare finding …`
 });
 
 /** pipeline → its checkpoint ids (unqualified ids belong to `attack`). */

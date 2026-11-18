@@ -523,6 +523,37 @@ class Parser {
                     this.next();
                     return { type: 'Action', action: 'declare_scatter_hit', value: this.parseExpr() };
                 }
+                if (this.isKw('finding')) {
+                    // declare finding "kind" <message-expr> [value <expr>] [expected <expr>] — a check the ship fails
+                    // (ship_build.VALIDATE): slot, hull class, capacity, missing essential, …
+                    this.next();
+                    const kind = this.expectString('a finding kind');
+                    if (this.isPunct(',')) this.next();
+                    const message = this.parseExpr();
+                    let value = null, expected = null;
+                    for (;;) {
+                        if (this.isKw('value')) { this.next(); value = this.parseExpr(); }
+                        else if (this.isKw('expected')) { this.next(); expected = this.parseExpr(); }
+                        else break;
+                    }
+                    return { type: 'Action', action: 'declare_finding', kind, message, value, expected };
+                }
+                if (this.isKw('modifier')) {
+                    // declare modifier "target" <delta-expr> [core "stat"] [set <expr>] [text "sentence"] — one entry of the
+                    // ship's modifier list (ship_build.MODIFIERS): "+10 to Ballistic Skill Tests", "+5 Detection"
+                    this.next();
+                    const target = this.expectString('what the modifier applies to');
+                    if (this.isPunct(',')) this.next();
+                    const value = this.parseExpr();
+                    let core = null, set = null, text = null;
+                    for (;;) {
+                        if (this.isKw('core')) { this.next(); core = this.expectString('a ship stat'); }
+                        else if (this.isKw('set')) { this.next(); set = this.parseExpr(); }
+                        else if (this.isKw('text')) { this.next(); text = this.expectString('the sentence'); }
+                        else break;
+                    }
+                    return { type: 'Action', action: 'declare_modifier', target, value, core, set, text };
+                }
                 if (this.isKw('event')) {
                     this.next();
                     const name = this.expectString('an event name');
@@ -530,7 +561,7 @@ class Parser {
                     if (this.isPunct(',')) { this.next(); text = this.expectString('event description text'); }
                     return { type: 'Action', action: 'emit', name, text };
                 }
-                throw this.err("Expected 'test', 'status', 'table_roll', 'armour_damage', 'damage', 'smoke', 'scatter_hit' or 'event' after declare");
+                throw this.err("Expected 'test', 'status', 'table_roll', 'armour_damage', 'damage', 'smoke', 'scatter_hit', 'finding', 'modifier' or 'event' after declare");
             }
             case 'bump_quality': {                       // bump_quality "Blast" by <expr>
                 this.next();

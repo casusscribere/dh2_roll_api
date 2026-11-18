@@ -222,6 +222,22 @@ export function applyAction(action, ctx, meta = {}) {
                 duration: action.duration != null ? evalNode(action.duration, ctx) : null,
             });
             break;
+        case 'declare_finding':
+            // a check the ship fails (ship_build.VALIDATE); the consumer overlays the GM's decision on it
+            (ctx.findings ??= []).push({
+                kind: action.kind, message: evalNode(action.message, ctx),
+                value: action.value ? evalNode(action.value, ctx) : null,
+                expected: action.expected ? evalNode(action.expected, ctx) : null,
+                part: ctx.part?.name ?? null, partIndex: ctx.part?.index ?? null, rule: meta.ruleName ?? null,
+            });
+            break;
+        case 'declare_modifier':
+            // one entry of the ship's modifier list (ship_build.MODIFIERS)
+            (ctx.declaredModifiers ??= []).push({
+                target: action.target, delta: evalNode(action.value, ctx), core: action.core ?? null,
+                set: action.set ? evalNode(action.set, ctx) : null, text: action.text ?? null,
+            });
+            break;
         case 'declare_scatter_hit':
             // this HIT scatters (Indirect (X), p.147): the engine rolls the
             // Scatter Diagram direction and clamps the distance at 0.

@@ -195,7 +195,8 @@ Other pipelines use qualified ids:
   `set effective_psy_rating += …`, `set rider_dice += …`, `flag phenomena`,
   `flag no_phenomena`, `flag reroll_phenomena`.
 
-- **`ship_build.BASE`**, **`ship_build.COMPONENTS`**, **`ship_build.DERIVED`** — an RT voidship's stat line
+- **`ship_build.BASE`**, **`ship_build.COMPONENTS`**, **`ship_build.DERIVED`**, **`ship_build.MODIFIERS`**,
+  **`ship_build.VALIDATE`** — an RT voidship's stat line, modifier list and checks
   (`lib/ship-build.mjs` → `buildShip(registry, ship)`; no dice). BASE runs once (base values every vessel has);
   COMPONENTS runs once per part with the `component` scope bound (`component.working`, `component.quality`,
   `component.variable`, `component.has_variable`, `component.location`) and only the rules whose `meta { ref "…" }`
@@ -206,6 +207,15 @@ Other pipelines use qualified ids:
   Stat slots: `speed`, `manoeuvrability`, `detection`, `armour`, `shields`, `turrets`, `integrity`, `morale`,
   `population`. Conditional effects gate on `situation("…")` (from `ship.situations`). Rule kinds `component`,
   `hull` and `ship` are labels for these.
+  **`ship_build.MODIFIERS`** runs once per modifier source (`ship.modifierSources`): `declare modifier "target" n
+  [core "stat"] [set n] [text "…"]` builds the ship's modifier list (`shipModifiers`; a `component.first_only` source
+  is one entry with its whole text). **`ship_build.VALIDATE`** runs the checks: rules bound by ref once per part, then
+  unbound rules once — `declare finding "kind" <message> [value <expr>] [expected <expr>]` (`shipFindings`). Ship
+  facts: `ship.category` (T…GC, U), `ship.hull_name`, `ship.hull_record`, `ship.has_capacity`,
+  `ship.capacity_printed`; component facts `component.in_weapon_slot`, `component.is_hull`, `component.first_only`;
+  functions `weapons_at`, `capacity_at`, `has_role`, `extras_count`, `extras_named`, `join`, `hull_name_has`.
+  Space / Power totals are the engine's sums (`shipTotals`); the tally and the Power adjustments follow the
+  system policy (`POLICIES.rt1.ship`, `lib/policies.mjs`; the `system` fact names the policy in force).
 
 Planned per ROADMAP.md: `ship_attack.*`.
 
