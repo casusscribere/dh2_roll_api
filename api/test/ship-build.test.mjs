@@ -203,3 +203,18 @@ test('findings carry field and source', () => {
     const f = shipFindings(reg, { hull: { capacity: { prow: 0 } }, parts: [{ location: 'prow' }] });
     assert.deepEqual([f[0].field, f[0].source, f[0].value], ['prow', 'RT p200', 1]);
 });
+
+test('POST /api/ship: a later package can replace a rule by its qualified id', () => {
+    const base = 'package "book" { system "rt1" }\ncomponent "Auger" { meta { ref "auger" } on ship_build.COMPONENTS then set detection += 5 }';
+    const mine = 'package "mine" { system "rt1" }\ncomponent "Better auger" { meta { ref "auger" } replaces "book/auger" on ship_build.COMPONENTS then set detection += 7 }';
+    const r = dispatch('POST', '/api/ship', { dsl: [base, mine], ship: { hull, parts: [{ name: 'A', refs: ['auger'] }] } });
+    assert.equal(r.body.nominal.detection, 17);
+});
+
+test('POST /api/ship: a replacing rule bound to a part replaces only that part\'s rule of the name', () => {
+    const base = 'package "book" { system "rt1" }\ncomponent "Twin" { meta { ref "a" } on ship_build.COMPONENTS then set detection += 5 }\n'
+        + 'component "Twin" { meta { ref "b" } on ship_build.COMPONENTS then set detection += 1 }';
+    const mine = 'package "mine" { system "rt1" }\ncomponent "Mine" { meta { ref "a" } replaces "book/twin" on ship_build.COMPONENTS then set detection += 7 }';
+    const r = dispatch('POST', '/api/ship', { dsl: [base, mine], ship: { hull, parts: [{ name: 'A', refs: ['a'] }, { name: 'B', refs: ['b'] }] } });
+    assert.equal(r.body.nominal.detection, 18);              // 10 + 7 (a, replaced) + 1 (b, kept)
+});

@@ -121,7 +121,12 @@ function shipRules(body) {
         const key = fnv(body.dsl.join('\u0000'));
         if (!SHIP_RULES.has(key)) {
             const registry = new Registry();
-            for (const text of body.dsl) registry.addAll(compile(String(text)));
+            const effects = body.dsl.flatMap((text) => compile(String(text)));
+            // layered overrides: a rule's `replaces "pkg/rule-id"` (or a bare rule id) drops that rule's effects; a
+            // replacing rule bound to a part (meta { ref }) replaces only the rules bound to the same part
+            const reps = effects.flatMap((e) => (Array.isArray(e.replaces) ? e.replaces : e.replaces ? [e.replaces] : []).map((id) => [id, e.ref ?? null]));
+            const gone = (e) => reps.some(([id, ref]) => (id === e.qualifiedId || id === e.ruleId) && (ref === null || ref === e.ref));
+            registry.addAll(effects.filter((e) => !gone(e)));
             SHIP_RULES.set(key, { registry, index: indexShipRules(registry) });
             while (SHIP_RULES.size > 4) SHIP_RULES.delete(SHIP_RULES.keys().next().value);
         }
