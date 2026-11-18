@@ -17,7 +17,7 @@
  * compiler normalises an explicit `attack.` prefix away. Every other pipeline
  * uses qualified ids ("test.MODIFIERS"). New pipelines land here as they are
  * built: `test` (generic tests), `upkeep` (encounter ticks), `power` (Focus
- * Power flow); `ship_attack` per the roadmap.
+ * Power flow), `ship_build` (voidship stat lines); `ship_attack` per the roadmap.
  */
 export const CHECKPOINTS = Object.freeze({
     // --- attack pipeline (default namespace) — to-hit test ---
@@ -57,6 +57,12 @@ export const CHECKPOINTS = Object.freeze({
     POWER_PHENOMENA: 'power.PHENOMENA',   // after the Phenomena roll (reroll_phenomena, riders)
     POWER_PERILS: 'power.PERILS',         // after a Perils of the Warp roll
     POWER_EFFECT: 'power.EFFECT',         // the power resolves (rider damage, narrative effects)
+    // --- ship_build pipeline (RT voidships): the first pipeline that rolls no
+    //     dice. lib/ship-build.mjs owns the fold (base → set → += per stat);
+    //     rules contribute stat effects per part and adjust the folded line. ---
+    SHIP_BASE: 'ship_build.BASE',             // once per ship, before the parts (base values every vessel has)
+    SHIP_COMPONENTS: 'ship_build.COMPONENTS', // once per part (hull, component, upgrade/history), component scope bound
+    SHIP_DERIVED: 'ship_build.DERIVED',       // once per stat line, after the fold (house rules: `set armour = …`)
 });
 
 /** pipeline → its checkpoint ids (unqualified ids belong to `attack`). */
@@ -65,6 +71,7 @@ export const PIPELINES = Object.freeze({
     test: Object.values(CHECKPOINTS).filter((c) => c.startsWith('test.')),
     upkeep: Object.values(CHECKPOINTS).filter((c) => c.startsWith('upkeep.')),
     power: Object.values(CHECKPOINTS).filter((c) => c.startsWith('power.')),
+    ship_build: Object.values(CHECKPOINTS).filter((c) => c.startsWith('ship_build.')),
 });
 
 const CHECKPOINT_SET = new Set(Object.values(CHECKPOINTS));

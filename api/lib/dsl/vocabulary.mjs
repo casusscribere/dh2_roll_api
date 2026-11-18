@@ -29,7 +29,7 @@ const hasNamed = (list, name) => (list ?? [])
 const findNamed = (list, name) => (list ?? [])
     .find((x) => normName(nameOf(x)).startsWith(normName(name)));
 
-export const SCOPE_NAMES = ['attacker', 'target', 'weapon', 'opposing_weapon'];
+export const SCOPE_NAMES = ['attacker', 'target', 'weapon', 'opposing_weapon', 'ship', 'component'];
 
 /**
  * Facts. `scopes.attacker` (when present) is also the UNSCOPED getter.
@@ -84,8 +84,8 @@ export const FACT_DEFS = [
         attacker: (c) => c.aimValue === 10 || hasNamed(c.statuses, 'Half Aim') } },
     { name: 'full_aim', type: 'bool', summary: 'Aiming as a Full Action (Aim dropdown = Full, or a "Full Aim" status). The aim bonus is +20.', scopes: {
         attacker: (c) => c.aimValue === 20 || hasNamed(c.statuses, 'Full Aim') } },
-    { name: 'location', type: 'string', summary: 'The current hit location (e.g. "Head"). Meaningful in the per-hit damage stages.', scopes: {
-        attacker: (c) => c.location ?? '' } },
+    { name: 'location', type: 'string', summary: 'The current hit location (e.g. "Head"). Meaningful in the per-hit damage stages. Scope component (ship_build): where the part is fitted ("prow", "essential", "hull", …).', scopes: {
+        attacker: (c) => c.location ?? '', component: (c) => String(c.part?.location ?? '') } },
     { name: 'damage_type', type: 'string', summary: 'The weapon damage type: Impact, Energy, Explosive, or Rending (rules may override it, e.g. Sanctified → Holy).', scopes: {
         attacker: (c) => c.damageType ?? '', weapon: (c) => c.damageType ?? '' } },
     { name: 'hit_index', type: 'number', summary: 'Zero-based index of the current hit in a multi-hit attack.', scopes: {
@@ -140,6 +140,21 @@ export const FACT_DEFS = [
         attacker: (c) => !!c.combat?.firingOffhand || hasNamed(c.configs ?? c.firingModes, 'DualWield (off-hand)') } },
     { name: 'firing_both', type: 'bool', summary: 'Firing both weapons this turn (set via combat.firingBoth).', scopes: {
         attacker: (c) => !!c.combat?.firingBoth } },
+    // --- ship_build pipeline (RT voidships): the part being read and the ship --
+    { name: 'working', type: 'bool', summary: 'ship_build.COMPONENTS: the part is working (not damaged, destroyed, unpowered, depressurised or disabled). Stat effects need NOT gate on it: the engine counts a broken part\'s contributions in the nominal line and leaves them out of the current one. Use it for effects that exist only while broken (or only while working, in both lines). Scope: component.', scopes: {
+        component: (c) => c.part?.working !== false } },
+    { name: 'quality', type: 'string', summary: 'ship_build.COMPONENTS: the part\'s craftsmanship / upgrade quality ("poor", "good", "best", …; "" if none). Scope: component.', scopes: {
+        component: (c) => String(c.part?.quality ?? '') } },
+    { name: 'variable', type: 'number', summary: 'ship_build.COMPONENTS: the part\'s variable amount (e.g. Power allocated to Field Bracing); 0 if none — check component.has_variable. Scope: component.', scopes: {
+        component: (c) => num(c.part?.variable) } },
+    { name: 'has_variable', type: 'bool', summary: 'ship_build.COMPONENTS: the part has a variable amount set. Scope: component.', scopes: {
+        component: (c) => c.part?.variable !== undefined && c.part?.variable !== null } },
+    { name: 'house_rules', type: 'bool', summary: 'ship_build: the campaign\'s house rules are switched on for this stat line. Scope: ship.', scopes: {
+        ship: (c) => !!c.ship?.houseRules } },
+    { name: 'has_hull', type: 'bool', summary: 'ship_build: the ship has a hull with a stat block (else hull stats are unknown and stay blank). Scope: ship.', scopes: {
+        ship: (c) => !!c.ship?.hull?.stats } },
+    { name: 'hull_class', type: 'string', summary: 'ship_build: the hull class ("transport", "raider", "frigate", "light_cruiser", "cruiser", …; "" if unknown). Scope: ship.', scopes: {
+        ship: (c) => String(c.ship?.hull?.hullClass ?? '') } },
 ];
 
 /** dsl 3: the legacy prefixed fact aliases (target_sb, target_armour,
@@ -231,6 +246,16 @@ const FUNCTION_DEFS_RAW = [
         attacker: (c, [n]) => Math.floor(Number(n) || 0) } },
     { name: 'half', params: [val('n')], returns: 'number', summary: 'Half of n, rounded UP — the DH2 default rounding (p.18), e.g. half(3) = 2.', scopes: {
         attacker: (c, [n]) => Math.ceil((Number(n) || 0) / 2) } },
+    { name: 'min', params: [val('a'), val('b')], returns: 'number', summary: 'The smaller of a and b — a cap, e.g. min(component.variable * 2, 6).', scopes: {
+        attacker: (c, [a, b]) => Math.min(num(a), num(b)) } },
+    { name: 'max', params: [val('a'), val('b')], returns: 'number', summary: 'The larger of a and b — a floor, e.g. max(0, stat("armour") - 12).', scopes: {
+        attacker: (c, [a, b]) => Math.max(num(a), num(b)) } },
+    { name: 'stat', params: [str('Name')], returns: 'number', summary: 'ship_build: a ship stat ("armour", "shields", …). At DERIVED, the folded value; before it, the base value. 0 when unknown — check has_stat.', scopes: {
+        attacker: (c, [n]) => num(c.shipStats?.[String(n)]) } },
+    { name: 'has_stat', params: [str('Name')], returns: 'bool', summary: 'ship_build: the ship stat has a value (a hull without a stat block leaves Speed, Armour, … unknown; Void Shields are known only once a component provides them).', scopes: {
+        attacker: (c, [n]) => c.shipStats?.[String(n)] !== null && c.shipStats?.[String(n)] !== undefined } },
+    { name: 'situation', params: [str('Text')], returns: 'bool', summary: 'ship_build: the named situation is in force for this stat line (from ship.situations). Conditional effects ("+10 Detection while in orbit") are gated on it, so they count only when the GM says so.', scopes: {
+        attacker: (c, [n]) => (c.ship?.situations ?? []).includes(String(n)) } },
 ];
 
 /** The function table, with `signature` rendered from `params` — the docs and
@@ -336,6 +361,28 @@ export const SLOT_DEFS = {
         apply: (ctx, op, v) => { ctx.unnaturalToughnessReduction = (ctx.unnaturalToughnessReduction || 0) + v; },
     },
 };
+
+/** RT voidship stats (ship_build): `set <stat> += n` adds a contribution from the current part; `set <stat> = n`
+ *  provides a value (the highest provided wins — "Provides 2 Void Shields"); at DERIVED both act on the folded
+ *  line directly. The fold itself lives in lib/ship-build.mjs. */
+const SHIP_STATS = ['speed', 'manoeuvrability', 'detection', 'armour', 'shields', 'turrets', 'integrity', 'morale', 'population'];
+for (const stat of SHIP_STATS) {
+    SLOT_DEFS[stat] = {
+        modes: ['=', '+='], at: 'ship_build.*',
+        summary: `Ship ${stat}. At BASE/COMPONENTS: \`+=\` adds a contribution from the current part, \`=\` provides a value (the highest provided wins). At DERIVED: acts on the folded value (+= skipped while it is unknown).`,
+        apply: (ctx, op, v, meta) => {
+            if (!ctx.shipStats) throw new Error(`Slot '${stat}' is only meaningful in the ship_build pipeline`);
+            if (ctx.shipFolded) {
+                if (op === '=') ctx.shipStats[stat] = v;
+                else if (ctx.shipStats[stat] !== null && ctx.shipStats[stat] !== undefined) ctx.shipStats[stat] += v;
+                return;
+            }
+            ctx.shipContributions.push({ stat, [op === '=' ? 'set' : 'delta']: v, source: ctx.part?.name ?? meta?.ruleName ?? null,
+                rule: meta?.ruleName ?? null, active: ctx.part ? ctx.part.working !== false : true });
+        },
+    };
+}
+export { SHIP_STATS };
 
 /** name → { at, summary, apply(ctx) }. `flag <name>` sets it. */
 export const FLAG_DEFS = {

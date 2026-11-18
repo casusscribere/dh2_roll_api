@@ -35,6 +35,9 @@ package "dh2.core.example" {      // optional, one per file — provenance for e
             { name: 'configuration', note: 'A per-character toggle for a shot/turn (Maximal, grip). Gated on configuration("…").' },
             { name: 'mechanic', note: 'A base weapon/system mechanic (Jam, craftsmanship tiers).' },
             { name: 'miscellaneous', note: 'A generic/custom rule with no particular source semantics.' },
+            { name: 'component', note: 'ship_build: what a voidship component (or upgrade, history) does. Bound to its parts by meta { ref "…" }.' },
+            { name: 'hull', note: 'ship_build: a hull\'s special rules. Bound to the hull part by meta { ref "…" }.' },
+            { name: 'ship', note: 'ship_build: a rule for the whole ship (base values, house rules on the folded line).' },
         ],
         notes: [
             'The kind is a label/grouping; it does not change execution. Gate a rule with the matching function: talent→has_talent, trait→has_trait, condition→has_condition, quality→has_quality. (The v1 kind aliases status/generic/rule were removed in dsl 3.)',
@@ -76,6 +79,9 @@ package "dh2.core.example" {      // optional, one per file — provenance for e
         { name: 'power.POST_ROLL', group: 'Power pipeline', summary: 'The Focus Power roll is known (roll/success/DoS, is_doubles) and the Phenomena decision is made (doubles, or anything but doubles when pushing). Rules may `flag phenomena` / `flag no_phenomena` and add `set phenomena_roll += …`.', use: 'Class modifiers (unbound +10), sustaining, Warp Lock (cancel + 1d5 to the Head).' },
         { name: 'power.PHENOMENA', group: 'Power pipeline', summary: 'After the Table 6–2 roll (phenomena_roll). `flag reroll_phenomena` rolls again and keeps the lower; 75+ chains into Perils.', use: 'Favoured by the Warp.' },
         { name: 'power.PERILS', group: 'Power pipeline', summary: 'After the Table 6–3 Perils of the Warp roll (perils_roll).', use: 'Narrative riders on a Perils result.' },
+        { name: 'ship_build.BASE', group: 'Ship build pipeline', summary: 'Once per voidship, before its parts: base values every vessel has (`set morale = 100`). lib/ship-build.mjs (buildShip) runs the pipeline; it rolls no dice.', use: 'Morale and Crew Population start at 100 (RT).' },
+        { name: 'ship_build.COMPONENTS', group: 'Ship build pipeline', summary: 'Once per part (hull, component, upgrade, history) with the component scope bound (component.working, component.quality, component.variable, component.location). Only the rules whose meta { ref } the part carries run (plus rules with no ref). `set <stat> += n` contributes; `set <stat> = n` provides a value, the highest provided wins.', use: 'Mark-201.b Auger Array (+5 Detection), Field Bracing (+2 Integrity per Power, max 6), void shield counts.' },
+        { name: 'ship_build.DERIVED', group: 'Ship build pipeline', summary: 'After the fold, once per stat line (nominal and current): `set <stat> = …` overwrites the folded value; stat("…") reads it.', use: 'House rules on the finished line (armour − 12, shields × 2) gated on ship.house_rules.' },
         { name: 'power.EFFECT', group: 'Power pipeline', summary: 'The power resolves: success/DoS, opposed_won/opposed_dos for opposed powers, effective_psy_rating final. `set rider_dice += …` rolls d10s of direct damage afterwards.', use: 'Force weapon rider (+1d10 Energy per DoS on an opposed win, p.145).' },
     ],
 

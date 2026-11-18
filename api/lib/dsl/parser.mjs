@@ -24,6 +24,7 @@ import { tokenize, DslError } from './tokenizer.mjs';
 // tools/migrate-dsl.mjs rewrites old text).
 const RULE_KINDS = new Set([
     'quality', 'talent', 'trait', 'circumstance', 'condition', 'configuration', 'mechanic', 'miscellaneous',
+    'component', 'hull', 'ship',                                   // ship_build labels (RT voidships)
 ]);
 // `roll_table` and `action` are top-level DECLARATIONS, not checkpoint rules.
 const ACTION_TYPES = new Set(['Half', 'Full', 'Reaction', 'Free']);
@@ -206,7 +207,7 @@ class Parser {
     parseRule() {
         const kindTok = this.peek();
         if (kindTok.type !== 'ident' || !RULE_KINDS.has(kindTok.value)) {
-            throw this.err('Expected a rule kind (quality | talent | trait | circumstance | condition | configuration | mechanic | miscellaneous)');
+            throw this.err('Expected a rule kind (quality | talent | trait | circumstance | condition | configuration | mechanic | miscellaneous | component | hull | ship)');
         }
         this.next();
         const name = this.expectString('a quoted rule name');

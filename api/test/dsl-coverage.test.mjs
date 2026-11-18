@@ -256,7 +256,7 @@ test('parser: roll_table malformed headers and rows report position', () => {
 
 test('parser: an unknown rule kind is rejected with the full kind list', () => {
     throwsDsl(() => parse('\n\nspell "Fireball" { on MODIFIERS then flag no_parry }'), {
-        message: /^Expected a rule kind \(quality \| talent \| trait \| circumstance \| condition \| configuration \| mechanic \| miscellaneous\)$/,
+        message: /^Expected a rule kind \(quality \| talent \| trait \| circumstance \| condition \| configuration \| mechanic \| miscellaneous \| component \| hull \| ship\)$/,
         line: 3, col: 1,
     });
     // a stray punctuation token at top level is the same failure
@@ -744,7 +744,7 @@ test('interpreter: collectNames walks the whole tree and ignores non-nodes', () 
 
 test('compiler: an unknown SCOPE is rejected with the legal scope list', () => {
     throwsDsl(() => compile('quality "Bad Scope" {\n  on MODIFIERS\n  when wielder.tb > 3\n  then flag no_parry\n}'), {
-        message: /^Unknown scope 'wielder' in rule "Bad Scope" \(scopes: attacker, target, weapon, opposing_weapon\)$/,
+        message: /^Unknown scope 'wielder' in rule "Bad Scope" \(scopes: attacker, target, weapon, opposing_weapon, ship, component\)$/,
         line: 1, col: 1,
     });
     throwsDsl(() => compile('quality "Bad Scope" { on MODIFIERS when wielder.has_trait("X") then flag no_parry }'), {
@@ -1199,6 +1199,7 @@ test('vocabulary: nameOf handles strings, named objects and nothing', () => {
 test('vocabulary: EVERY slot applies in EVERY declared mode', () => {
     const base = () => ({
         penModifiers: {}, scatterModifiers: {}, parsed: { count: 2 }, effects: [],
+        shipStats: {}, shipContributions: [],                 // the ship_build stat slots (RT voidships)
     });
     for (const [name, slot] of Object.entries(SLOT_DEFS)) {
         assert.ok(slot.modes.length && slot.at && slot.summary, `slot ${name} is under-declared`);
@@ -1265,7 +1266,7 @@ test('vocabulary: the derived doc lists mirror the definitions exactly', () => {
     assert.deepEqual(FLAG_DOCS.map((f) => f.name), Object.keys(FLAG_DEFS));
     assert.deepEqual(FACT_DOCS.map((d) => d.name), FACT_DEFS.filter((d) => d.scopes.attacker).map((d) => d.name));
     assert.deepEqual(FUNCTION_DOCS.map((d) => d.name), FUNCTION_DEFS.filter((d) => d.scopes.attacker).map((d) => d.name));
-    assert.deepEqual(SCOPED_ONLY_DOCS.map((d) => d.name).sort(), ['armour', 'present', 'unnatural_toughness']);
+    assert.deepEqual(SCOPED_ONLY_DOCS.map((d) => d.name).sort(), ['armour', 'has_hull', 'has_variable', 'house_rules', 'hull_class', 'present', 'quality', 'unnatural_toughness', 'variable', 'working']);
     for (const d of SCOPED_ONLY_DOCS) {
         assert.ok(!d.scopes.includes('attacker'), `${d.name} is listed as scope-only but has an attacker getter`);
     }

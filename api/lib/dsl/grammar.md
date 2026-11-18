@@ -195,6 +195,18 @@ Other pipelines use qualified ids:
   `set effective_psy_rating += …`, `set rider_dice += …`, `flag phenomena`,
   `flag no_phenomena`, `flag reroll_phenomena`.
 
+- **`ship_build.BASE`**, **`ship_build.COMPONENTS`**, **`ship_build.DERIVED`** — an RT voidship's stat line
+  (`lib/ship-build.mjs` → `buildShip(registry, ship)`; no dice). BASE runs once (base values every vessel has);
+  COMPONENTS runs once per part with the `component` scope bound (`component.working`, `component.quality`,
+  `component.variable`, `component.has_variable`, `component.location`) and only the rules whose `meta { ref "…" }`
+  the part carries (plus rules with no ref). `set <stat> += n` contributes; `set <stat> = n` provides a value, and
+  the highest provided wins. The engine folds two lines: **nominal** (every part) and **current** (only working parts),
+  so stat rules need not gate on `component.working`. DERIVED runs on each folded line: `set <stat> = …` overwrites,
+  `stat("…")` / `has_stat("…")` read it; `ship.house_rules`, `ship.has_hull`, `ship.hull_class` describe the ship.
+  Stat slots: `speed`, `manoeuvrability`, `detection`, `armour`, `shields`, `turrets`, `integrity`, `morale`,
+  `population`. Conditional effects gate on `situation("…")` (from `ship.situations`). Rule kinds `component`,
+  `hull` and `ship` are labels for these.
+
 Planned per ROADMAP.md: `ship_attack.*`.
 
 ## Vocabulary (`when` / expressions)
