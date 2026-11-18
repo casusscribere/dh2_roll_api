@@ -210,7 +210,10 @@ Other pipelines use qualified ids:
   **`ship_build.MODIFIERS`** runs once per modifier source (`ship.modifierSources`): `declare modifier "target" n
   [core "stat"] [set n] [text "…"]` builds the ship's modifier list (`shipModifiers`; a `component.first_only` source
   is one entry with its whole text). **`ship_build.VALIDATE`** runs the checks: rules bound by ref once per part, then
-  unbound rules once — `declare finding "kind" <message> [value <expr>] [expected <expr>]` (`shipFindings`). Ship
+  unbound rules once — `declare finding "kind" <message> [value <expr>] [expected <expr>] [field <expr>]
+  [source "citation"]` (`shipFindings`). `buildShip(…, { conditional: true })` lets a `situation("…")` branch run
+  even when the situation is not in force and keeps its contributions as `conditional` (listed, never counted);
+  `POST /api/ship` runs it all through `dispatch`. Ship
   facts: `ship.category` (T…GC, U), `ship.hull_name`, `ship.hull_record`, `ship.has_capacity`,
   `ship.capacity_printed`; component facts `component.in_weapon_slot`, `component.is_hull`, `component.first_only`;
   functions `weapons_at`, `capacity_at`, `has_role`, `extras_count`, `extras_named`, `join`, `hull_name_has`.

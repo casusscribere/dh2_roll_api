@@ -286,8 +286,12 @@ const FUNCTION_DEFS_RAW = [
         attacker: (c, [l, sep]) => (Array.isArray(l) ? l : []).join(String(sep)) } },
     { name: 'hull_name_has', params: [str('Text')], returns: 'bool', summary: 'ship_build: the ship\'s hull name contains the text (case-blind) — "Valid hulls: Sword-class only".', scopes: {
         attacker: (c, [t]) => String(c.ship?.hull?.label ?? '').toLowerCase().includes(String(t).toLowerCase()) } },
-    { name: 'situation', params: [str('Text')], returns: 'bool', summary: 'ship_build: the named situation is in force for this stat line (from ship.situations). Conditional effects ("+10 Detection while in orbit") are gated on it, so they count only when the GM says so.', scopes: {
-        attacker: (c, [n]) => (c.ship?.situations ?? []).includes(String(n)) } },
+    { name: 'situation', params: [str('Text')], returns: 'bool', summary: 'ship_build: the named situation is in force for this stat line (from ship.situations). Conditional effects ("+10 Detection while in orbit") are gated on it, so they count only when the GM says so. With buildShip({ conditional: true }) a situation not in force still lets the branch run, and its contributions are kept as "conditional" (listed, never counted).', scopes: {
+        attacker: (c, [n]) => {
+            if ((c.ship?.situations ?? []).includes(String(n))) return true;
+            if (c.collectConditional) { c.pendingSituation = String(n); return true; }
+            return false;
+        } } },
 ];
 
 /** The function table, with `signature` rendered from `params` — the docs and
@@ -410,7 +414,8 @@ for (const stat of SHIP_STATS) {
                 return;
             }
             ctx.shipContributions.push({ stat, [op === '=' ? 'set' : 'delta']: v, source: ctx.part?.name ?? meta?.ruleName ?? null,
-                rule: meta?.ruleName ?? null, active: ctx.part ? ctx.part.working !== false : true });
+                rule: meta?.ruleName ?? null, uid: ctx.part?.uid ?? null, active: ctx.part ? ctx.part.working !== false : true,
+                conditional: !!ctx.pendingSituation, ...(ctx.pendingSituation ? { text: ctx.pendingSituation } : {}) });
         },
     };
 }

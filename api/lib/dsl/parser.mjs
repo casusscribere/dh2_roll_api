@@ -524,19 +524,22 @@ class Parser {
                     return { type: 'Action', action: 'declare_scatter_hit', value: this.parseExpr() };
                 }
                 if (this.isKw('finding')) {
-                    // declare finding "kind" <message-expr> [value <expr>] [expected <expr>] — a check the ship fails
-                    // (ship_build.VALIDATE): slot, hull class, capacity, missing essential, …
+                    // declare finding "kind" <message-expr> [value <expr>] [expected <expr>] [field <expr>] [source "…"]
+                    // — a check the ship fails (ship_build.VALIDATE): slot, hull class, capacity, missing essential, …
+                    // `field` names what it is about ("prow", "Plasma Drive"); `source` cites the rule.
                     this.next();
                     const kind = this.expectString('a finding kind');
                     if (this.isPunct(',')) this.next();
                     const message = this.parseExpr();
-                    let value = null, expected = null;
+                    let value = null, expected = null, field = null, source = null;
                     for (;;) {
                         if (this.isKw('value')) { this.next(); value = this.parseExpr(); }
                         else if (this.isKw('expected')) { this.next(); expected = this.parseExpr(); }
+                        else if (this.isKw('field')) { this.next(); field = this.parseExpr(); }
+                        else if (this.isKw('source')) { this.next(); source = this.expectString('a citation'); }
                         else break;
                     }
-                    return { type: 'Action', action: 'declare_finding', kind, message, value, expected };
+                    return { type: 'Action', action: 'declare_finding', kind, message, value, expected, field, source };
                 }
                 if (this.isKw('modifier')) {
                     // declare modifier "target" <delta-expr> [core "stat"] [set <expr>] [text "sentence"] — one entry of the

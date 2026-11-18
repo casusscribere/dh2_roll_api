@@ -180,3 +180,26 @@ test('POLICIES: DH2 and RT count degrees differently; unknown systems fall back 
     assert.equal(policyFor('nope'), POLICIES.dh2);
     assert.equal(POLICIES.dh2.ship, null);
 });
+
+// --- Phase 3: the /api/ship route (the roster's transport) and conditional contributions ---------------------------
+import { dispatch } from '../lib/api-router.mjs';
+
+test('POST /api/ship: rules sent once, then by key; conditional effects listed but not counted', () => {
+    const dsl = [RULES];
+    const first = dispatch('POST', '/api/ship', { dsl });
+    assert.equal(first.status, 200);
+    const r = dispatch('POST', '/api/ship', { dslKey: first.body.dslKey, conditional: true,
+        ship: { hull, parts: [{ name: 'Auger', uid: 'u1', refs: ['auger'] }] } });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.nominal.detection, 15);
+    assert.deepEqual(r.body.contributions.map((c) => [c.stat, c.delta, c.uid, c.conditional, c.text ?? null]),
+        [['detection', 5, 'u1', false, null], ['detection', 10, 'u1', true, 'in orbit']]);
+    assert.equal(dispatch('POST', '/api/ship', { dslKey: 'missing', ship: { hull, parts: [] } }).status, 400);
+    assert.equal(dispatch('POST', '/api/ship', { dsl: ['component "X" { on ship_build.NOPE then set armour += 1 }'] }).status, 400);
+});
+
+test('findings carry field and source', () => {
+    const reg = new Registry().addAll(compile('ship "Cap" { on ship_build.VALIDATE when weapons_at("prow") > capacity_at("prow") then declare finding "capacity" "too many" value weapons_at("prow") field "prow" source "RT p200" }'));
+    const f = shipFindings(reg, { hull: { capacity: { prow: 0 } }, parts: [{ location: 'prow' }] });
+    assert.deepEqual([f[0].field, f[0].source, f[0].value], ['prow', 'RT p200', 1]);
+});

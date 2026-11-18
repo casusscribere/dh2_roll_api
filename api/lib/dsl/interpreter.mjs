@@ -228,6 +228,7 @@ export function applyAction(action, ctx, meta = {}) {
                 kind: action.kind, message: evalNode(action.message, ctx),
                 value: action.value ? evalNode(action.value, ctx) : null,
                 expected: action.expected ? evalNode(action.expected, ctx) : null,
+                field: action.field ? evalNode(action.field, ctx) : null, source: action.source ?? null,
                 part: ctx.part?.name ?? null, partIndex: ctx.part?.index ?? null, rule: meta.ruleName ?? null,
             });
             break;

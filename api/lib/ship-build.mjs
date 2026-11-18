@@ -47,15 +47,17 @@ export function indexShipRules(registry) {
 
 function runEffects(effects, ctx) {
     for (const eff of effects) {
+        ctx.pendingSituation = null;                          // set by situation() when collecting conditional effects
         if (eff.when && !eff.when(ctx)) continue;
         eff.apply(ctx);
+        ctx.pendingSituation = null;
         ctx.log.push({ checkpoint: eff.checkpoint, effect: eff.id, part: ctx.part?.name ?? null });
     }
 }
 
 function fold(base, contributions, onlyWorking) {
     const s = { ...base };
-    const counted = contributions.filter((c) => c.active || !onlyWorking);
+    const counted = contributions.filter((c) => !c.conditional && (c.active || !onlyWorking));
     const provided = {};
     for (const c of counted) if ('set' in c) provided[c.stat] = Math.max(provided[c.stat] ?? -Infinity, c.set);
     Object.assign(s, provided);
@@ -135,13 +137,14 @@ export function shipTotals(ship, powerAdjustments = []) {
  * -> { base, nominal, current, contributions, log }. `index` (from indexShipRules) may be passed in to reuse it
  * across ships.
  */
-export function buildShip(registry, ship, { index = null, system = 'rt1' } = {}) {
+export function buildShip(registry, ship, { index = null, system = 'rt1', conditional = false } = {}) {
     const idx = index ?? indexShipRules(registry);
     const stats = ship.hull?.stats ?? null;
     const base = { shields: null, morale: null, population: null };
     for (const k of BASE_STATS) base[k] = stats && typeof stats[k] === 'number' ? stats[k] : null;
 
-    const ctx = new RollContext({ ship, system, shipStats: base, shipContributions: [], shipFolded: false, part: null });
+    const ctx = new RollContext({ ship, system, shipStats: base, shipContributions: [], shipFolded: false, part: null,
+        collectConditional: conditional });
     runCheckpoint(registry, CHECKPOINTS.SHIP_BASE, ctx);      // e.g. Morale and Crew Population start at 100
     // BASE contributions with no part are the base itself
     for (const c of ctx.shipContributions.splice(0)) {
@@ -154,6 +157,7 @@ export function buildShip(registry, ship, { index = null, system = 'rt1' } = {})
         for (const ref of part.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
     }
     ctx.part = null;
+    ctx.collectConditional = false;
     const contributions = ctx.shipContributions;
     const derived = (line) => {
         const d = new RollContext({ ship, system, shipStats: { ...line }, shipContributions: [], shipFolded: true, part: null });

@@ -34,6 +34,8 @@ import {
     listAvailableAdvances, applyAdvance, applyGrant, applyDivination, applyOrigin, replayPurchases, validateBuild, validateCreation, xpSummary,
 } from './advancement.mjs';
 import { compile } from './dsl/compiler.mjs';
+import { Registry } from './pipeline.mjs';
+import { buildShip, indexShipRules } from './ship-build.mjs';
 import { DslError } from './dsl/tokenizer.mjs';
 import { DSL_DOCS } from './dsl/docs.mjs';
 import {
@@ -105,7 +107,40 @@ const GET = {
 
 /** POST endpoints — engine calls. Each returns the response body, or throws to
  *  produce a 400 (mirroring the old Express `handle()` wrapper). */
+// --- /api/ship: an RT voidship through the ship_build pipeline -------------------------------------------------
+// The caller brings the rules (DSL packages: book, campaign, …). They are compiled once and kept by content, so later
+// calls send only the key the first one returned (`dslKey`). Ships are data; nothing here knows a voidship rule.
+const SHIP_RULES = new Map();                       // dslKey -> { registry, index }; the last few rule sets
+const fnv = (str) => {                              // FNV-1a over the rule text (no crypto in a neutral bundle)
+    let h = 0xcbf29ce484222325n;
+    for (let i = 0; i < str.length; i++) { h ^= BigInt(str.charCodeAt(i)); h = (h * 0x100000001b3n) & 0xffffffffffffffffn; }
+    return h.toString(16).padStart(16, '0');
+};
+function shipRules(body) {
+    if (Array.isArray(body.dsl)) {
+        const key = fnv(body.dsl.join('\u0000'));
+        if (!SHIP_RULES.has(key)) {
+            const registry = new Registry();
+            for (const text of body.dsl) registry.addAll(compile(String(text)));
+            SHIP_RULES.set(key, { registry, index: indexShipRules(registry) });
+            while (SHIP_RULES.size > 4) SHIP_RULES.delete(SHIP_RULES.keys().next().value);
+        }
+        return [key, SHIP_RULES.get(key)];
+    }
+    const hit = SHIP_RULES.get(String(body.dslKey ?? ''));
+    if (!hit) throw new Error('unknown dslKey: send the rules again as dsl: [texts]');
+    return [String(body.dslKey), hit];
+}
+function shipRoute(body) {
+    const [dslKey, { registry, index }] = shipRules(body);
+    if (!body.ship || typeof body.ship !== 'object') return { dslKey };          // rules loaded, nothing to build
+    const r = buildShip(registry, body.ship, { index, system: body.system ?? 'rt1', conditional: !!body.conditional });
+    delete r.log;
+    return { dslKey, ...r };
+}
+
 const POST = {
+    '/api/ship': (body) => shipRoute(body),
     // Generic test through the test.* pipeline (Phase 3): rules gated on
     // test_name / talents / conditions apply; response stays flat (v1 shape)
     // plus `effects`. customRules/disabledRules select the rule layers.
