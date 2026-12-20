@@ -110,26 +110,31 @@ const GET = {
 // --- /api/ship: an RT voidship through the ship_build pipeline -------------------------------------------------
 // The caller brings the rules (DSL packages: book, campaign, …). They are compiled once and kept by content, so later
 // calls send only the key the first one returned (`dslKey`). Ships are data; nothing here knows a voidship rule.
-const SHIP_RULES = new Map();                       // dslKey -> { registry, index }; the last few rule sets
-const fnv = (str) => {                              // FNV-1a over the rule text (no crypto in a neutral bundle)
+// dslKey -> { text, registry, index }; the last few rule sets. FNV-1a is fast but not collision-resistant (and the
+// neutral bundle has no crypto), so an entry is reused only when its rule text matches exactly, and every new rule
+// set gets a key no other entry has: a crafted colliding rule set can never be served, or replace, someone else's.
+const SHIP_RULES = new Map();
+export const _SHIP_RULES = SHIP_RULES;              // tests only
+let shipSeq = 0;
+const fnv = (str) => {                              // FNV-1a over the rule text: a readable key prefix only
     let h = 0xcbf29ce484222325n;
     for (let i = 0; i < str.length; i++) { h ^= BigInt(str.charCodeAt(i)); h = (h * 0x100000001b3n) & 0xffffffffffffffffn; }
     return h.toString(16).padStart(16, '0');
 };
 function shipRules(body) {
     if (Array.isArray(body.dsl)) {
-        const key = fnv(body.dsl.join('\u0000'));
-        if (!SHIP_RULES.has(key)) {
-            const registry = new Registry();
-            const effects = body.dsl.flatMap((text) => compile(String(text)));
-            // layered overrides: a rule's `replaces "pkg/rule-id"` (or a bare rule id) drops that rule's effects; a
-            // replacing rule bound to a part (meta { ref }) replaces only the rules bound to the same part
-            const reps = effects.flatMap((e) => (Array.isArray(e.replaces) ? e.replaces : e.replaces ? [e.replaces] : []).map((id) => [id, e.ref ?? null]));
-            const gone = (e) => reps.some(([id, ref]) => (id === e.qualifiedId || id === e.ruleId) && (ref === null || ref === e.ref));
-            registry.addAll(effects.filter((e) => !gone(e)));
-            SHIP_RULES.set(key, { registry, index: indexShipRules(registry) });
-            while (SHIP_RULES.size > 4) SHIP_RULES.delete(SHIP_RULES.keys().next().value);
-        }
+        const text = body.dsl.join('\u0000');
+        for (const [k, e] of SHIP_RULES) if (e.text === text) return [k, e];
+        const key = `${fnv(text)}-${(++shipSeq).toString(36)}`;
+        const registry = new Registry();
+        const effects = body.dsl.flatMap((text) => compile(String(text)));
+        // layered overrides: a rule's `replaces "pkg/rule-id"` (or a bare rule id) drops that rule's effects; a
+        // replacing rule bound to a part (meta { ref }) replaces only the rules bound to the same part
+        const reps = effects.flatMap((e) => (Array.isArray(e.replaces) ? e.replaces : e.replaces ? [e.replaces] : []).map((id) => [id, e.ref ?? null]));
+        const gone = (e) => reps.some(([id, ref]) => (id === e.qualifiedId || id === e.ruleId) && (ref === null || ref === e.ref));
+        registry.addAll(effects.filter((e) => !gone(e)));
+        SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry) });
+        while (SHIP_RULES.size > 4) SHIP_RULES.delete(SHIP_RULES.keys().next().value);
         return [key, SHIP_RULES.get(key)];
     }
     const hit = SHIP_RULES.get(String(body.dslKey ?? ''));

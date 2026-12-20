@@ -182,7 +182,7 @@ test('POLICIES: DH2 and RT count degrees differently; unknown systems fall back 
 });
 
 // --- Phase 3: the /api/ship route (the roster's transport) and conditional contributions ---------------------------
-import { dispatch } from '../lib/api-router.mjs';
+import { dispatch, _SHIP_RULES } from '../lib/api-router.mjs';
 
 test('POST /api/ship: rules sent once, then by key; conditional effects listed but not counted', () => {
     const dsl = [RULES];
@@ -217,4 +217,26 @@ test('POST /api/ship: a replacing rule bound to a part replaces only that part\'
     const mine = 'package "mine" { system "rt1" }\ncomponent "Mine" { meta { ref "a" } replaces "book/twin" on ship_build.COMPONENTS then set detection += 7 }';
     const r = dispatch('POST', '/api/ship', { dsl: [base, mine], ship: { hull, parts: [{ name: 'A', refs: ['a'] }, { name: 'B', refs: ['b'] }] } });
     assert.equal(r.body.nominal.detection, 18);              // 10 + 7 (a, replaced) + 1 (b, kept)
+});
+
+test('POST /api/ship: a rule set whose hash collides with another is never served the other\'s rules', () => {
+    // FNV-1a is not collision-resistant, so a crafted rule set can share the hash of the GM's rules. Simulate that
+    // by planting an impostor entry under the hash of RULES; sending RULES must not reuse it.
+    const fnv = (str) => {
+        let h = 0xcbf29ce484222325n;
+        for (let i = 0; i < str.length; i++) { h ^= BigInt(str.charCodeAt(i)); h = (h * 0x100000001b3n) & 0xffffffffffffffffn; }
+        return h.toString(16).padStart(16, '0');
+    };
+    _SHIP_RULES.clear();
+    const impostor = { text: 'impostor', registry: new Registry(), index: { byRef: new Map(), unbound: [] } };
+    _SHIP_RULES.set(fnv(RULES), impostor);
+    const r = dispatch('POST', '/api/ship', { dsl: [RULES], ship: { hull, parts: [{ name: 'Auger', uid: 'u1', refs: ['auger'] }] } });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.nominal.detection, 15);                        // RULES' own effects, not the empty impostor
+    assert.notEqual(r.body.dslKey, fnv(RULES));                        // a fresh key, the impostor's left alone
+    assert.equal(_SHIP_RULES.get(fnv(RULES)), impostor);
+    // the same text again finds its own entry; different text gets a different key
+    assert.equal(dispatch('POST', '/api/ship', { dsl: [RULES] }).body.dslKey, r.body.dslKey);
+    assert.notEqual(dispatch('POST', '/api/ship', { dsl: [RULES + '\n'] }).body.dslKey, r.body.dslKey);
+    _SHIP_RULES.clear();
 });
