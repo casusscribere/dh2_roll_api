@@ -65,8 +65,9 @@ export const FACT_DEFS = [
     // --- weapon mechanic / craftsmanship -------------------------------------
     { name: 'jam_threshold', type: 'number', summary: 'A ranged weapon jams on a roll greater than this (default 96 → jams on 97+). Adjusted by Reliable/Unreliable and craftsmanship; 100 = never jams.', scopes: {
         attacker: (c) => c.jamThreshold ?? 96, weapon: (c) => c.jamThreshold ?? 96 } },
-    { name: 'craftsmanship', type: 'string', summary: 'The weapon\'s craftsmanship: "Poor", "Common", "Good", or "Best".', scopes: {
-        attacker: (c) => c.craftsmanship ?? 'Common', weapon: (c) => c.craftsmanship ?? 'Common' } },
+    { name: 'craftsmanship', type: 'string', summary: 'Craftsmanship: "Poor", "Common", "Good", or "Best". Scopes: attacker/weapon (the weapon); component (ship_build.COMPONENTS: the part\'s Component Craftsmanship, Battlefleet Koronus — an Into the Storm upgrade\'s quality reads here too; "Common" when it has none. Was component.quality, renamed GM 2026-12-21).', scopes: {
+        attacker: (c) => c.craftsmanship ?? 'Common', weapon: (c) => c.craftsmanship ?? 'Common',
+        component: (c) => { const q = String(c.part?.craftsmanship ?? c.part?.quality ?? '').trim().toLowerCase(); return q ? q[0].toUpperCase() + q.slice(1) : 'Common'; } } },
     // --- action context -------------------------------------------------------
     { name: 'action', type: 'string', summary: 'The current action name, e.g. "Standard Attack", "Called Shot", "Parry", "Dodge" — set in every flow including reactions.', scopes: {
         attacker: (c) => c.action ?? '' } },
@@ -145,8 +146,6 @@ export const FACT_DEFS = [
     // --- ship_build pipeline (RT voidships): the part being read and the ship --
     { name: 'working', type: 'bool', summary: 'ship_build.COMPONENTS: the part is working (not damaged, destroyed, unpowered, depressurised or disabled). Stat effects need NOT gate on it: the engine counts a broken part\'s contributions in the nominal line and leaves them out of the current one. Use it for effects that exist only while broken (or only while working, in both lines). Scope: component.', scopes: {
         component: (c) => c.part?.working !== false } },
-    { name: 'quality', type: 'string', summary: 'ship_build.COMPONENTS: the part\'s craftsmanship / upgrade quality ("poor", "good", "best", …; "" if none). Scope: component.', scopes: {
-        component: (c) => String(c.part?.quality ?? '') } },
     { name: 'variable', type: 'number', summary: 'ship_build.COMPONENTS: the part\'s variable amount (e.g. Power allocated to Field Bracing); 0 if none — check component.has_variable. Scope: component.', scopes: {
         component: (c) => num(c.part?.variable) } },
     { name: 'has_variable', type: 'bool', summary: 'ship_build.COMPONENTS: the part has a variable amount set. Scope: component.', scopes: {
@@ -231,8 +230,13 @@ const FUNCTION_DEFS_RAW = [
         target: (c, [n, d]) => qualityLevel(c.target?.traits, String(n), d) } },
     { name: 'has_condition', params: [str('Name')], returns: 'bool', summary: 'A named Condition is active on the character (from conditions[] / statuses[]), e.g. "On Fire", "Full Aim", "Stunned".', scopes: {
         attacker: (c, [n]) => hasNamed(c.statuses ?? c.actor?.statuses, n) } },
-    { name: 'has_circumstance', params: [str('Name')], returns: 'bool', summary: 'A named environmental Circumstance is in effect (from circumstances[]).', scopes: {
-        attacker: (c, [n]) => hasNamed(c.circumstances ?? c.actor?.circumstances, n) } },
+    { name: 'has_circumstance', params: [str('Name')], returns: 'bool', summary: 'A named environmental Circumstance is in effect (from circumstances[]). In ship_build it reads the ship\'s circumstances (ship.circumstances, set by the GM or, in Foundry, by environmental cues such as auras): conditional effects ("+10 Detection while in orbit") gate on it and count only while it holds. With buildShip({ conditional: true }) a circumstance not in force still lets the branch run, and its contributions are kept as "conditional" (listed, never counted). Replaces the voidship-only situation() (GM 2026-12-21).', scopes: {
+        attacker: (c, [n]) => {
+            if (!c.ship) return hasNamed(c.circumstances ?? c.actor?.circumstances, n);
+            if ((c.ship.circumstances ?? c.ship.situations ?? []).includes(String(n))) return true;
+            if (c.collectConditional) { c.pendingCircumstance = String(n); return true; }
+            return false;
+        } } },
     { name: 'circumstance_severity', params: [str('Name'), opt(val('default'))], returns: 'number', summary: 'Severity of a structured Circumstance in circumstances[] (e.g. the Haywire Field strength 1–5), or default.', scopes: {
         attacker: (c, [n, d]) => findNamed(c.circumstances ?? c.actor?.circumstances, n)?.severity ?? num(d) } },
     { name: 'configuration', params: [str('Name')], returns: 'bool', summary: 'A per-character Configuration toggle is on (from configs[] / firingModes[]), e.g. configuration("Maximal").', scopes: {
@@ -286,12 +290,6 @@ const FUNCTION_DEFS_RAW = [
         attacker: (c, [l, sep]) => (Array.isArray(l) ? l : []).join(String(sep)) } },
     { name: 'hull_name_has', params: [str('Text')], returns: 'bool', summary: 'ship_build: the ship\'s hull name contains the text (case-blind) — "Valid hulls: Sword-class only".', scopes: {
         attacker: (c, [t]) => String(c.ship?.hull?.label ?? '').toLowerCase().includes(String(t).toLowerCase()) } },
-    { name: 'situation', params: [str('Text')], returns: 'bool', summary: 'ship_build: the named situation is in force for this stat line (from ship.situations). Conditional effects ("+10 Detection while in orbit") are gated on it, so they count only when the GM says so. With buildShip({ conditional: true }) a situation not in force still lets the branch run, and its contributions are kept as "conditional" (listed, never counted).', scopes: {
-        attacker: (c, [n]) => {
-            if ((c.ship?.situations ?? []).includes(String(n))) return true;
-            if (c.collectConditional) { c.pendingSituation = String(n); return true; }
-            return false;
-        } } },
 ];
 
 /** The function table, with `signature` rendered from `params` — the docs and
@@ -415,7 +413,7 @@ for (const stat of SHIP_STATS) {
             }
             ctx.shipContributions.push({ stat, [op === '=' ? 'set' : 'delta']: v, source: ctx.part?.name ?? meta?.ruleName ?? null,
                 rule: meta?.ruleName ?? null, uid: ctx.part?.uid ?? null, active: ctx.part ? ctx.part.working !== false : true,
-                conditional: !!ctx.pendingSituation, ...(ctx.pendingSituation ? { text: ctx.pendingSituation } : {}) });
+                conditional: !!ctx.pendingCircumstance, ...(ctx.pendingCircumstance ? { text: ctx.pendingCircumstance } : {}) });
         },
     };
 }

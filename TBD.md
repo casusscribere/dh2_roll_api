@@ -62,8 +62,10 @@ lane detail in [ROADMAP.md](ROADMAP.md). Suite baseline: 339/339.
 - [ ] Lane B: focus-power roller page. Lane C: psychic-power packs.
 
 ### Phase 7 — Rogue Trader
-- [ ] `POLICIES.rt1` (DoS formula, RF procedure, evasion economy) selected per
-      request; `rt1.*` packages layered over `core.*` via `replaces`.
+- [~] `POLICIES.rt1` selected per request: **DoS formula, ±60 cap and Unnatural
+      bonus degrees wired into every d100 test (2026-12-21, `rollTest({system})`)**;
+      RF procedure and evasion economy still open; `rt1.*` packages layered over
+      `core.*` via `replaces`.
 - [ ] `ship_attack` pipeline (components-as-qualities, facing armour via scoped
       facts); Profit Factor / acquisition through `test.*`.
 - [ ] Lane B: dh2/rt1 system selector; ship-combat roller. Lane C: RT packs;

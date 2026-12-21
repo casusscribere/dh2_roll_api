@@ -6,8 +6,8 @@
  *
  *   ship = {
  *     hull:  { stats: { speed, manoeuvrability, … } | null, hullClass },   // stats null: no stat block → those stay unknown
- *     parts: [{ name, refs: ["text:…", …], working, quality, variable, location }],
- *     situations: ["…"],        // conditional effects in force (situation("…"))
+ *     parts: [{ name, refs: ["text:…", …], working, craftsmanship, variable, location }],   // `quality` still read
+ *     circumstances: ["…"],     // conditional effects in force (has_circumstance("…")); `situations` still read
  *     houseRules: bool,         // ship.house_rules (DERIVED rules gate on it)
  *     // optional, for the modifier list, the checks and the totals:
  *     source, category, hull: { …, name, label, capacity: {prow: n, …} | null, capacityPrinted },
@@ -47,10 +47,10 @@ export function indexShipRules(registry) {
 
 function runEffects(effects, ctx) {
     for (const eff of effects) {
-        ctx.pendingSituation = null;                          // set by situation() when collecting conditional effects
+        ctx.pendingCircumstance = null;                       // set by has_circumstance() when collecting conditional effects
         if (eff.when && !eff.when(ctx)) continue;
         eff.apply(ctx);
-        ctx.pendingSituation = null;
+        ctx.pendingCircumstance = null;
         ctx.log.push({ checkpoint: eff.checkpoint, effect: eff.id, part: ctx.part?.name ?? null });
     }
 }

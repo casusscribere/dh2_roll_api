@@ -18,7 +18,7 @@ component "Auger" {
   meta { ref "auger" }
   on ship_build.COMPONENTS
   then set detection += 5
-  when situation("in orbit") then set detection += 10
+  when has_circumstance("in orbit") then set detection += 10
 }
 component "Shields" {
   meta { ref "shield2" }
@@ -38,8 +38,8 @@ component "Field Bracing" {
 component "Training" {
   meta { ref "training" }
   on ship_build.COMPONENTS
-  when component.quality == "best" then set morale += 5
-  when component.quality == "" then set morale += 2
+  when component.craftsmanship == "Best" then set morale += 5
+  when component.craftsmanship == "Common" then set morale += 2
 }
 hull "Sturdy" {
   meta { ref "sturdy" }
@@ -68,14 +68,14 @@ test('base, provided and added values fold like the roster', () => {
     assert.deepEqual(r.current, r.nominal);
 });
 
-test('broken parts count in nominal only; conditional effects need their situation', () => {
+test('broken parts count in nominal only; conditional effects need their circumstance', () => {
     const ship = { hull, parts: [{ name: 'Auger', refs: ['auger'], working: false }, { name: 'Shields', refs: ['shield2'], working: false }] };
     const r = buildShip(reg(), ship);
     assert.equal(r.nominal.detection, 15);
     assert.equal(r.current.detection, 10);
     assert.equal(r.nominal.shields, 2);
     assert.equal(r.current.shields, null);                    // unknown until something provides it
-    const o = buildShip(reg(), { hull, parts: [{ name: 'Auger', refs: ['auger'] }], situations: ['in orbit'] });
+    const o = buildShip(reg(), { hull, parts: [{ name: 'Auger', refs: ['auger'] }], circumstances: ['in orbit'] });
     assert.equal(o.current.detection, 25);
 });
 

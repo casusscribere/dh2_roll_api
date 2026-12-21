@@ -198,21 +198,21 @@ Other pipelines use qualified ids:
 - **`ship_build.BASE`**, **`ship_build.COMPONENTS`**, **`ship_build.DERIVED`**, **`ship_build.MODIFIERS`**,
   **`ship_build.VALIDATE`** — an RT voidship's stat line, modifier list and checks
   (`lib/ship-build.mjs` → `buildShip(registry, ship)`; no dice). BASE runs once (base values every vessel has);
-  COMPONENTS runs once per part with the `component` scope bound (`component.working`, `component.quality`,
+  COMPONENTS runs once per part with the `component` scope bound (`component.working`, `component.craftsmanship` ("Poor"/"Common"/"Good"/"Best"),
   `component.variable`, `component.has_variable`, `component.location`) and only the rules whose `meta { ref "…" }`
   the part carries (plus rules with no ref). `set <stat> += n` contributes; `set <stat> = n` provides a value, and
   the highest provided wins. The engine folds two lines: **nominal** (every part) and **current** (only working parts),
   so stat rules need not gate on `component.working`. DERIVED runs on each folded line: `set <stat> = …` overwrites,
   `stat("…")` / `has_stat("…")` read it; `ship.house_rules`, `ship.has_hull`, `ship.hull_class` describe the ship.
   Stat slots: `speed`, `manoeuvrability`, `detection`, `armour`, `shields`, `turrets`, `integrity`, `morale`,
-  `population`. Conditional effects gate on `situation("…")` (from `ship.situations`). Rule kinds `component`,
+  `population`. Conditional effects gate on `has_circumstance("…")` (from `ship.circumstances`; the voidship `situation()` was renamed 2026-12-21). Rule kinds `component`,
   `hull` and `ship` are labels for these.
   **`ship_build.MODIFIERS`** runs once per modifier source (`ship.modifierSources`): `declare modifier "target" n
   [core "stat"] [set n] [text "…"]` builds the ship's modifier list (`shipModifiers`; a `component.first_only` source
   is one entry with its whole text). **`ship_build.VALIDATE`** runs the checks: rules bound by ref once per part, then
   unbound rules once — `declare finding "kind" <message> [value <expr>] [expected <expr>] [field <expr>]
-  [source "citation"]` (`shipFindings`). `buildShip(…, { conditional: true })` lets a `situation("…")` branch run
-  even when the situation is not in force and keeps its contributions as `conditional` (listed, never counted);
+  [source "citation"]` (`shipFindings`). `buildShip(…, { conditional: true })` lets a `has_circumstance("…")` branch run
+  even when the circumstance is not in force and keeps its contributions as `conditional` (listed, never counted);
   `POST /api/ship` runs it all through `dispatch`. Ship
   facts: `ship.category` (T…GC, U), `ship.hull_name`, `ship.hull_record`, `ship.has_capacity`,
   `ship.capacity_printed`; component facts `component.in_weapon_slot`, `component.is_hull`, `component.first_only`;

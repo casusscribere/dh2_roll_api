@@ -16,6 +16,7 @@ import { getHitLocationForRoll, ADDITIONAL_HIT_LOCATIONS, HIT_LOCATIONS } from '
 import { getCriticalDamage } from './critical-damage.mjs';
 import { CHECKPOINTS, runCheckpoint } from './pipeline.mjs';
 import { RollContext } from './context.mjs';
+import { policyFor } from './policies.mjs';
 import { canonList, hasQuality } from './rules/_util.mjs';
 import {
     defaultRegistry,
@@ -37,14 +38,17 @@ export {
 /**
  * Resolve a d100 test (pure mechanism — no checkpoints; callers pass the final
  * modifier set). Mirrors ActionData._calculateHit + calculateSuccessOrFailure:
- *  - modifiers summed and capped at ±60
+ *  - modifiers summed and capped at the system's cap (±60 in DH2 and RT)
  *  - natural 1 always succeeds, natural 100 always fails
- *  - DoS = 1 + tens(target) - tens(roll); DoF likewise inverted
+ *  - degrees from the SYSTEM POLICY (policies.mjs; GM 2026-12-21: one rule per line, applied to all of it):
+ *    DH2 DoS = 1 + tens(target) - tens(roll), DoF likewise inverted; RT one per full 10 points. Default "dh2".
  */
-export function rollTest({ target = 0, modifiers = {}, label = 'test', unnatural = 0 }, rng = Math.random, forcedRoll = null) {
+export function rollTest({ target = 0, modifiers = {}, label = 'test', unnatural = 0, system = 'dh2' }, rng = Math.random, forcedRoll = null) {
+    const policy = policyFor(system);
+    const cap = policy.modifierCap;
     let modifierTotal = Object.values(modifiers).reduce((a, b) => a + (Number(b) || 0), 0);
-    if (modifierTotal > 60) modifierTotal = 60;
-    if (modifierTotal < -60) modifierTotal = -60;
+    if (modifierTotal > cap) modifierTotal = cap;
+    if (modifierTotal < -cap) modifierTotal = -cap;
 
     const modifiedTarget = Number(target) + modifierTotal;
     const roll = forcedRoll ?? d(100, rng, label);
@@ -55,7 +59,7 @@ export function rollTest({ target = 0, modifiers = {}, label = 'test', unnatural
     // to HALF that value, rounded up (p.18 rounding rule). The target number is
     // not changed — only the DoS on a success. Failures are unaffected.
     const unnaturalValue = Number(unnatural) || 0;
-    const bonusDos = success && unnaturalValue > 0 ? Math.ceil(unnaturalValue / 2) : 0;
+    const bonusDos = success && unnaturalValue > 0 && policy.unnaturalDos ? Math.ceil(unnaturalValue / 2) : 0;
 
     return {
         roll,
@@ -64,8 +68,9 @@ export function rollTest({ target = 0, modifiers = {}, label = 'test', unnatural
         modifierTotal,
         modifiedTarget,
         success,
-        dos: success ? 1 + getDegree(modifiedTarget, roll) + bonusDos : 0,
-        dof: success ? 0 : 1 + getDegree(roll, modifiedTarget),
+        dos: success ? policy.degrees(modifiedTarget, roll, true) + bonusDos : 0,
+        dof: success ? 0 : policy.degrees(modifiedTarget, roll, false),
+        system: policy.system,
         unnatural: unnaturalValue,
         bonusDos,
         autoFailure: roll === 100,
@@ -109,7 +114,7 @@ export function resolveTest(input, rng = Math.random, registry = defaultRegistry
     runCheckpoint(registry, CHECKPOINTS.TEST_MODIFIERS, ctx);
     const test = rollTest({
         target: input.target ?? 0, modifiers: ctx.modifiers,
-        label: input.label ?? (input.testName ? `${input.testName} test` : 'test'),
+        label: input.label ?? (input.testName ? `${input.testName} test` : 'test'), system: input.system,
         unnatural: input.unnatural ?? 0,
     }, rng);
     ctx.test = test;
@@ -193,7 +198,7 @@ export function resolveFocusPower(input, rng = Math.random, registry = defaultRe
     });
     runCheckpoint(registry, CHECKPOINTS.POWER_MODIFIERS, ctx);
 
-    const test = rollTest({ target, modifiers: ctx.modifiers, label: 'Focus Power', unnatural: input.unnatural ?? 0 }, rng);
+    const test = rollTest({ target, modifiers: ctx.modifiers, label: 'Focus Power', unnatural: input.unnatural ?? 0, system: input.system }, rng);
     test.doubles = isDoubles(test.roll);
     ctx.test = test; ctx.success = test.success; ctx.doubles = test.doubles;
 
@@ -489,7 +494,7 @@ function runToHit(input, rng, registry) {
             autoFailure: false, autoSuccess: false, autoHit: true,
         };
     } else {
-        test = rollTest({ target: baseTarget, modifiers: ctx.modifiers, label: 'to-hit', unnatural: unnaturalToHit }, rng);
+        test = rollTest({ target: baseTarget, modifiers: ctx.modifiers, label: 'to-hit', unnatural: unnaturalToHit, system: input.system }, rng);
     }
     test.characteristic = isMelee ? 'WS' : 'BS';
     ctx.test = test;
@@ -826,7 +831,7 @@ export function resolveParry(input, rng = Math.random, registry = defaultRegistr
         };
     }
 
-    const test = rollTest({ target: characteristics.ws ?? 0, modifiers: ctx.modifiers, label: 'parry (WS)', unnatural: Number(input.unnatural?.ws) || 0 }, rng);
+    const test = rollTest({ target: characteristics.ws ?? 0, modifiers: ctx.modifiers, label: 'parry (WS)', unnatural: Number(input.unnatural?.ws) || 0, system: input.system }, rng);
     test.characteristic = 'WS';
     ctx.test = test;
     ctx.success = test.success;
@@ -869,7 +874,7 @@ function resolveDodge(defender, rng, registry) {
     });
     if (defender.evasion?.modifier) ctx.modifiers.modifier = Number(defender.evasion.modifier) || 0;
     runCheckpoint(registry, CHECKPOINTS.EVASION, ctx);
-    const test = rollTest({ target: c.agility ?? c.ag ?? 0, modifiers: ctx.modifiers, label: 'dodge (Ag)', unnatural: Number(defender.unnatural?.ag) || 0 }, rng);
+    const test = rollTest({ target: c.agility ?? c.ag ?? 0, modifiers: ctx.modifiers, label: 'dodge (Ag)', unnatural: Number(defender.unnatural?.ag) || 0, system: defender.system }, rng);
     test.characteristic = 'Ag';
     return { mode: 'dodge', test, log: ctx.log };
 }
