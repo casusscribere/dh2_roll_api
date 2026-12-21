@@ -330,13 +330,18 @@ const FUNCTION_DEFS_RAW = [
     { name: 'parts_with_origin', params: [str('Tag'), opt(str('Kind'))], returns: 'number', summary: 'ship_build: how many parts (not the hull) carry the Origin tag; Kind "weapon" counts only weapon components — e.g. the Deathskulls check: parts_with_origin("Imperium", "weapon") <= 1.', scopes: {
         attacker: (c, [t, k]) => (c.ship?.parts ?? []).filter((p) => !p.isHull && partTags(p).includes(String(t).toLowerCase())
             && (k !== 'weapon' || p.isWeapon || ['prow', 'dorsal', 'port', 'starboard', 'keel', 'aft'].includes(p.location))).length } },
-    { name: 'parts_without_origin', params: [opt(str('Kind'))], returns: 'list', summary: 'ship_build: the names of the parts (not the hull) whose Origin tags share none of the faction\'s allowed tags (ship.allowedOrigins); [] when the faction allows anything. Kind "weapon" limits it to weapon components.', scopes: {
+    { name: 'parts_without_origin', params: [opt(str('Kind'))], returns: 'list', summary: 'ship_build: the names of the parts (not the hull) whose Origin tags share none of the faction\'s allowed tags (ship.allowedOrigins); [] when the faction allows anything. Parts with no tags are not judged. Kind "weapon" limits it to weapon components, "other" to the rest.', scopes: {
         attacker: (c, [k]) => {
             const allowed = (c.ship?.allowedOrigins ?? []).map((x) => String(x).toLowerCase());
             if (!allowed.length) return [];
-            return (c.ship?.parts ?? []).filter((p) => !p.isHull && !partTags(p).some((t) => allowed.includes(t))
-                && (k !== 'weapon' || p.isWeapon)).map((p) => p.name);
+            return (c.ship?.parts ?? []).filter((p) => !p.isHull && partTags(p).length && !partTags(p).some((t) => allowed.includes(t))
+                && (!k || (k === 'weapon' ? p.isWeapon : !p.isWeapon))).map((p) => p.name);
         } } },
+    { name: 'parts_named', params: [str('Text'), opt(str('Mode'))], returns: 'number', summary: 'ship_build: how many parts (not the hull) have the text in their name (case-blind); Mode "working" counts only parts that are not Disabled — e.g. Cargo Hauler (2): parts_named("Main Cargo Hold", "working") >= 2.', scopes: {
+        attacker: (c, [t, m]) => (c.ship?.parts ?? []).filter((p) => !p.isHull && String(p.name ?? '').toLowerCase().includes(String(t).toLowerCase())
+            && (m !== 'working' || (p.working !== false && !partDisabled(p)))).length } },
+    { name: 'parts_raising', params: [str('Stat')], returns: 'list', summary: 'ship_build: the names of the parts (not the hull) whose rules raise that ship stat (part.raises, arc-only bonuses included) — e.g. Ancient Grand Cruiser: no part may raise "armour".', scopes: {
+        attacker: (c, [st]) => (c.ship?.parts ?? []).filter((p) => !p.isHull && (p.raises ?? []).includes(String(st))).map((p) => p.name) } },
     { name: 'has_keyword', params: [str('Name')], returns: 'bool', summary: 'ship_build: the vessel carries the keyword (special rule) by name, spelling-blind.', scopes: {
         attacker: (c, [n]) => (c.ship?.keywords ?? []).some((k) => normName(k.name ?? k) === normName(n)) } },
     { name: 'keyword_count', params: [str('Group')], returns: 'number', summary: 'ship_build: how many of the vessel\'s keywords belong to that group (e.g. "Klan": Da Klanz allows exactly one).', scopes: {

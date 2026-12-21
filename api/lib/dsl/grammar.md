@@ -230,8 +230,8 @@ Other pipelines use qualified ids:
   `component.on_fire`; `component.working` = not disabled. **Ship conditions** (whole-ship states):
   `has_condition("Crippled")`, `has_condition("Fire Aboard")` / `ship.fire_aboard` (any part on fire, or set on a
   ship using the simplified rules, `ship.simplified_rules`). **Origin tags** are flat (`part.originTags`):
-  `has_origin("Imperium")`, `parts_with_origin("Imperium", "weapon")`, `parts_without_origin()` (parts sharing none
-  of `ship.allowedOrigins`); `ship.faction`; keywords: `has_keyword("…")`, `keyword_count("Klan")`.
+  `has_origin("Imperium")`, `parts_with_origin("Imperium", "weapon")`, `parts_without_origin(["weapon"|"other"])` (tagged parts sharing none
+  of `ship.allowedOrigins`); `ship.faction`; keywords: `has_keyword("…")`, `keyword_count("Klan")`; `parts_named("Main Cargo Hold", "working")`, `parts_raising("armour")`.
 
 Planned per ROADMAP.md: `ship_attack.*`.
 

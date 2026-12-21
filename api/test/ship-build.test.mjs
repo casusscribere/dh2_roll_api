@@ -317,3 +317,12 @@ ship "Da Klanz" { on ship_build.VALIDATE when keyword_count("Klan") != 1 then de
     const two = shipFindings(r, ship([macro('m1', ['Human', 'Imperium']), macro('m2', ['Human', 'Imperium', 'Adeptus Mechanicus'])]));
     assert.deepEqual(two.map((x) => x.kind).sort(), ['faction', 'faction', 'klan']);
 });
+
+test('built-ins present and powered; parts raising a stat', () => {
+    const r = new Registry().addAll(compile(`
+ship "Cargo Hauler (2)" { on ship_build.VALIDATE when parts_named("Main Cargo Hold", "working") < 2 then declare finding "built_in" "needs 2 powered Main Cargo Holds" value parts_named("Main Cargo Hold", "working") expected 2 }
+ship "Ancient" { on ship_build.VALIDATE when join(parts_raising("armour"), ", ") != "" then declare finding "restricted" join(parts_raising("armour"), ", ") }`));
+    const f = shipFindings(r, { parts: [{ name: 'Main Cargo Hold', refs: [] }, { name: 'Main Cargo Hold', refs: [], state: 'unpowered' },
+        { name: 'Armour Plating', refs: [], raises: ['armour'] }, { name: 'Hull', isHull: true, raises: ['armour'] }] });
+    assert.deepEqual(f.map((x) => [x.kind, x.value ?? x.message]), [['built_in', 1], ['restricted', 'Armour Plating']]);
+});
