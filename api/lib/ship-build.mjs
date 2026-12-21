@@ -65,6 +65,28 @@ function fold(base, contributions, onlyWorking) {
     return s;
 }
 
+/** The clauses a `declare modifier` may carry (GM 2026-12-21), copied onto each modifier-list entry. */
+export const MODIFIER_META = ['group', 'arc', 'min', 'action', 'gate', 'toggle', 'trigger', 'receivers', 'component', 'range', 'duration', 'against', 'shown'];
+
+/** An entry that applies only in some situation (an action, a circumstance, a toggle, a trigger, other ships, tests
+ *  against this ship, a component, or shown-only): listed, never added to the always-on stat tally. An arc does not
+ *  make it situational. */
+export const isSituational = (m) => !!(m.action || m.gate || m.toggle || m.trigger || m.receivers || m.against || m.component || m.shown);
+
+/**
+ * Morale damage after modifiers (GM ruling V23, 2026-12-21; Hold Fast! counts as one of them):
+ *   result = max(base + Σ deltas, min(base, highest minimum))
+ * Each modifier may state its own minimum ("−1, to a minimum of 1"); the highest one applies, and a minimum never
+ * raises damage that was already lower (0 stays 0). mods: [{ delta, min? }].
+ */
+export function moraleDamage(base, mods = []) {
+    const b = Math.max(0, Number(base) || 0);
+    const sum = mods.reduce((a, m) => a + (Number(m.delta) || 0), 0);
+    const mins = mods.map((m) => m.min).filter((x) => typeof x === 'number');
+    const floor = mins.length ? Math.min(b, Math.max(...mins)) : 0;
+    return Math.max(b + sum, floor, 0);
+}
+
 /** The modifier list: each source's rules declare entries; a whole-text source (firstOnly) is one entry. */
 export function shipModifiers(registry, ship, { index = null, system = 'rt1' } = {}) {
     const idx = (index ?? indexShipRules(registry)).modifiers;
@@ -75,7 +97,8 @@ export function shipModifiers(registry, ship, { index = null, system = 'rt1' } =
         runEffects(idx.unbound, ctx);
         for (const ref of src.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
         const items = ctx.declaredModifiers;
-        const entry = (text, its) => ({ text, parsed: its.map((x) => ({ stat: x.target, delta: x.delta, core: x.core, ...(x.set !== null ? { set: x.set } : {}) })),
+        const entry = (text, its) => ({ text, parsed: its.map((x) => ({ stat: x.target, delta: x.delta, core: x.core, ...(x.set !== null ? { set: x.set } : {}),
+                ...Object.fromEntries(MODIFIER_META.filter((k) => x[k] !== undefined && x[k] !== null).map((k) => [k, x[k]])) })),
             source: src.name, kind: src.kind, fromComponent: !!src.fromComponent });
         if (src.firstOnly) list.push(entry(src.text ?? null, items));
         else {
@@ -91,7 +114,10 @@ export function shipModifiers(registry, ship, { index = null, system = 'rt1' } =
     for (const m of list) {
         const src = m._src ?? m;
         for (const p of m.parsed) {
-            if (policy && policy.countsInTally(ship, src) && p.core && p.set === undefined) tally[p.core] = (tally[p.core] ?? 0) + p.delta;
+            if (policy && policy.countsInTally(ship, src) && p.core && p.set === undefined && !isSituational(p)) {
+                const key = p.arc ? `${p.core}_${p.arc}` : p.core;    // an arc-only Armour bonus totals under armour_prow …
+                tally[key] = (tally[key] ?? 0) + p.delta;
+            }
             if (policy && policy.adjustsPower(src, { target: p.stat })) powerAdjustments.push({ source: String(m.source).split(': ').slice(1).join(': ') || m.source, delta: p.delta, text: m.text });
         }
         delete m._src;

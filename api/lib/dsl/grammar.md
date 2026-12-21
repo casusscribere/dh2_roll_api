@@ -219,6 +219,19 @@ Other pipelines use qualified ids:
   functions `weapons_at`, `capacity_at`, `has_role`, `extras_count`, `extras_named`, `join`, `hull_name_has`.
   Space / Power totals are the engine's sums (`shipTotals`); the tally and the Power adjustments follow the
   system policy (`POLICIES.rt1.ship`, `lib/policies.mjs`; the `system` fact names the policy in force).
+  **Modifier clauses (GM 2026-12-21):** `declare modifier` may also carry `group "…"`, `arc "prow|port|starboard|aft"`,
+  `min <expr>`, `action "…"`, `gate "circumstance"`, `toggle "label"`, `trigger "…"`, `receivers "…"`,
+  `range <expr>`, `duration <expr>`, `component "type"`, `against` and `shown`; they travel on the entry. Entries with
+  action, gate, toggle, trigger, receivers, component, against or shown are situational (listed, not tallied); an
+  arc-only stat totals under `<core>_<arc>`. `moraleDamage(base, mods)` applies Morale damage modifiers:
+  `max(base + Σ delta, min(base, highest min))`.
+  **Component states:** `component.state` (the RT Core ladder: intact, unpowered, damaged, destroyed),
+  `component.disabled` (set, or automatic while unpowered / damaged / destroyed), `component.depressurised`,
+  `component.on_fire`; `component.working` = not disabled. **Ship conditions** (whole-ship states):
+  `has_condition("Crippled")`, `has_condition("Fire Aboard")` / `ship.fire_aboard` (any part on fire, or set on a
+  ship using the simplified rules, `ship.simplified_rules`). **Origin tags** are flat (`part.originTags`):
+  `has_origin("Imperium")`, `parts_with_origin("Imperium", "weapon")`, `parts_without_origin()` (parts sharing none
+  of `ship.allowedOrigins`); `ship.faction`; keywords: `has_keyword("…")`, `keyword_count("Klan")`.
 
 Planned per ROADMAP.md: `ship_attack.*`.
 

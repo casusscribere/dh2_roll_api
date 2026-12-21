@@ -549,13 +549,28 @@ class Parser {
                     if (this.isPunct(',')) this.next();
                     const value = this.parseExpr();
                     let core = null, set = null, text = null;
+                    // GM 2026-12-21 (voidship keyword review): where and when the entry applies. Strings name it,
+                    // expressions give numbers; `against` and `shown` are bare flags. None of them changes `value`.
+                    const meta = {};
+                    const STR = { group: 'a modifier group', arc: 'an arc (prow, port, starboard, aft)', action: 'an action name',
+                        gate: 'a circumstance name', toggle: 'a toggle label', trigger: 'a trigger name', receivers: 'who receives it',
+                        component: 'a component type' };
+                    const EXPR = new Set(['min', 'range', 'duration']);
+                    const FLAG = new Set(['against', 'shown']);
                     for (;;) {
                         if (this.isKw('core')) { this.next(); core = this.expectString('a ship stat'); }
                         else if (this.isKw('set')) { this.next(); set = this.parseExpr(); }
                         else if (this.isKw('text')) { this.next(); text = this.expectString('the sentence'); }
-                        else break;
+                        else {
+                            const t = this.peek();
+                            const k = t.type === 'ident' ? t.value : null;
+                            if (k && Object.hasOwn(STR, k)) { this.next(); meta[k] = this.expectString(STR[k]); }
+                            else if (k && EXPR.has(k)) { this.next(); meta[k] = this.parseExpr(); }
+                            else if (k && FLAG.has(k)) { this.next(); meta[k] = true; }
+                            else break;
+                        }
                     }
-                    return { type: 'Action', action: 'declare_modifier', target, value, core, set, text };
+                    return { type: 'Action', action: 'declare_modifier', target, value, core, set, text, meta };
                 }
                 if (this.isKw('event')) {
                     this.next();

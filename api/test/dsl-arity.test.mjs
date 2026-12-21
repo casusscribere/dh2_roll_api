@@ -171,9 +171,9 @@ test('arity: an optional argument may be omitted, and the call still works', () 
     // `default` is optional exactly where the implementation defines the omitted
     // case (num(undefined) === 0) — condition_severity/_duration and
     // circumstance_severity. It is REQUIRED for quality_level/trait_level, whose
-    // implementation propagates undefined (the D-2 NaN path).
+    // implementation propagates undefined (the D-2 NaN path). parts_with_origin / parts_without_origin take an optional Kind ("weapon").
     const optional = FUNCTION_DEFS.filter((d) => d.params.some((p) => p.optional)).map((d) => d.name);
-    assert.deepEqual(optional.sort(), ['circumstance_severity', 'condition_duration', 'condition_severity']);
+    assert.deepEqual(optional.sort(), ['circumstance_severity', 'condition_duration', 'condition_severity', 'parts_with_origin', 'parts_without_origin']);
 
     const ctx = {
         modifiers: {},

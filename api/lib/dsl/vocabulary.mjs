@@ -144,8 +144,16 @@ export const FACT_DEFS = [
     { name: 'system', type: 'string', summary: 'The rule system in force ("dh2", "rt1"): the policy object the request selected (POLICIES, lib/policies.mjs). Gate behaviour that differs between lines on it.', scopes: {
         attacker: (c) => String(c.system ?? 'dh2') } },
     // --- ship_build pipeline (RT voidships): the part being read and the ship --
-    { name: 'working', type: 'bool', summary: 'ship_build.COMPONENTS: the part is working (not damaged, destroyed, unpowered, depressurised or disabled). Stat effects need NOT gate on it: the engine counts a broken part\'s contributions in the nominal line and leaves them out of the current one. Use it for effects that exist only while broken (or only while working, in both lines). Scope: component.', scopes: {
-        component: (c) => c.part?.working !== false } },
+    { name: 'working', type: 'bool', summary: 'ship_build.COMPONENTS: the part is working: not Disabled (GM ruling V39, 2026-12-21 — a depressurised or burning part still works; RT Core p.223). Stat effects need NOT gate on it: the engine counts a broken part\'s contributions in the nominal line and leaves them out of the current one. Use it for effects that exist only while broken (or only while working, in both lines). Scope: component.', scopes: {
+        component: (c) => c.part?.working !== false && !partDisabled(c.part) } },
+    { name: 'state', type: 'string', summary: 'ship_build: the part\'s Component State on the RT Core ladder (p.222): "intact", "unpowered", "damaged" or "destroyed" (worse replaces better). Depressurised and On fire are separate flags. Scope: component.', scopes: {
+        component: (c) => partState(c.part) } },
+    { name: 'disabled', type: 'bool', summary: 'ship_build: the part is Disabled — set directly (BFK p.115: "stopped working for some reason, and must be repaired") or automatically while it is unpowered, damaged or destroyed (GM ruling V39). Scope: component.', scopes: {
+        component: (c) => partDisabled(c.part) } },
+    { name: 'depressurised', type: 'bool', summary: 'ship_build: the part is depressurised (RT Core p.223). A flag beside the ladder: the part still works for crew in void-suits. Scope: component.', scopes: {
+        component: (c) => !!c.part?.depressurised } },
+    { name: 'on_fire', type: 'bool', summary: 'ship_build: the part is on fire (RT Core p.223). A flag beside the ladder, like depressurised (GM ruling V40); any burning part puts the ship under the Fire Aboard condition. Scope: component.', scopes: {
+        component: (c) => !!c.part?.onFire } },
     { name: 'variable', type: 'number', summary: 'ship_build.COMPONENTS: the part\'s variable amount (e.g. Power allocated to Field Bracing); 0 if none — check component.has_variable. Scope: component.', scopes: {
         component: (c) => num(c.part?.variable) } },
     { name: 'has_variable', type: 'bool', summary: 'ship_build.COMPONENTS: the part has a variable amount set. Scope: component.', scopes: {
@@ -170,6 +178,12 @@ export const FACT_DEFS = [
         ship: (c) => !!c.ship?.hull?.capacity } },
     { name: 'capacity_printed', type: 'string', summary: 'ship_build: the hull\'s Weapon Capacity as printed ("Prow 1, Port 1, Starboard 1"). Scope: ship.', scopes: {
         ship: (c) => String(c.ship?.hull?.capacityPrinted ?? '') } },
+    { name: 'fire_aboard', type: 'bool', summary: 'ship_build: the ship condition Fire Aboard holds — some part is on fire, or (simplified rules, BFK p.115) the condition was set on the ship itself (GM ruling V40). Scope: ship.', scopes: {
+        ship: (c) => shipConditions(c.ship).includes('Fire Aboard') } },
+    { name: 'simplified_rules', type: 'bool', summary: 'ship_build: the ship uses BFK\'s simplified NPC rules (p.114–115): Fire Aboard is a ship condition with its own effects and components do not catch fire. Scope: ship.', scopes: {
+        ship: (c) => !!c.ship?.simplifiedRules } },
+    { name: 'faction', type: 'string', summary: 'ship_build: the vessel\'s Faction tag ("Imperium", "Ork", …; "" if none). Special rules attached to a faction apply to every vessel with that tag. Scope: ship.', scopes: {
+        ship: (c) => String(c.ship?.faction ?? '') } },
     { name: 'hull_class', type: 'string', summary: 'ship_build: the hull class ("transport", "raider", "frigate", "light_cruiser", "cruiser", …; "" if unknown). Scope: ship.', scopes: {
         ship: (c) => String(c.ship?.hull?.hullClass ?? '') } },
 ];
@@ -211,6 +225,28 @@ const renderParams = (params) => {
 };
 
 /** Functions. Same shape: per-scope implementations, attacker = unscoped. */
+// --- voidship component states and ship conditions (GM rulings V13, V39, V40; 2026-12-21) ---
+const LADDER = ['intact', 'unpowered', 'damaged', 'destroyed'];
+/** The part's rung on the RT Core ladder (p.222); the legacy `working: false` with no state reads as damaged. */
+function partState(p) {
+    const s = String(p?.state ?? '').toLowerCase();
+    return LADDER.includes(s) ? s : 'intact';
+}
+/** Disabled: set directly, or automatically while unpowered, damaged or destroyed (V39). */
+function partDisabled(p) {
+    return !!p?.disabled || ['unpowered', 'damaged', 'destroyed'].includes(partState(p));
+}
+/** Whole-ship conditions: those set on the ship (Crippled, …) plus Fire Aboard while any part burns (V40). */
+function shipConditions(ship) {
+    const out = [...(ship?.conditions ?? [])].map(String);
+    if (!out.includes('Fire Aboard') && (ship?.parts ?? []).some((p) => p.onFire)) out.push('Fire Aboard');
+    return out;
+}
+/** A part's flat Origin tags, lower-cased. */
+function partTags(p) {
+    return (p?.originTags ?? p?.origin_tags ?? []).map((t) => String(t).toLowerCase());
+}
+
 const FUNCTION_DEFS_RAW = [
     { name: 'has_quality', params: [str('Name')], returns: 'bool', summary: 'Weapon has the named quality. Prefix match — "Proven (3)" matches has_quality("Proven"). Scopes: attacker/weapon (default) or opposing_weapon (the parried weapon).', scopes: {
         attacker: (c, [n]) => hasQuality(c.qualities, String(n)),
@@ -228,8 +264,9 @@ const FUNCTION_DEFS_RAW = [
     { name: 'trait_level', params: [str('Name'), val('default')], returns: 'number', summary: 'Numeric level parsed from a trait like "Brutal Charge (3)" → 3; returns default if absent/unnumbered. Scopes: attacker (default) or target.', scopes: {
         attacker: (c, [n, d]) => qualityLevel(c.traits, String(n), d),
         target: (c, [n, d]) => qualityLevel(c.target?.traits, String(n), d) } },
-    { name: 'has_condition', params: [str('Name')], returns: 'bool', summary: 'A named Condition is active on the character (from conditions[] / statuses[]), e.g. "On Fire", "Full Aim", "Stunned".', scopes: {
-        attacker: (c, [n]) => hasNamed(c.statuses ?? c.actor?.statuses, n) } },
+    { name: 'has_condition', params: [str('Name')], returns: 'bool', summary: 'A named Condition is active on the character (from conditions[] / statuses[]), e.g. "On Fire", "Full Aim", "Stunned". In ship_build it reads the ship\'s conditions — whole-ship states: Crippled, and Fire Aboard while any part is on fire (GM rulings V13, V40).', scopes: {
+        attacker: (c, [n]) => (c.ship ? shipConditions(c.ship).some((x) => normName(x) === normName(n))
+            : hasNamed(c.statuses ?? c.actor?.statuses, n)) } },
     { name: 'has_circumstance', params: [str('Name')], returns: 'bool', summary: 'A named environmental Circumstance is in effect (from circumstances[]). In ship_build it reads the ship\'s circumstances (ship.circumstances, set by the GM or, in Foundry, by environmental cues such as auras): conditional effects ("+10 Detection while in orbit") gate on it and count only while it holds. With buildShip({ conditional: true }) a circumstance not in force still lets the branch run, and its contributions are kept as "conditional" (listed, never counted). Replaces the voidship-only situation() (GM 2026-12-21).', scopes: {
         attacker: (c, [n]) => {
             if (!c.ship) return hasNamed(c.circumstances ?? c.actor?.circumstances, n);
@@ -288,6 +325,22 @@ const FUNCTION_DEFS_RAW = [
         attacker: (c, [k]) => (c.ship?.extras ?? []).filter((x) => x.kind === String(k)).map((x) => x.name) } },
     { name: 'join', params: [val('list'), str('Separator')], returns: 'string', summary: 'The items of a list as text, e.g. join(extras_named("past_history"), ", ").', scopes: {
         attacker: (c, [l, sep]) => (Array.isArray(l) ? l : []).join(String(sep)) } },
+    { name: 'has_origin', params: [str('Tag')], returns: 'bool', summary: 'ship_build: the current part carries the Origin tag (flat tags, GM 2026-12-21: an Adeptus Mechanicus part carries Human, Imperium and Adeptus Mechanicus). Case-blind.', scopes: {
+        attacker: (c, [t]) => partTags(c.part).includes(String(t).toLowerCase()) } },
+    { name: 'parts_with_origin', params: [str('Tag'), opt(str('Kind'))], returns: 'number', summary: 'ship_build: how many parts (not the hull) carry the Origin tag; Kind "weapon" counts only weapon components — e.g. the Deathskulls check: parts_with_origin("Imperium", "weapon") <= 1.', scopes: {
+        attacker: (c, [t, k]) => (c.ship?.parts ?? []).filter((p) => !p.isHull && partTags(p).includes(String(t).toLowerCase())
+            && (k !== 'weapon' || p.isWeapon || ['prow', 'dorsal', 'port', 'starboard', 'keel', 'aft'].includes(p.location))).length } },
+    { name: 'parts_without_origin', params: [opt(str('Kind'))], returns: 'list', summary: 'ship_build: the names of the parts (not the hull) whose Origin tags share none of the faction\'s allowed tags (ship.allowedOrigins); [] when the faction allows anything. Kind "weapon" limits it to weapon components.', scopes: {
+        attacker: (c, [k]) => {
+            const allowed = (c.ship?.allowedOrigins ?? []).map((x) => String(x).toLowerCase());
+            if (!allowed.length) return [];
+            return (c.ship?.parts ?? []).filter((p) => !p.isHull && !partTags(p).some((t) => allowed.includes(t))
+                && (k !== 'weapon' || p.isWeapon)).map((p) => p.name);
+        } } },
+    { name: 'has_keyword', params: [str('Name')], returns: 'bool', summary: 'ship_build: the vessel carries the keyword (special rule) by name, spelling-blind.', scopes: {
+        attacker: (c, [n]) => (c.ship?.keywords ?? []).some((k) => normName(k.name ?? k) === normName(n)) } },
+    { name: 'keyword_count', params: [str('Group')], returns: 'number', summary: 'ship_build: how many of the vessel\'s keywords belong to that group (e.g. "Klan": Da Klanz allows exactly one).', scopes: {
+        attacker: (c, [g]) => (c.ship?.keywords ?? []).filter((k) => normName(k.group ?? '') === normName(g)).length } },
     { name: 'hull_name_has', params: [str('Text')], returns: 'bool', summary: 'ship_build: the ship\'s hull name contains the text (case-blind) — "Valid hulls: Sword-class only".', scopes: {
         attacker: (c, [t]) => String(c.ship?.hull?.label ?? '').toLowerCase().includes(String(t).toLowerCase()) } },
 ];

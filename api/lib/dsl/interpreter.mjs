@@ -234,10 +234,14 @@ export function applyAction(action, ctx, meta = {}) {
             break;
         case 'declare_modifier':
             // one entry of the ship's modifier list (ship_build.MODIFIERS)
-            (ctx.declaredModifiers ??= []).push({
-                target: action.target, delta: evalNode(action.value, ctx), core: action.core ?? null,
-                set: action.set ? evalNode(action.set, ctx) : null, text: action.text ?? null,
-            });
+            {
+                const m = {
+                    target: action.target, delta: evalNode(action.value, ctx), core: action.core ?? null,
+                    set: action.set ? evalNode(action.set, ctx) : null, text: action.text ?? null,
+                };
+                for (const [k, v] of Object.entries(action.meta ?? {})) m[k] = (v && typeof v === 'object') ? evalNode(v, ctx) : v;
+                (ctx.declaredModifiers ??= []).push(m);
+            }
             break;
         case 'declare_scatter_hit':
             // this HIT scatters (Indirect (X), p.147): the engine rolls the

@@ -240,3 +240,80 @@ test('POST /api/ship: a rule set whose hash collides with another is never serve
     assert.notEqual(dispatch('POST', '/api/ship', { dsl: [RULES + '\n'] }).body.dslKey, r.body.dslKey);
     _SHIP_RULES.clear();
 });
+
+// --- GM voidship keyword review (2026-12-21): modifier clauses, Morale damage, component states, origin tags ---
+import { moraleDamage, isSituational } from '../lib/ship-build.mjs';
+
+test('declare modifier clauses travel on the entry; situational ones stay out of the tally; arcs total apart', () => {
+    const r = new Registry().addAll(compile(`
+ship "Plates" { meta { ref "p" } on ship_build.MODIFIERS then declare modifier "Armour (prow)" 2 core "armour" arc "prow" group "Ship stats" text "+2 Armour in its front arc only"; declare modifier "Ramming damage" 0 group "Ramming and Boarding" action "Ramming" text "1d5 additional damage when ramming" }
+ship "Tomes" { meta { ref "t" } on ship_build.MODIFIERS then declare modifier "Forbidden Lore tests" 10 group "Crew tests" gate "Aboard" toggle "GM deems applicable" text "t" }
+ship "Geo" { meta { ref "g" } on ship_build.MODIFIERS then declare modifier "Morale damage" -1 min 1 group "Morale damage" text "g" }
+ship "Dark" { meta { ref "d" } on ship_build.MODIFIERS then declare modifier "Augury against this ship" -20 group "Against this ship" against action "Active Augury" text "d" }
+ship "Aura" { meta { ref "a" } on ship_build.MODIFIERS then declare modifier "Piloting and Navigation tests" 5 group "Auras" receivers "allied ships" range 10 duration 2 text "a" }
+ship "Misc" { meta { ref "m" } on ship_build.MODIFIERS then declare modifier "Core Architecture" 0 group "Miscellaneous" shown text "m" }`));
+    const ship = { source: 'custom', modifierSources: ['p', 't', 'g', 'd', 'a', 'm'].map((x) => ({ name: x, refs: [x], kind: 'other' })) };
+    const out = shipModifiers(r, ship, { system: 'rt1' });
+    const by = Object.fromEntries(out.modifiers.flatMap((m) => m.parsed).map((p) => [p.stat, p]));
+    assert.equal(by['Armour (prow)'].arc, 'prow');
+    assert.equal(by['Ramming damage'].action, 'Ramming');
+    assert.deepEqual([by['Forbidden Lore tests'].gate, by['Forbidden Lore tests'].toggle], ['Aboard', 'GM deems applicable']);
+    assert.equal(by['Morale damage'].min, 1);
+    assert.equal(by['Augury against this ship'].against, true);
+    assert.deepEqual([by['Piloting and Navigation tests'].range, by['Piloting and Navigation tests'].duration], [10, 2]);
+    assert.equal(by['Core Architecture'].shown, true);
+    assert.deepEqual(out.tally, { armour_prow: 2 });
+    assert.equal(isSituational(by['Armour (prow)']), false);
+    assert.equal(isSituational(by['Forbidden Lore tests']), true);
+});
+
+test('moraleDamage: sum the deltas, then the highest minimum, never raising lower damage (V23)', () => {
+    const mods = [{ delta: 2 }, { delta: -4, min: 0 }, { delta: -1, min: 1 }];
+    assert.equal(moraleDamage(2, mods), 1);          // the GM's examples
+    assert.equal(moraleDamage(7, mods), 4);
+    assert.equal(moraleDamage(0, mods), 0);          // a minimum never raises damage that was lower
+    assert.equal(moraleDamage(5, [{ delta: -1, min: 1 }, { delta: -3, min: 1 }]), 1);   // Hold Fast! with 2 DoS + Bizarre Geometries
+    assert.equal(moraleDamage(5, []), 5);
+});
+
+test('component states: Disabled follows the ladder; depressurised and burning parts still work; Fire Aboard', () => {
+    const r = new Registry().addAll(compile(`
+component "Probe" { on ship_build.VALIDATE then declare finding "state" component.state value component.disabled expected component.working field component.on_fire }
+ship "Fire" { on ship_build.VALIDATE when ship.fire_aboard and has_condition("Fire Aboard") then declare finding "fire" "Fire Aboard" }
+ship "Crip" { on ship_build.VALIDATE when has_condition("Crippled") then declare finding "crippled" "Crippled" }`));
+    const parts = [
+        { name: 'a', refs: ['x'], state: 'unpowered' },
+        { name: 'b', refs: ['x'], depressurised: true },
+        { name: 'c', refs: ['x'], onFire: true },
+        { name: 'd', refs: ['x'], disabled: true },
+        { name: 'e', refs: ['x'], state: 'destroyed' },
+    ];
+    // bind the probe to the parts: index it as unbound component rule run per part via a ref
+    const probe = new Registry().addAll(compile('component "Probe" { meta { ref "x" } on ship_build.VALIDATE then declare finding "state" component.state value component.disabled expected component.working field component.on_fire }'));
+    const f = shipFindings(probe, { parts });
+    assert.deepEqual(f.map((x) => [x.part, x.message, x.value, x.expected, x.field]), [
+        ['a', 'unpowered', true, false, false],
+        ['b', 'intact', false, true, false],
+        ['c', 'intact', false, true, true],
+        ['d', 'intact', true, false, false],
+        ['e', 'destroyed', true, false, false],
+    ]);
+    const kinds = shipFindings(r, { parts, conditions: ['Crippled'] }).map((x) => x.kind);
+    assert.ok(kinds.includes('fire') && kinds.includes('crippled'));
+    assert.ok(!shipFindings(r, { parts: [{ name: 'z', refs: [] }] }).some((x) => x.kind === 'fire'));
+    assert.ok(shipFindings(r, { parts: [], conditions: ['Fire Aboard'], simplifiedRules: true }).some((x) => x.kind === 'fire'));
+});
+
+test('origin tags are flat; the Deathskulls check counts Imperium weapons; faction parts; klan count', () => {
+    const r = new Registry().addAll(compile(`
+ship "Deathskulls" { on ship_build.VALIDATE when parts_with_origin("Imperium", "weapon") > 1 then declare finding "faction" "Deathskulls: at most one Imperium weapon" value parts_with_origin("Imperium", "weapon") }
+ship "Faction parts" { on ship_build.VALIDATE when join(parts_without_origin(), ", ") != "" then declare finding "faction" join(parts_without_origin(), ", ") }
+ship "Da Klanz" { on ship_build.VALIDATE when keyword_count("Klan") != 1 then declare finding "klan" "exactly one klan" value keyword_count("Klan") }`));
+    const ship = (parts, keywords = []) => ({ faction: 'Ork', allowedOrigins: ['Ork'], keywords, parts });
+    const macro = (n, tags) => ({ name: n, refs: [], isWeapon: true, originTags: tags });
+    const one = shipFindings(r, ship([macro('m1', ['Human', 'Imperium']), macro('m2', ['Xenos', 'Ork'])], [{ name: 'Deathskulls', group: 'Klan' }]));
+    assert.deepEqual(one.map((x) => x.kind), ['faction']);          // only the Faction-parts check: m1 is not Ork
+    assert.equal(one[0].message, 'm1');
+    const two = shipFindings(r, ship([macro('m1', ['Human', 'Imperium']), macro('m2', ['Human', 'Imperium', 'Adeptus Mechanicus'])]));
+    assert.deepEqual(two.map((x) => x.kind).sort(), ['faction', 'faction', 'klan']);
+});
