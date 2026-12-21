@@ -438,13 +438,39 @@ test('serve-static: unknown paths 404 and traversal attempts cannot escape docs/
 // tools/sync-chargen.mjs — never over the committed api/data/chargen/pack.mjs
 // ════════════════════════════════════════════════════════════════════════════
 const PACK_OUT = join(SANDBOX, 'api', 'data', 'chargen', 'pack.mjs');
-function writeCorpus(dir, { duplicateTalentIds = false } = {}) {
+function writeCorpus(dir, { duplicateTalentIds = false, overlayV2 = false } = {}) {
     const w = (rel, obj) => {
         mkdirSync(dirname(join(dir, rel)), { recursive: true });
         writeFileSync(join(dir, rel), JSON.stringify(obj, null, 2));
     };
     const prov = (p) => ({ _source: `src_dh2_core_p${p}`, _book_page: p - 1 });
-    w('_errata_overrides.json', {
+    if (overlayV2) w('_errata_overrides.json', {
+        $schema_version: '2.0', data_overrides: {},
+        patches: [
+            {
+                id: 'e1', status: 'in_scope', _source_quote: 'PROSE errata quote', _source: 'src_dh2_errata_p9',
+                targets: [{ file: 'data/elite_advances.json', section: 'entries', id: 'psyker', path: 'prerequisites',
+                    mode: 'set', printed_value: ['WP 40'], errata_value: ['WP 40', 'Not Untouchable'], apply: 'yes' }],
+            },
+            {
+                id: 'e2', status: 'in_scope',
+                targets: [{ file: 'data/talents.json', section: 'tier_1', id: 'blademaster', path: 'aptitudes',
+                    mode: 'set', printed_value: ['Weapon Skill'], errata_value: ['HELD'], apply: 'hold_for_gm' }],
+            },
+            {
+                id: 'e3', status: 'in_scope',
+                targets: [{ file: 'data/skills.json', section: 'entries', id: 'awareness', path: 'characteristic',
+                    mode: 'set', printed_value: 'wp', errata_value: 'per' }],
+            },
+            { id: 'e4', status: 'pending_target', targets: [] },
+            {
+                id: 'e5', status: 'in_scope',
+                targets: [{ file: 'data/talents.json', section: 'tier_2', id: 'crushing_blow', path: 'aptitudes',
+                    mode: 'replace_text', printed_excerpt: 'x', errata_text: 'y' }],
+            },
+        ],
+    });
+    else w('_errata_overrides.json', {
         data_overrides: {
             talents: {
                 patches: [
@@ -607,6 +633,27 @@ test('sync-chargen: duplicate slug refs fail the sync instead of silently collid
     const r = await capture(() => importScript('tools/sync-chargen.mjs', 'dup'));
     assert.ok(r.threw, 'a duplicate ref must throw');
     assert.match(String(r.threw.message), /duplicate ref: dh2:talent:blademaster/);
+});
+
+// Runs LAST in the sync-chargen block: it overwrites the sandbox PACK_OUT the
+// memoised runSyncChargen() result above reads.
+test('sync-chargen: applies the v2 errata overlay (targets[]): set, held skipped, mismatch warned', async () => {
+    process.env.CORPUS_DIR = writeCorpus(scratch('corpus-v2'), { overlayV2: true });
+    const r = await capture(() => importScript('tools/sync-chargen.mjs', 'v2'));
+    if (r.threw) throw r.threw;
+    const whole = readFileSync(PACK_OUT, 'utf8');
+    const { CHARGEN_PACK: pack } = await import(pathToFileURL(PACK_OUT).href + '?case=v2');
+    assert.deepEqual(pack.eliteAdvances[0].prerequisites, ['WP 40', 'Not Untouchable'], 'in_scope set target applied');
+    assert.deepEqual(pack.talents.find((t) => t.id === 'blademaster').aptitudes, ['Weapon Skill'],
+        'hold_for_gm target is never applied');
+    assert.equal(pack.skills[0].characteristic, 'int', 'printed-value mismatch keeps the book value');
+    assert.deepEqual(pack.talents.find((t) => t.id === 'crushing_blow').aptitudes, ['Strength', 'Offence']);
+    const err = r.err.join('\n');
+    assert.match(err, /e3: awareness: characteristic: printed "wp" != current "int"/);
+    assert.match(err, /e5: crushing_blow: aptitudes: not a string/);
+    assert.match(r.out.join('\n'), /errata: .* 2 target\(s\) skipped/);
+    assert.ok(!whole.includes('PROSE errata quote') && !whole.includes('src_dh2_errata_p9'),
+        'overlay metadata never reaches the pack');
 });
 
 // ════════════════════════════════════════════════════════════════════════════

@@ -140,6 +140,15 @@ test('citationOf prefers the text provenance pair, falling back to the entry pai
         citationOf({ _source: 'src_dh2_without' }),
         { book: 'Enemies Without', page: null, source: 'src_dh2_without' });
     assert.deepEqual(citationOf({}), { book: null, page: null, source: null });
+    // re-ingest shape: `_text_source` equal to `_source` and no `_text_book_page`
+    // → the pair is still whole, so `_book_page` is the text's printed page…
+    assert.deepEqual(
+        citationOf({ _source: 'src_dh2_core_p59', _book_page: 58, _text_source: 'src_dh2_core_p59', _text_pdf_pages: [59] }),
+        { book: 'Core Rulebook', page: 58, source: 'src_dh2_core_p59' });
+    // …but a text source on a DIFFERENT page never borrows the stat page
+    assert.deepEqual(
+        citationOf({ _source: 'src_dh2_core_p59', _book_page: 58, _text_source: 'src_dh2_core_p60' }),
+        { book: 'Core Rulebook', page: null, source: 'src_dh2_core_p60' });
 });
 
 // ---- D-N: the overlay must never be committed or built into the Pages site --

@@ -45,6 +45,14 @@ test('compound paren grants: fixed segments grant, "or" segments choose', () => 
     assert.deepEqual(r.choices[0].options, ['Weapon Training (Flame)', 'Weapon Training (Las)']);
 });
 
+test('a printed "and" before the last paren segment is a connective, not a speciality (Outcast, Core p.58)', () => {
+    const r = expandGrant('Weapon Training (Chain, and Las or Solid Projectile)');
+    assert.deepEqual(r.grants, ['Weapon Training (Chain)']);
+    assert.equal(r.choices.length, 1);
+    assert.equal(r.choices[0].key, 'Weapon Training (Las or Solid Projectile)');
+    assert.deepEqual(r.choices[0].options, ['Weapon Training (Las)', 'Weapon Training (Solid Projectile)']);
+});
+
 test('placeholder specs ("chosen group", "one weapon group") become WRITE-IN choices', () => {
     for (const [text, base] of [['Enemy (chosen group)', 'Enemy'], ['Weapon Training (one weapon group)', 'Weapon Training']]) {
         const r = expandGrant(text);

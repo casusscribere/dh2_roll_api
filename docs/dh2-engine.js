@@ -344,14 +344,28 @@
     // after the Phenomena roll (reroll_phenomena, riders)
     POWER_PERILS: "power.PERILS",
     // after a Perils of the Warp roll
-    POWER_EFFECT: "power.EFFECT"
+    POWER_EFFECT: "power.EFFECT",
     // the power resolves (rider damage, narrative effects)
+    // --- ship_build pipeline (RT voidships): the first pipeline that rolls no
+    //     dice. lib/ship-build.mjs owns the fold (base → set → += per stat);
+    //     rules contribute stat effects per part and adjust the folded line. ---
+    SHIP_BASE: "ship_build.BASE",
+    // once per ship, before the parts (base values every vessel has)
+    SHIP_COMPONENTS: "ship_build.COMPONENTS",
+    // once per part (hull, component, upgrade/history), component scope bound
+    SHIP_DERIVED: "ship_build.DERIVED",
+    // once per stat line, after the fold (house rules: `set armour = …`)
+    SHIP_MODIFIERS: "ship_build.MODIFIERS",
+    // once per modifier source (a rules text on the ship): `declare modifier …`
+    SHIP_VALIDATE: "ship_build.VALIDATE"
+    // checks: once per part (bound rules) and once for the ship: `declare finding …`
   });
   var PIPELINES = Object.freeze({
     attack: Object.values(CHECKPOINTS).filter((c) => !c.includes(".")),
     test: Object.values(CHECKPOINTS).filter((c) => c.startsWith("test.")),
     upkeep: Object.values(CHECKPOINTS).filter((c) => c.startsWith("upkeep.")),
-    power: Object.values(CHECKPOINTS).filter((c) => c.startsWith("power."))
+    power: Object.values(CHECKPOINTS).filter((c) => c.startsWith("power.")),
+    ship_build: Object.values(CHECKPOINTS).filter((c) => c.startsWith("ship_build."))
   });
   var CHECKPOINT_SET = new Set(Object.values(CHECKPOINTS));
   var Registry = class {
@@ -561,7 +575,11 @@
     "condition",
     "configuration",
     "mechanic",
-    "miscellaneous"
+    "miscellaneous",
+    "component",
+    "hull",
+    "ship"
+    // ship_build labels (RT voidships)
   ]);
   var ACTION_TYPES = /* @__PURE__ */ new Set(["Half", "Full", "Reaction", "Free"]);
   var CURRENT_DSL_VERSION = 3;
@@ -757,7 +775,7 @@
     parseRule() {
       const kindTok = this.peek();
       if (kindTok.type !== "ident" || !RULE_KINDS.has(kindTok.value)) {
-        throw this.err("Expected a rule kind (quality | talent | trait | circumstance | condition | configuration | mechanic | miscellaneous)");
+        throw this.err("Expected a rule kind (quality | talent | trait | circumstance | condition | configuration | mechanic | miscellaneous | component | hull | ship)");
       }
       this.next();
       const name = this.expectString("a quoted rule name");
@@ -1108,6 +1126,49 @@
             this.next();
             return { type: "Action", action: "declare_scatter_hit", value: this.parseExpr() };
           }
+          if (this.isKw("finding")) {
+            this.next();
+            const kind = this.expectString("a finding kind");
+            if (this.isPunct(",")) this.next();
+            const message = this.parseExpr();
+            let value = null, expected = null, field = null, source = null;
+            for (; ; ) {
+              if (this.isKw("value")) {
+                this.next();
+                value = this.parseExpr();
+              } else if (this.isKw("expected")) {
+                this.next();
+                expected = this.parseExpr();
+              } else if (this.isKw("field")) {
+                this.next();
+                field = this.parseExpr();
+              } else if (this.isKw("source")) {
+                this.next();
+                source = this.expectString("a citation");
+              } else break;
+            }
+            return { type: "Action", action: "declare_finding", kind, message, value, expected, field, source };
+          }
+          if (this.isKw("modifier")) {
+            this.next();
+            const target = this.expectString("what the modifier applies to");
+            if (this.isPunct(",")) this.next();
+            const value = this.parseExpr();
+            let core = null, set = null, text = null;
+            for (; ; ) {
+              if (this.isKw("core")) {
+                this.next();
+                core = this.expectString("a ship stat");
+              } else if (this.isKw("set")) {
+                this.next();
+                set = this.parseExpr();
+              } else if (this.isKw("text")) {
+                this.next();
+                text = this.expectString("the sentence");
+              } else break;
+            }
+            return { type: "Action", action: "declare_modifier", target, value, core, set, text };
+          }
           if (this.isKw("event")) {
             this.next();
             const name = this.expectString("an event name");
@@ -1118,7 +1179,7 @@
             }
             return { type: "Action", action: "emit", name, text };
           }
-          throw this.err("Expected 'test', 'status', 'table_roll', 'armour_damage', 'damage', 'smoke', 'scatter_hit' or 'event' after declare");
+          throw this.err("Expected 'test', 'status', 'table_roll', 'armour_damage', 'damage', 'smoke', 'scatter_hit', 'finding', 'modifier' or 'event' after declare");
         }
         case "bump_quality": {
           this.next();
@@ -1267,7 +1328,7 @@
   var nameOf = (x) => x && typeof x === "object" ? String(x.name ?? "") : String(x ?? "");
   var hasNamed = (list, name) => (list ?? []).some((x) => normName(nameOf(x)).startsWith(normName(name)));
   var findNamed = (list, name) => (list ?? []).find((x) => normName(nameOf(x)).startsWith(normName(name)));
-  var SCOPE_NAMES = ["attacker", "target", "weapon", "opposing_weapon"];
+  var SCOPE_NAMES = ["attacker", "target", "weapon", "opposing_weapon", "ship", "component"];
   var FACT_DEFS = [
     // --- weapon / actor ------------------------------------------------------
     { name: "is_melee", type: "bool", summary: "The attack is a melee attack.", scopes: {
@@ -1343,8 +1404,9 @@
     { name: "full_aim", type: "bool", summary: 'Aiming as a Full Action (Aim dropdown = Full, or a "Full Aim" status). The aim bonus is +20.', scopes: {
       attacker: (c) => c.aimValue === 20 || hasNamed(c.statuses, "Full Aim")
     } },
-    { name: "location", type: "string", summary: 'The current hit location (e.g. "Head"). Meaningful in the per-hit damage stages.', scopes: {
-      attacker: (c) => c.location ?? ""
+    { name: "location", type: "string", summary: 'The current hit location (e.g. "Head"). Meaningful in the per-hit damage stages. Scope component (ship_build): where the part is fitted ("prow", "essential", "hull", \u2026).', scopes: {
+      attacker: (c) => c.location ?? "",
+      component: (c) => String(c.part?.location ?? "")
     } },
     { name: "damage_type", type: "string", summary: "The weapon damage type: Impact, Energy, Explosive, or Rending (rules may override it, e.g. Sanctified \u2192 Holy).", scopes: {
       attacker: (c) => c.damageType ?? "",
@@ -1424,6 +1486,55 @@
     } },
     { name: "firing_both", type: "bool", summary: "Firing both weapons this turn (set via combat.firingBoth).", scopes: {
       attacker: (c) => !!c.combat?.firingBoth
+    } },
+    { name: "system", type: "string", summary: 'The rule system in force ("dh2", "rt1"): the policy object the request selected (POLICIES, lib/policies.mjs). Gate behaviour that differs between lines on it.', scopes: {
+      attacker: (c) => String(c.system ?? "dh2")
+    } },
+    // --- ship_build pipeline (RT voidships): the part being read and the ship --
+    { name: "working", type: "bool", summary: "ship_build.COMPONENTS: the part is working (not damaged, destroyed, unpowered, depressurised or disabled). Stat effects need NOT gate on it: the engine counts a broken part's contributions in the nominal line and leaves them out of the current one. Use it for effects that exist only while broken (or only while working, in both lines). Scope: component.", scopes: {
+      component: (c) => c.part?.working !== false
+    } },
+    { name: "quality", type: "string", summary: `ship_build.COMPONENTS: the part's craftsmanship / upgrade quality ("poor", "good", "best", \u2026; "" if none). Scope: component.`, scopes: {
+      component: (c) => String(c.part?.quality ?? "")
+    } },
+    { name: "variable", type: "number", summary: "ship_build.COMPONENTS: the part's variable amount (e.g. Power allocated to Field Bracing); 0 if none \u2014 check component.has_variable. Scope: component.", scopes: {
+      component: (c) => num(c.part?.variable)
+    } },
+    { name: "has_variable", type: "bool", summary: "ship_build.COMPONENTS: the part has a variable amount set. Scope: component.", scopes: {
+      component: (c) => c.part?.variable !== void 0 && c.part?.variable !== null
+    } },
+    { name: "house_rules", type: "bool", summary: "ship_build: the campaign's house rules are switched on for this stat line. Scope: ship.", scopes: {
+      ship: (c) => !!c.ship?.houseRules
+    } },
+    { name: "has_hull", type: "bool", summary: "ship_build: the ship has a hull with a stat block (else hull stats are unknown and stay blank). Scope: ship.", scopes: {
+      ship: (c) => !!c.ship?.hull?.stats
+    } },
+    { name: "first_only", type: "bool", summary: "ship_build.MODIFIERS: this source keeps only the first modifier its text gives (a card ability, a printed modifier line). Scope: component.", scopes: {
+      component: (c) => !!c.part?.firstOnly
+    } },
+    { name: "is_hull", type: "bool", summary: "ship_build: the part is the hull itself. Scope: component.", scopes: {
+      component: (c) => !!c.part?.isHull
+    } },
+    { name: "in_weapon_slot", type: "bool", summary: "ship_build: the part is fitted in a weapon slot (prow, dorsal, port, starboard, keel, aft). Scope: component.", scopes: {
+      component: (c) => ["prow", "dorsal", "port", "starboard", "keel", "aft"].includes(c.part?.location)
+    } },
+    { name: "category", type: "string", summary: "ship_build: the hull class letter \u2014 T, R, F, LC, C, BC, GC, or U (unknown). Scope: ship.", scopes: {
+      ship: (c) => String(c.ship?.category ?? "U")
+    } },
+    { name: "hull_name", type: "string", summary: `ship_build: the ship's hull as it names it ("Sword-class Frigate"); "" if none. Scope: ship.`, scopes: {
+      ship: (c) => String(c.ship?.hull?.label ?? "")
+    } },
+    { name: "hull_record", type: "string", summary: `ship_build: the hull record's name; "" if none. Scope: ship.`, scopes: {
+      ship: (c) => String(c.ship?.hull?.name ?? "")
+    } },
+    { name: "has_capacity", type: "bool", summary: "ship_build: the hull record prints a Weapon Capacity. Scope: ship.", scopes: {
+      ship: (c) => !!c.ship?.hull?.capacity
+    } },
+    { name: "capacity_printed", type: "string", summary: `ship_build: the hull's Weapon Capacity as printed ("Prow 1, Port 1, Starboard 1"). Scope: ship.`, scopes: {
+      ship: (c) => String(c.ship?.hull?.capacityPrinted ?? "")
+    } },
+    { name: "hull_class", type: "string", summary: 'ship_build: the hull class ("transport", "raider", "frigate", "light_cruiser", "cruiser", \u2026; "" if unknown). Scope: ship.', scopes: {
+      ship: (c) => String(c.ship?.hull?.hullClass ?? "")
     } }
   ];
   var FACT_ALIASES = {};
@@ -1509,6 +1620,49 @@
     } },
     { name: "half", params: [val("n")], returns: "number", summary: "Half of n, rounded UP \u2014 the DH2 default rounding (p.18), e.g. half(3) = 2.", scopes: {
       attacker: (c, [n]) => Math.ceil((Number(n) || 0) / 2)
+    } },
+    { name: "min", params: [val("a"), val("b")], returns: "number", summary: "The smaller of a and b \u2014 a cap, e.g. min(component.variable * 2, 6).", scopes: {
+      attacker: (c, [a, b]) => Math.min(num(a), num(b))
+    } },
+    { name: "max", params: [val("a"), val("b")], returns: "number", summary: 'The larger of a and b \u2014 a floor, e.g. max(0, stat("armour") - 12).', scopes: {
+      attacker: (c, [a, b]) => Math.max(num(a), num(b))
+    } },
+    { name: "stat", params: [str("Name")], returns: "number", summary: 'ship_build: a ship stat ("armour", "shields", \u2026). At DERIVED, the folded value; before it, the base value. 0 when unknown \u2014 check has_stat.', scopes: {
+      attacker: (c, [n]) => num(c.shipStats?.[String(n)])
+    } },
+    { name: "has_stat", params: [str("Name")], returns: "bool", summary: "ship_build: the ship stat has a value (a hull without a stat block leaves Speed, Armour, \u2026 unknown; Void Shields are known only once a component provides them).", scopes: {
+      attacker: (c, [n]) => c.shipStats?.[String(n)] !== null && c.shipStats?.[String(n)] !== void 0
+    } },
+    { name: "weapons_at", params: [str("Location")], returns: "number", summary: "ship_build: how many parts (not the hull) are fitted at that weapon location.", scopes: {
+      attacker: (c, [l]) => (c.ship?.parts ?? []).filter((p) => !p.isHull && p.location === String(l)).length
+    } },
+    { name: "capacity_at", params: [str("Location")], returns: "number", summary: "ship_build: the hull's Weapon Capacity at that location (0 if none).", scopes: {
+      attacker: (c, [l]) => num(c.ship?.hull?.capacity?.[String(l)])
+    } },
+    { name: "has_role", params: [str("Role")], returns: "bool", summary: 'ship_build: some part fills that essential role ("Plasma Drive", "Void Shields", \u2026; the part\'s `role`).', scopes: {
+      attacker: (c, [r]) => (c.ship?.parts ?? []).some((p) => p.role === String(r))
+    } },
+    { name: "extras_count", params: [str("Kind")], returns: "number", summary: "ship_build: how many of the ship's extras (upgrades, histories, complications) are of that kind.", scopes: {
+      attacker: (c, [k]) => (c.ship?.extras ?? []).filter((x) => x.kind === String(k)).length
+    } },
+    { name: "extras_named", params: [str("Kind")], returns: "list", summary: "ship_build: the names of the ship's extras of that kind (a list; join() makes it text).", scopes: {
+      attacker: (c, [k]) => (c.ship?.extras ?? []).filter((x) => x.kind === String(k)).map((x) => x.name)
+    } },
+    { name: "join", params: [val("list"), str("Separator")], returns: "string", summary: 'The items of a list as text, e.g. join(extras_named("past_history"), ", ").', scopes: {
+      attacker: (c, [l, sep]) => (Array.isArray(l) ? l : []).join(String(sep))
+    } },
+    { name: "hull_name_has", params: [str("Text")], returns: "bool", summary: `ship_build: the ship's hull name contains the text (case-blind) \u2014 "Valid hulls: Sword-class only".`, scopes: {
+      attacker: (c, [t]) => String(c.ship?.hull?.label ?? "").toLowerCase().includes(String(t).toLowerCase())
+    } },
+    { name: "situation", params: [str("Text")], returns: "bool", summary: 'ship_build: the named situation is in force for this stat line (from ship.situations). Conditional effects ("+10 Detection while in orbit") are gated on it, so they count only when the GM says so. With buildShip({ conditional: true }) a situation not in force still lets the branch run, and its contributions are kept as "conditional" (listed, never counted).', scopes: {
+      attacker: (c, [n]) => {
+        if ((c.ship?.situations ?? []).includes(String(n))) return true;
+        if (c.collectConditional) {
+          c.pendingSituation = String(n);
+          return true;
+        }
+        return false;
+      }
     } }
   ];
   var FUNCTION_DEFS = FUNCTION_DEFS_RAW.map((d2) => ({
@@ -1624,6 +1778,32 @@
       }
     }
   };
+  var SHIP_STATS = ["speed", "manoeuvrability", "detection", "armour", "shields", "turrets", "integrity", "morale", "population"];
+  for (const stat of SHIP_STATS) {
+    SLOT_DEFS[stat] = {
+      modes: ["=", "+="],
+      at: "ship_build.*",
+      summary: `Ship ${stat}. At BASE/COMPONENTS: \`+=\` adds a contribution from the current part, \`=\` provides a value (the highest provided wins). At DERIVED: acts on the folded value (+= skipped while it is unknown).`,
+      apply: (ctx, op, v, meta) => {
+        if (!ctx.shipStats) throw new Error(`Slot '${stat}' is only meaningful in the ship_build pipeline`);
+        if (ctx.shipFolded) {
+          if (op === "=") ctx.shipStats[stat] = v;
+          else if (ctx.shipStats[stat] !== null && ctx.shipStats[stat] !== void 0) ctx.shipStats[stat] += v;
+          return;
+        }
+        ctx.shipContributions.push({
+          stat,
+          [op === "=" ? "set" : "delta"]: v,
+          source: ctx.part?.name ?? meta?.ruleName ?? null,
+          rule: meta?.ruleName ?? null,
+          uid: ctx.part?.uid ?? null,
+          active: ctx.part ? ctx.part.working !== false : true,
+          conditional: !!ctx.pendingSituation,
+          ...ctx.pendingSituation ? { text: ctx.pendingSituation } : {}
+        });
+      }
+    };
+  }
   var FLAG_DEFS = {
     no_parry: {
       at: "POST_ROLL",
@@ -1926,6 +2106,28 @@
           source: meta.ruleName ?? meta.penKey,
           radius: evalNode(action.radius, ctx),
           duration: action.duration != null ? evalNode(action.duration, ctx) : null
+        });
+        break;
+      case "declare_finding":
+        (ctx.findings ?? (ctx.findings = [])).push({
+          kind: action.kind,
+          message: evalNode(action.message, ctx),
+          value: action.value ? evalNode(action.value, ctx) : null,
+          expected: action.expected ? evalNode(action.expected, ctx) : null,
+          field: action.field ? evalNode(action.field, ctx) : null,
+          source: action.source ?? null,
+          part: ctx.part?.name ?? null,
+          partIndex: ctx.part?.index ?? null,
+          rule: meta.ruleName ?? null
+        });
+        break;
+      case "declare_modifier":
+        (ctx.declaredModifiers ?? (ctx.declaredModifiers = [])).push({
+          target: action.target,
+          delta: evalNode(action.value, ctx),
+          core: action.core ?? null,
+          set: action.set ? evalNode(action.set, ctx) : null,
+          text: action.text ?? null
         });
         break;
       case "declare_scatter_hit":
@@ -11082,10 +11284,10 @@ talent "Strong Minded" tier 2 {
   // api/data/chargen/pack.mjs
   var CHARGEN_PACK = {
     "packVersion": 1,
-    "generatedAt": "2026-09-08T20:11:49.873Z",
+    "generatedAt": "2026-12-21T02:19:15.755Z",
     "corpus": {
       "system": "dark_heresy_2e",
-      "commit": "054c9437d821105eb85df5358fb2b4c99f36398d"
+      "commit": "004194278c36cc24efb1c0543e0c73b54932c06c"
     },
     "startingXp": 1e3,
     "aptitudes": [
@@ -11342,7 +11544,7 @@ talent "Strong Minded" tier 2 {
         },
         "fateThreshold": 3,
         "emperorsBlessing": 8,
-        "bonusName": "Omnissiah's Chosen",
+        "bonusName": "Omnissiah\u2019s Chosen",
         "aptitude": "Intelligence",
         "woundsFormula": "8+1d5",
         "recommendedBackgrounds": [
@@ -11730,15 +11932,16 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:background:adeptus_administratum",
         "name": "Adeptus Administratum",
         "skillsGranted": [
-          "Commerce",
-          "Inquiry",
+          "Commerce or Medicae",
+          "Common Lore (Adeptus Administratum)",
           "Linguistics (High Gothic)",
-          "Scholastic Lore (Bureaucracy)"
+          "Logic",
+          "Scholastic Lore (Pick One)"
         ],
         "talentsGranted": [
-          "Peer (Adeptus Administratum)"
+          "Weapon Training (Las or Solid Projectile)"
         ],
-        "startingAptitude": "Knowledge",
+        "startingAptitude": "Knowledge or Social",
         "startingEquipmentClass": "Adeptus Administratum",
         "startingEquipment": [
           "Laspistol or stub automatic",
@@ -11748,11 +11951,12 @@ talent "Strong Minded" tier 2 {
           "dataslate",
           "medi-kit"
         ],
-        "_source": "src_dh2_core_p45",
+        "_source": "src_dh2_core_p47",
+        "_book_page": 46,
         "citation": {
           "book": "Core Rulebook",
-          "page": null,
-          "source": "src_dh2_core_p45"
+          "page": 46,
+          "source": "src_dh2_core_p47"
         }
       },
       {
@@ -11761,15 +11965,15 @@ talent "Strong Minded" tier 2 {
         "name": "Adeptus Arbites",
         "skillsGranted": [
           "Awareness",
-          "Common Lore (Adeptus Arbites)",
+          "Common Lore (Adeptus Arbites, Underworld)",
+          "Inquiry or Interrogation",
           "Intimidate",
-          "Scholastic Lore (Judgement)"
+          "Scrutiny"
         ],
         "talentsGranted": [
-          "Peer (Adeptus Arbites)",
-          "Resistance (Fear)"
+          "Weapon Training (Shock or Solid Projectile)"
         ],
-        "startingAptitude": "Defence",
+        "startingAptitude": "Offence or Defence",
         "startingEquipmentClass": "Adeptus Arbites",
         "startingEquipment": [
           "Shotgun or shock maul",
@@ -11778,11 +11982,12 @@ talent "Strong Minded" tier 2 {
           "manacles",
           "12 lho sticks"
         ],
-        "_source": "src_dh2_core_p45",
+        "_source": "src_dh2_core_p49",
+        "_book_page": 48,
         "citation": {
           "book": "Core Rulebook",
-          "page": null,
-          "source": "src_dh2_core_p45"
+          "page": 48,
+          "source": "src_dh2_core_p49"
         }
       },
       {
@@ -11792,14 +11997,14 @@ talent "Strong Minded" tier 2 {
         "skillsGranted": [
           "Awareness",
           "Common Lore (Adeptus Astra Telepathica)",
-          "Forbidden Lore (Psykers)",
-          "Psyniscience"
+          "Deceive or Interrogation",
+          "Forbidden Lore (the Warp)",
+          "Psyniscience or Scrutiny"
         ],
         "talentsGranted": [
-          "Psy Rating 2",
-          "Resistance (Psychic Powers)"
+          "Weapon Training (Las, Low-Tech)"
         ],
-        "startingAptitude": "Psyker",
+        "startingAptitude": "Defence or Psyker",
         "startingEquipmentClass": "Adeptus Astra Telepathica",
         "startingEquipment": [
           "Laspistol",
@@ -11807,11 +12012,12 @@ talent "Strong Minded" tier 2 {
           "light flak cloak or flak vest",
           "micro-bead or psy focus"
         ],
-        "_source": "src_dh2_core_p45",
+        "_source": "src_dh2_core_p51",
+        "_book_page": 50,
         "citation": {
           "book": "Core Rulebook",
-          "page": null,
-          "source": "src_dh2_core_p45"
+          "page": 50,
+          "source": "src_dh2_core_p51"
         }
       },
       {
@@ -11819,16 +12025,17 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:background:adeptus_mechanicus",
         "name": "Adeptus Mechanicus",
         "skillsGranted": [
+          "Awareness or Operate (Pick One)",
           "Common Lore (Adeptus Mechanicus)",
-          "Forbidden Lore (Adeptus Mechanicus)",
           "Logic",
+          "Security",
           "Tech-Use"
         ],
         "talentsGranted": [
-          "Mechanicus Implants trait",
-          "Peer (Adeptus Mechanicus)"
+          "Mechadendrite Use (Utility)",
+          "Weapon Training (Solid Projectile)"
         ],
-        "startingAptitude": "Tech",
+        "startingAptitude": "Knowledge or Tech",
         "startingEquipmentClass": "Adeptus Mechanicus",
         "startingEquipment": [
           "Autogun or hand cannon",
@@ -11836,11 +12043,12 @@ talent "Strong Minded" tier 2 {
           "Imperial robes",
           "2 vials of sacred unguents"
         ],
-        "_source": "src_dh2_core_p45",
+        "_source": "src_dh2_core_p53",
+        "_book_page": 52,
         "citation": {
           "book": "Core Rulebook",
-          "page": null,
-          "source": "src_dh2_core_p45"
+          "page": 52,
+          "source": "src_dh2_core_p53"
         }
       },
       {
@@ -11849,15 +12057,15 @@ talent "Strong Minded" tier 2 {
         "name": "Adeptus Ministorum",
         "skillsGranted": [
           "Charm",
-          "Common Lore (Imperial Creed)",
-          "Scholastic Lore (Imperial Creed)"
+          "Command",
+          "Common Lore (Adeptus Ministorum)",
+          "Inquiry or Scrutiny",
+          "Linguistics (High Gothic)"
         ],
         "talentsGranted": [
-          "Peer (Adeptus Ministorum)",
-          "Resistance (Fear)",
-          "Imperial Creed talent"
+          "Weapon Training (Flame) or Weapon Training (Low-Tech, Solid Projectile)"
         ],
-        "startingAptitude": "Social",
+        "startingAptitude": "Leadership or Social",
         "startingEquipmentClass": "Adeptus Ministorum",
         "startingEquipment": [
           "Hand flamer (or warhammer and stub revolver)",
@@ -11866,11 +12074,12 @@ talent "Strong Minded" tier 2 {
           "glow-globe",
           "monotask servo-skull (laud hailer)"
         ],
-        "_source": "src_dh2_core_p45",
+        "_source": "src_dh2_core_p55",
+        "_book_page": 54,
         "citation": {
           "book": "Core Rulebook",
-          "page": null,
-          "source": "src_dh2_core_p45"
+          "page": 54,
+          "source": "src_dh2_core_p55"
         }
       },
       {
@@ -11879,16 +12088,15 @@ talent "Strong Minded" tier 2 {
         "name": "Imperial Guard",
         "skillsGranted": [
           "Athletics",
+          "Command",
           "Common Lore (Imperial Guard)",
-          "Operate (Surface)",
-          "Survival"
+          "Medicae or Operate (Surface)",
+          "Navigate (Surface)"
         ],
         "talentsGranted": [
-          "Peer (Imperial Guard)",
-          "Rapid Reload",
-          "Weapon Training (one weapon group)"
+          "Weapon Training (Las, Low-Tech)"
         ],
-        "startingAptitude": "Defence",
+        "startingAptitude": "Fieldcraft or Leadership",
         "startingEquipmentClass": "Imperial Guard",
         "startingEquipment": [
           "Lasgun (or laspistol and sword)",
@@ -11898,11 +12106,12 @@ talent "Strong Minded" tier 2 {
           "12 lho sticks",
           "magnoculars"
         ],
-        "_source": "src_dh2_core_p45",
+        "_source": "src_dh2_core_p57",
+        "_book_page": 56,
         "citation": {
           "book": "Core Rulebook",
-          "page": null,
-          "source": "src_dh2_core_p45"
+          "page": 56,
+          "source": "src_dh2_core_p57"
         }
       },
       {
@@ -11910,15 +12119,16 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:background:outcast",
         "name": "Outcast",
         "skillsGranted": [
-          "Awareness",
-          "Charm",
+          "Acrobatics or Sleight of Hand",
           "Common Lore (Underworld)",
-          "Deceive"
+          "Deceive",
+          "Dodge",
+          "Stealth"
         ],
         "talentsGranted": [
-          "Enemy (chosen group)"
+          "Weapon Training (Chain, and Las or Solid Projectile)"
         ],
-        "startingAptitude": "Knowledge",
+        "startingAptitude": "Fieldcraft or Social",
         "startingEquipmentClass": "Outcast",
         "startingEquipment": [
           "Autopistol or laspistol",
@@ -11927,11 +12137,12 @@ talent "Strong Minded" tier 2 {
           "injector",
           "2 doses of obscura or slaught"
         ],
-        "_source": "src_dh2_core_p45",
+        "_source": "src_dh2_core_p59",
+        "_book_page": 58,
         "citation": {
           "book": "Core Rulebook",
-          "page": null,
-          "source": "src_dh2_core_p45"
+          "page": 58,
+          "source": "src_dh2_core_p59"
         }
       },
       {
@@ -11949,7 +12160,7 @@ talent "Strong Minded" tier 2 {
           "Weapon Training (Flame or Las, Chain)"
         ],
         "startingAptitude": "Offence or Social",
-        "startingEquipmentClass": "",
+        "startingEquipmentClass": "Adepta Sororitas",
         "startingEquipment": [
           "Hand flamer or laspistol",
           "chainblade",
@@ -11982,7 +12193,7 @@ talent "Strong Minded" tier 2 {
           "Weapon Training (Low-Tech, Solid Projectile)"
         ],
         "startingAptitude": "Fieldcraft or Offence",
-        "startingEquipmentClass": "",
+        "startingEquipmentClass": "Mutant",
         "startingEquipment": [
           "Shotgun (or stub revolver and great weapon)",
           "grapnel and line",
@@ -12013,7 +12224,7 @@ talent "Strong Minded" tier 2 {
           "Weapon Training (Solid Projectile)"
         ],
         "startingAptitude": "Finesse or Tech",
-        "startingEquipmentClass": "",
+        "startingEquipmentClass": "Heretek",
         "startingEquipment": [
           "Stub revolver with 2 extra clips of Expander bullets or Man-Stopper rounds",
           "1 web grenade",
@@ -12047,7 +12258,7 @@ talent "Strong Minded" tier 2 {
           "Weapon Training (Chain or Shock, Solid Projectile)"
         ],
         "startingAptitude": "Offence or Tech",
-        "startingEquipmentClass": "",
+        "startingEquipmentClass": "Imperial Navy",
         "startingEquipment": [
           "Combat shotgun or hand cannon",
           "chainsword or shock whip",
@@ -12078,7 +12289,7 @@ talent "Strong Minded" tier 2 {
           "Weapon Training (Las or Solid Projectile, Shock)"
         ],
         "startingAptitude": "Finesse or Social",
-        "startingEquipmentClass": "",
+        "startingEquipmentClass": "Rogue Trader Fleet",
         "startingEquipment": [
           "Laspistol or autopistol (fitted with Compact weapon upgrade)",
           "shock maul",
@@ -12160,12 +12371,12 @@ talent "Strong Minded" tier 2 {
           "Quick Draw"
         ],
         "roleBonusName": "Move and Shoot",
-        "_source": "src_dh2_core_p66",
-        "_book_page": 65,
+        "_source": "src_dh2_core_p67",
+        "_book_page": 66,
         "citation": {
           "book": "Core Rulebook",
-          "page": 65,
-          "source": "src_dh2_core_p66"
+          "page": 66,
+          "source": "src_dh2_core_p67"
         }
       },
       {
@@ -12184,12 +12395,12 @@ talent "Strong Minded" tier 2 {
           "Hatred (Pick One)"
         ],
         "roleBonusName": "Sway the Masses",
-        "_source": "src_dh2_core_p67",
-        "_book_page": 66,
+        "_source": "src_dh2_core_p69",
+        "_book_page": 68,
         "citation": {
           "book": "Core Rulebook",
-          "page": 66,
-          "source": "src_dh2_core_p67"
+          "page": 68,
+          "source": "src_dh2_core_p69"
         }
       },
       {
@@ -12208,12 +12419,12 @@ talent "Strong Minded" tier 2 {
           "Warp Sense"
         ],
         "roleBonusName": "Stare into the Warp",
-        "_source": "src_dh2_core_p68",
-        "_book_page": 67,
+        "_source": "src_dh2_core_p71",
+        "_book_page": 70,
         "citation": {
           "book": "Core Rulebook",
-          "page": 67,
-          "source": "src_dh2_core_p68"
+          "page": 70,
+          "source": "src_dh2_core_p71"
         }
       },
       {
@@ -12232,12 +12443,12 @@ talent "Strong Minded" tier 2 {
           "Clues from the Crowds"
         ],
         "roleBonusName": "Quest for Knowledge",
-        "_source": "src_dh2_core_p70",
-        "_book_page": 69,
+        "_source": "src_dh2_core_p73",
+        "_book_page": 72,
         "citation": {
           "book": "Core Rulebook",
-          "page": 69,
-          "source": "src_dh2_core_p70"
+          "page": 72,
+          "source": "src_dh2_core_p73"
         }
       },
       {
@@ -12256,12 +12467,12 @@ talent "Strong Minded" tier 2 {
           "Disarm"
         ],
         "roleBonusName": "Nothing Escapes My Sight",
-        "_source": "src_dh2_core_p72",
-        "_book_page": 71,
+        "_source": "src_dh2_core_p75",
+        "_book_page": 74,
         "citation": {
           "book": "Core Rulebook",
-          "page": 71,
-          "source": "src_dh2_core_p72"
+          "page": 74,
+          "source": "src_dh2_core_p75"
         }
       },
       {
@@ -12280,12 +12491,12 @@ talent "Strong Minded" tier 2 {
           "Rapid Reload"
         ],
         "roleBonusName": "Expert at Violence",
-        "_source": "src_dh2_core_p74",
-        "_book_page": 73,
+        "_source": "src_dh2_core_p77",
+        "_book_page": 76,
         "citation": {
           "book": "Core Rulebook",
-          "page": 73,
-          "source": "src_dh2_core_p74"
+          "page": 76,
+          "source": "src_dh2_core_p77"
         }
       },
       {
@@ -12981,8 +13192,9 @@ talent "Strong Minded" tier 2 {
           "Social"
         ],
         "prerequisites": [
-          "S 40 or WP 40",
-          "Clues from the Crowds"
+          "Clues from the Crowds",
+          "Strength 40 or Willpower 40",
+          "Rank 1 (Known) in the Interrogation skill"
         ],
         "specialist": false,
         "_source": "src_dh2_core_p121",
@@ -14376,6 +14588,385 @@ talent "Strong Minded" tier 2 {
           "page": 37,
           "source": "src_dh2_beyond_p38"
         }
+      },
+      {
+        "id": "complete_control",
+        "ref": "dh2:talent:complete_control",
+        "name": "Complete Control",
+        "tier": 2,
+        "aptitudes": [
+          "Intelligence",
+          "Social"
+        ],
+        "prerequisites": [
+          "Perception 45"
+        ],
+        "specialist": false,
+        "eliteAdvance": "inquisitor",
+        "_source": "src_dh2_core_p89",
+        "_book_page": 88,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 88,
+          "source": "src_dh2_core_p89"
+        }
+      },
+      {
+        "id": "fated",
+        "ref": "dh2:talent:fated",
+        "name": "Fated",
+        "tier": 3,
+        "aptitudes": [
+          "Knowledge",
+          "Willpower"
+        ],
+        "prerequisites": [
+          "Inspired Intuition",
+          "Shield of Contempt",
+          "Strength through Conviction"
+        ],
+        "specialist": false,
+        "eliteAdvance": "inquisitor",
+        "_source": "src_dh2_core_p89",
+        "_book_page": 88,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 88,
+          "source": "src_dh2_core_p89"
+        }
+      },
+      {
+        "id": "inspired_intuition",
+        "ref": "dh2:talent:inspired_intuition",
+        "name": "Inspired Intuition",
+        "tier": 2,
+        "aptitudes": [
+          "Perception",
+          "Social"
+        ],
+        "prerequisites": [
+          "Intelligence 50"
+        ],
+        "specialist": false,
+        "eliteAdvance": "inquisitor",
+        "_source": "src_dh2_core_p89",
+        "_book_page": 88,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 88,
+          "source": "src_dh2_core_p89"
+        }
+      },
+      {
+        "id": "jack_of_all_trades",
+        "ref": "dh2:talent:jack_of_all_trades",
+        "name": "Jack of all Trades",
+        "tier": 2,
+        "aptitudes": [
+          "Knowledge"
+        ],
+        "prerequisites": [
+          "Intelligence 45"
+        ],
+        "specialist": false,
+        "eliteAdvance": "inquisitor",
+        "_source": "src_dh2_core_p90",
+        "_book_page": 89,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 89,
+          "source": "src_dh2_core_p90"
+        }
+      },
+      {
+        "id": "master_of_all_trades",
+        "ref": "dh2:talent:master_of_all_trades",
+        "name": "Master of all Trades",
+        "tier": 3,
+        "aptitudes": [
+          "Knowledge"
+        ],
+        "prerequisites": [
+          "Intelligence 55",
+          "Jack of all Trades"
+        ],
+        "specialist": false,
+        "eliteAdvance": "inquisitor",
+        "_source": "src_dh2_core_p90",
+        "_book_page": 89,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 89,
+          "source": "src_dh2_core_p90"
+        }
+      },
+      {
+        "id": "shared_destiny",
+        "ref": "dh2:talent:shared_destiny",
+        "name": "Shared Destiny",
+        "tier": 1,
+        "aptitudes": [
+          "Fellowship",
+          "Leadership"
+        ],
+        "prerequisites": [
+          "Willpower 40"
+        ],
+        "specialist": false,
+        "eliteAdvance": "inquisitor",
+        "_source": "src_dh2_core_p90",
+        "_book_page": 89,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 89,
+          "source": "src_dh2_core_p90"
+        }
+      },
+      {
+        "id": "shield_of_contempt",
+        "ref": "dh2:talent:shield_of_contempt",
+        "name": "Shield of Contempt",
+        "tier": 2,
+        "aptitudes": [
+          "Defence",
+          "Toughness"
+        ],
+        "prerequisites": [
+          "Willpower 50"
+        ],
+        "specialist": false,
+        "eliteAdvance": "inquisitor",
+        "_source": "src_dh2_core_p90",
+        "_book_page": 89,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 89,
+          "source": "src_dh2_core_p90"
+        }
+      },
+      {
+        "id": "strength_through_conviction",
+        "ref": "dh2:talent:strength_through_conviction",
+        "name": "Strength through Conviction",
+        "tier": 2,
+        "aptitudes": [
+          "Defence",
+          "Willpower"
+        ],
+        "prerequisites": [
+          "Willpower 50"
+        ],
+        "specialist": false,
+        "eliteAdvance": "inquisitor",
+        "_source": "src_dh2_core_p90",
+        "_book_page": 89,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 89,
+          "source": "src_dh2_core_p90"
+        }
+      },
+      {
+        "id": "will_of_the_inquisitor",
+        "ref": "dh2:talent:will_of_the_inquisitor",
+        "name": "Will of the Inquisitor",
+        "tier": 3,
+        "aptitudes": [
+          "Knowledge",
+          "Willpower"
+        ],
+        "prerequisites": [
+          "Fated",
+          "Intelligence 50",
+          "Perception 50",
+          "Willpower 55"
+        ],
+        "specialist": false,
+        "eliteAdvance": "inquisitor",
+        "_source": "src_dh2_core_p90",
+        "_book_page": 89,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 89,
+          "source": "src_dh2_core_p90"
+        }
+      },
+      {
+        "id": "bane_of_the_daemon",
+        "ref": "dh2:talent:bane_of_the_daemon",
+        "name": "Bane of the Daemon",
+        "tier": 2,
+        "aptitudes": [
+          "Defence",
+          "Willpower"
+        ],
+        "prerequisites": [
+          "Willpower 40"
+        ],
+        "specialist": false,
+        "eliteAdvance": "untouchable",
+        "_source": "src_dh2_core_p93",
+        "_book_page": 92,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 92,
+          "source": "src_dh2_core_p93"
+        }
+      },
+      {
+        "id": "daemonic_anathema",
+        "ref": "dh2:talent:daemonic_anathema",
+        "name": "Daemonic Anathema",
+        "tier": 3,
+        "aptitudes": [
+          "Willpower"
+        ],
+        "prerequisites": [
+          "Warp Anathema",
+          "Willpower 55"
+        ],
+        "specialist": false,
+        "eliteAdvance": "untouchable",
+        "_source": "src_dh2_core_p93",
+        "_book_page": 92,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 92,
+          "source": "src_dh2_core_p93"
+        }
+      },
+      {
+        "id": "null_field",
+        "ref": "dh2:talent:null_field",
+        "name": "Null Field",
+        "tier": 3,
+        "aptitudes": [
+          "Willpower"
+        ],
+        "prerequisites": [
+          "Psychic Null",
+          "Willpower 50"
+        ],
+        "specialist": false,
+        "eliteAdvance": "untouchable",
+        "_source": "src_dh2_core_p93",
+        "_book_page": 92,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 92,
+          "source": "src_dh2_core_p93"
+        }
+      },
+      {
+        "id": "psychic_null",
+        "ref": "dh2:talent:psychic_null",
+        "name": "Psychic Null",
+        "tier": 2,
+        "aptitudes": [
+          "Defence",
+          "Willpower"
+        ],
+        "prerequisites": [
+          "Willpower 40"
+        ],
+        "specialist": false,
+        "eliteAdvance": "untouchable",
+        "_source": "src_dh2_core_p93",
+        "_book_page": 92,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 92,
+          "source": "src_dh2_core_p93"
+        }
+      },
+      {
+        "id": "soulless_aura",
+        "ref": "dh2:talent:soulless_aura",
+        "name": "Soulless Aura",
+        "tier": 1,
+        "aptitudes": [
+          "Finesse",
+          "Willpower"
+        ],
+        "prerequisites": [
+          "Willpower 30"
+        ],
+        "specialist": false,
+        "eliteAdvance": "untouchable",
+        "_source": "src_dh2_core_p93",
+        "_book_page": 92,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 92,
+          "source": "src_dh2_core_p93"
+        }
+      },
+      {
+        "id": "warp_anathema",
+        "ref": "dh2:talent:warp_anathema",
+        "name": "Warp Anathema",
+        "tier": 3,
+        "aptitudes": [
+          "Intelligence",
+          "Willpower"
+        ],
+        "prerequisites": [
+          "Warp Disruption",
+          "Willpower 55"
+        ],
+        "specialist": false,
+        "eliteAdvance": "untouchable",
+        "_source": "src_dh2_core_p93",
+        "_book_page": 92,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 92,
+          "source": "src_dh2_core_p93"
+        }
+      },
+      {
+        "id": "warp_bane",
+        "ref": "dh2:talent:warp_bane",
+        "name": "Warp Bane",
+        "tier": 3,
+        "aptitudes": [
+          "Willpower"
+        ],
+        "prerequisites": [
+          "Warp Disruption",
+          "Willpower 55"
+        ],
+        "specialist": false,
+        "eliteAdvance": "untouchable",
+        "_source": "src_dh2_core_p93",
+        "_book_page": 92,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 92,
+          "source": "src_dh2_core_p93"
+        }
+      },
+      {
+        "id": "warp_disruption",
+        "ref": "dh2:talent:warp_disruption",
+        "name": "Warp Disruption",
+        "tier": 2,
+        "aptitudes": [
+          "Perception",
+          "Willpower"
+        ],
+        "prerequisites": [
+          "Willpower 45"
+        ],
+        "specialist": false,
+        "eliteAdvance": "untouchable",
+        "_source": "src_dh2_core_p93",
+        "_book_page": 92,
+        "citation": {
+          "book": "Core Rulebook",
+          "page": 92,
+          "source": "src_dh2_core_p93"
+        }
       }
     ],
     "traits": [
@@ -15472,14 +16063,14 @@ talent "Strong Minded" tier 2 {
         "xpCost": 300,
         "prerequisites": [
           "Willpower 40",
-          "No Untouchable elite advance (A Void in the Warp, p.90)"
+          "No Untouchable elite advance"
         ],
         "instantChanges": [
-          "Gain Psyker trait",
-          "Gain Psyker aptitude",
-          "Gain psy rating 1",
-          "Can no longer gain the Untouchable elite advance for any reason",
-          "No Adeptus Astra Telepathica background: rogue psyker \u2014 no Sanctioned trait; gains 1d10+3 Corruption points"
+          "Gains the Psyker trait",
+          "Gains the Psyker aptitude",
+          "Gains a psy rating of 1",
+          "Can no longer gain the Untouchable elite advance for any reason.",
+          "Further instant change: see Core Rulebook p.90"
         ],
         "_source": "src_dh2_core_p91",
         "_book_page": 90,
@@ -15543,27 +16134,46 @@ talent "Strong Minded" tier 2 {
         "id": "untouchable",
         "ref": "dh2:elite_advance:untouchable",
         "name": "Untouchable",
-        "xpCost": 750,
+        "xpCost": 300,
         "prerequisites": [
-          "See Untouchable section (Within ch.II)"
+          "No Psyker elite advance"
         ],
-        "_source": "src_dh2_within_p36",
+        "instantChanges": [
+          "Can no longer gain the Psyker trait for any reason.",
+          "Gains the Resistance (Psychic Powers) talent",
+          "Further instant change: see Core Rulebook p.91",
+          "Further instant change: see Core Rulebook p.91",
+          "Further instant change: see Core Rulebook p.91"
+        ],
+        "unlockedTalentsSection": "core_elite_advance_talents",
+        "_source": "src_dh2_core_p92",
+        "_book_page": 91,
         "citation": {
-          "book": "Enemies Within",
-          "page": null,
-          "source": "src_dh2_within_p36"
+          "book": "Core Rulebook",
+          "page": 91,
+          "source": "src_dh2_core_p92"
         }
       },
       {
         "id": "inquisitor",
         "ref": "dh2:elite_advance:inquisitor",
         "name": "Inquisitor",
-        "xpCost": null,
-        "_source": "src_dh2_within",
+        "xpCost": 1e3,
+        "prerequisites": [
+          "Influence 75"
+        ],
+        "instantChanges": [
+          "Gains the Peer (Inquisition) talent",
+          "Gains the Forbidden Lore (Pick One) skill",
+          "Gains the Leadership aptitude"
+        ],
+        "unlockedTalentsSection": "core_elite_advance_talents",
+        "_source": "src_dh2_core_p89",
+        "_book_page": 88,
         "citation": {
-          "book": "Enemies Within",
-          "page": null,
-          "source": "src_dh2_within"
+          "book": "Core Rulebook",
+          "page": 88,
+          "source": "src_dh2_core_p89"
         }
       }
     ],
@@ -17175,7 +17785,7 @@ talent "Strong Minded" tier 2 {
     }
     const base = m[1].trim();
     const grants = [], choices = [];
-    for (const seg of m[2].split(",").map((x) => x.trim()).filter(Boolean)) {
+    for (const seg of m[2].split(",").map((x) => x.trim().replace(/^and\s+/i, "")).filter(Boolean)) {
       if (PLACEHOLDER.test(seg)) {
         choices.push({ key: `${base} (${seg})`, options: null, base });
       } else if (OR_SPLIT.test(seg)) {
@@ -17660,6 +18270,182 @@ talent "Strong Minded" tier 2 {
     }
   }
 
+  // api/lib/policies.mjs
+  var POLICIES = Object.freeze({
+    dh2: Object.freeze({
+      system: "dh2",
+      /** DH2 p.24: DoS = 1 + tens difference. */
+      degrees: (target, roll, success) => success ? 1 + getDegree(target, roll) : 1 + getDegree(roll, target),
+      modifierCap: 60,
+      ship: null
+    }),
+    rt1: Object.freeze({
+      system: "rt1",
+      /** RT core: one degree for every full 10 points the roll beats (or misses) the target. */
+      degrees: (target, roll, success) => success ? getDegree(target, roll) : getDegree(roll, target),
+      modifierCap: 60,
+      ship: Object.freeze({
+        /** A modifier source counts toward the stat tally unless its stat line already includes it: a book ship's
+         *  printed stats already contain its components' effects. */
+        countsInTally: (ship, source) => !(ship.source === "book" && source.fromComponent),
+        /** Power the ship gains or loses from its rules ("the ship suffers −2 Power"): not from components, card
+         *  abilities or the printed modifier line. */
+        adjustsPower: (source, item) => item.target === "Power" && !["component", "card", "printed"].includes(source.kind)
+      })
+    })
+  });
+  var policyFor = (system) => POLICIES[system] ?? POLICIES.dh2;
+
+  // api/lib/ship-build.mjs
+  var BASE_STATS = ["speed", "manoeuvrability", "detection", "armour", "turrets", "integrity"];
+  function indexShipRules(registry) {
+    const one = (checkpoint) => {
+      const bound = /* @__PURE__ */ new Map();
+      const unbound = [];
+      for (const e of registry.at(checkpoint)) {
+        if (e.ref) {
+          if (!bound.has(e.ref)) bound.set(e.ref, []);
+          bound.get(e.ref).push(e);
+        } else unbound.push(e);
+      }
+      return { bound, unbound };
+    };
+    const c = one(CHECKPOINTS.SHIP_COMPONENTS);
+    return { bound: c.bound, unbound: c.unbound, modifiers: one(CHECKPOINTS.SHIP_MODIFIERS), validate: one(CHECKPOINTS.SHIP_VALIDATE) };
+  }
+  function runEffects(effects, ctx) {
+    for (const eff of effects) {
+      ctx.pendingSituation = null;
+      if (eff.when && !eff.when(ctx)) continue;
+      eff.apply(ctx);
+      ctx.pendingSituation = null;
+      ctx.log.push({ checkpoint: eff.checkpoint, effect: eff.id, part: ctx.part?.name ?? null });
+    }
+  }
+  function fold(base, contributions, onlyWorking) {
+    const s = { ...base };
+    const counted = contributions.filter((c) => !c.conditional && (c.active || !onlyWorking));
+    const provided = {};
+    for (const c of counted) if ("set" in c) provided[c.stat] = Math.max(provided[c.stat] ?? -Infinity, c.set);
+    Object.assign(s, provided);
+    for (const c of counted) if ("delta" in c && s[c.stat] !== null && s[c.stat] !== void 0) s[c.stat] += c.delta;
+    return s;
+  }
+  function shipModifiers(registry, ship, { index = null, system = "rt1" } = {}) {
+    const idx = (index ?? indexShipRules(registry)).modifiers;
+    const policy = policyFor(system).ship;
+    const list = [];
+    for (const src of ship.modifierSources ?? []) {
+      const ctx = new RollContext({ ship, system, part: src, declaredModifiers: [] });
+      runEffects(idx.unbound, ctx);
+      for (const ref of src.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
+      const items = ctx.declaredModifiers;
+      const entry = (text, its) => ({
+        text,
+        parsed: its.map((x) => ({ stat: x.target, delta: x.delta, core: x.core, ...x.set !== null ? { set: x.set } : {} })),
+        source: src.name,
+        kind: src.kind,
+        fromComponent: !!src.fromComponent
+      });
+      if (src.firstOnly) list.push(entry(src.text ?? null, items));
+      else {
+        for (const x of items) {
+          const last = list[list.length - 1];
+          if (last && last._src === src && last.text === x.text) last.parsed.push(entry(null, [x]).parsed[0]);
+          else list.push(Object.assign(entry(x.text, [x]), { _src: src }));
+        }
+      }
+    }
+    const tally = {};
+    const powerAdjustments = [];
+    for (const m of list) {
+      const src = m._src ?? m;
+      for (const p of m.parsed) {
+        if (policy && policy.countsInTally(ship, src) && p.core && p.set === void 0) tally[p.core] = (tally[p.core] ?? 0) + p.delta;
+        if (policy && policy.adjustsPower(src, { target: p.stat })) powerAdjustments.push({ source: String(m.source).split(": ").slice(1).join(": ") || m.source, delta: p.delta, text: m.text });
+      }
+      delete m._src;
+    }
+    return { modifiers: list, tally, powerAdjustments };
+  }
+  function shipFindings(registry, ship, { index = null, system = "rt1" } = {}) {
+    const idx = (index ?? indexShipRules(registry)).validate;
+    const ctx = new RollContext({ ship, system, part: null, findings: [] });
+    (ship.parts ?? []).forEach((part, i) => {
+      ctx.part = { ...part, index: part.index ?? i };
+      for (const ref of part.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
+    });
+    ctx.part = null;
+    runEffects(idx.unbound, ctx);
+    return ctx.findings;
+  }
+  function shipTotals(ship, powerAdjustments = []) {
+    let usedS = 0, usedP = 0, gen = 0, unknown = 0, idle = 0;
+    for (const c of ship.loadout ?? []) {
+      if (c.isHull || c.option) continue;
+      if (c.powerGenerated != null) gen += c.powerGenerated;
+      else if (c.power != null) usedP += c.power;
+      if (c.space != null) usedS += c.space;
+      if (c.space == null && c.power == null && c.powerGenerated == null) unknown += 1;
+      if (c.drawsPower === false && c.power != null) idle += c.power;
+    }
+    let total = ship.powerTotal != null ? ship.powerTotal : (gen || ship.powerTotalPrinted) ?? null;
+    if (total != null && powerAdjustments.length) total += powerAdjustments.reduce((a, x) => a + x.delta, 0);
+    return {
+      space_used: usedS,
+      power_used: usedP,
+      power_total: total,
+      space_remaining: ship.spaceTotal != null ? ship.spaceTotal - usedS : null,
+      power_remaining: total != null ? total - usedP : null,
+      components_without_values: unknown,
+      power_idle: idle
+    };
+  }
+  function buildShip(registry, ship, { index = null, system = "rt1", conditional = false } = {}) {
+    const idx = index ?? indexShipRules(registry);
+    const stats = ship.hull?.stats ?? null;
+    const base = { shields: null, morale: null, population: null };
+    for (const k of BASE_STATS) base[k] = stats && typeof stats[k] === "number" ? stats[k] : null;
+    const ctx = new RollContext({
+      ship,
+      system,
+      shipStats: base,
+      shipContributions: [],
+      shipFolded: false,
+      part: null,
+      collectConditional: conditional
+    });
+    runCheckpoint(registry, CHECKPOINTS.SHIP_BASE, ctx);
+    for (const c of ctx.shipContributions.splice(0)) {
+      if ("set" in c) base[c.stat] = c.set;
+      else if (base[c.stat] !== null) base[c.stat] += c.delta;
+    }
+    for (const part of ship.parts ?? []) {
+      ctx.part = part;
+      runEffects(idx.unbound, ctx);
+      for (const ref of part.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
+    }
+    ctx.part = null;
+    ctx.collectConditional = false;
+    const contributions = ctx.shipContributions;
+    const derived = (line) => {
+      const d2 = new RollContext({ ship, system, shipStats: { ...line }, shipContributions: [], shipFolded: true, part: null });
+      runCheckpoint(registry, CHECKPOINTS.SHIP_DERIVED, d2);
+      return d2.shipStats;
+    };
+    const out = {
+      base,
+      nominal: derived(fold(base, contributions, false)),
+      current: derived(fold(base, contributions, true)),
+      contributions,
+      log: ctx.log
+    };
+    if (ship.modifierSources) Object.assign(out, shipModifiers(registry, ship, { index: idx, system }));
+    if (ship.loadout) out.totals = shipTotals(ship, out.powerAdjustments ?? []);
+    out.findings = shipFindings(registry, ship, { index: idx, system });
+    return out;
+  }
+
   // api/lib/dsl/docs.mjs
   var DSL_DOCS = {
     structure: {
@@ -17685,7 +18471,10 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
         { name: "condition", note: 'An active state on the character (On Fire, Stunned, Aiming). Gated on has_condition("\u2026").' },
         { name: "configuration", note: 'A per-character toggle for a shot/turn (Maximal, grip). Gated on configuration("\u2026").' },
         { name: "mechanic", note: "A base weapon/system mechanic (Jam, craftsmanship tiers)." },
-        { name: "miscellaneous", note: "A generic/custom rule with no particular source semantics." }
+        { name: "miscellaneous", note: "A generic/custom rule with no particular source semantics." },
+        { name: "component", note: 'ship_build: what a voidship component (or upgrade, history) does. Bound to its parts by meta { ref "\u2026" }.' },
+        { name: "hull", note: `ship_build: a hull's special rules. Bound to the hull part by meta { ref "\u2026" }.` },
+        { name: "ship", note: "ship_build: a rule for the whole ship (base values, house rules on the folded line)." }
       ],
       notes: [
         "The kind is a label/grouping; it does not change execution. Gate a rule with the matching function: talent\u2192has_talent, trait\u2192has_trait, condition\u2192has_condition, quality\u2192has_quality. (The v1 kind aliases status/generic/rule were removed in dsl 3.)",
@@ -17726,6 +18515,11 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       { name: "power.POST_ROLL", group: "Power pipeline", summary: "The Focus Power roll is known (roll/success/DoS, is_doubles) and the Phenomena decision is made (doubles, or anything but doubles when pushing). Rules may `flag phenomena` / `flag no_phenomena` and add `set phenomena_roll += \u2026`.", use: "Class modifiers (unbound +10), sustaining, Warp Lock (cancel + 1d5 to the Head)." },
       { name: "power.PHENOMENA", group: "Power pipeline", summary: "After the Table 6\u20132 roll (phenomena_roll). `flag reroll_phenomena` rolls again and keeps the lower; 75+ chains into Perils.", use: "Favoured by the Warp." },
       { name: "power.PERILS", group: "Power pipeline", summary: "After the Table 6\u20133 Perils of the Warp roll (perils_roll).", use: "Narrative riders on a Perils result." },
+      { name: "ship_build.BASE", group: "Ship build pipeline", summary: "Once per voidship, before its parts: base values every vessel has (`set morale = 100`). lib/ship-build.mjs (buildShip) runs the pipeline; it rolls no dice.", use: "Morale and Crew Population start at 100 (RT)." },
+      { name: "ship_build.COMPONENTS", group: "Ship build pipeline", summary: "Once per part (hull, component, upgrade, history) with the component scope bound (component.working, component.quality, component.variable, component.location). Only the rules whose meta { ref } the part carries run (plus rules with no ref). `set <stat> += n` contributes; `set <stat> = n` provides a value, the highest provided wins.", use: "Mark-201.b Auger Array (+5 Detection), Field Bracing (+2 Integrity per Power, max 6), void shield counts." },
+      { name: "ship_build.DERIVED", group: "Ship build pipeline", summary: 'After the fold, once per stat line (nominal and current): `set <stat> = \u2026` overwrites the folded value; stat("\u2026") reads it.', use: "House rules on the finished line (armour \u2212 12, shields \xD7 2) gated on ship.house_rules." },
+      { name: "ship_build.MODIFIERS", group: "Ship build pipeline", summary: 'Once per modifier source (a rules text on the ship, with the component scope bound to the source): `declare modifier "target" n [core "stat"] [set n] [text "\u2026"]` adds entries to the ship\'s modifier list. shipModifiers() then tallies them and finds the Power adjustments per the system policy (POLICIES.rt1).', use: `"+10 to Ballistic Skill Tests", "the ship suffers \u22122 Power" (Wolf in Sheep's Clothing).` },
+      { name: "ship_build.VALIDATE", group: "Ship build pipeline", summary: 'The checks: bound rules once per part carrying their ref (component scope), then unbound rules once for the ship. `declare finding "kind" <message> [value <expr>] [expected <expr>]` reports a problem; the consumer overlays the GM\'s decision.', use: "Lances in the prow on frigates; hull-class eligibility; weapon capacity; a missing essential; two Past Histories." },
       { name: "power.EFFECT", group: "Power pipeline", summary: "The power resolves: success/DoS, opposed_won/opposed_dos for opposed powers, effective_psy_rating final. `set rider_dice += \u2026` rolls d10s of direct damage afterwards.", use: "Force weapon rider (+1d10 Energy per DoS on an opposed win, p.145)." }
     ],
     // Read-only variables usable in `when` predicates and action expressions.
@@ -17753,6 +18547,8 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       { syntax: 'require_test "Char" <expr> "text" avoids_hit', at: "ON_HIT", summary: "INVERTED stakes (Phase 5): a PASSED test negates the hit entirely (wounds voided) \u2014 Spray's Challenging (+0) Agility test." },
       { syntax: "declare smoke <radius> [duration <expr>]", at: "ON_HIT, ON_MISS", summary: "A smokescreen at the impact/scatter point (Smoke (X), p.149): radius in metres, duration in rounds (1d10+10). On a miss it lands at the scatter point without damage unless the weapon also detonates (Blast)." },
       { syntax: "declare scatter_hit <distance-expr>", at: "ON_HIT", summary: "This HIT scatters (Indirect (X), p.147): the engine rolls the Scatter Diagram direction and attaches {direction, distance} to the hit (distance clamped at 0, e.g. 1d10 \u2212 bs_bonus)." },
+      { syntax: 'declare finding "kind" <message-expr> [value <expr>] [expected <expr>] [field <expr>] [source "citation"]', at: "ship_build.VALIDATE", summary: `Report a check the ship fails (field: what it is about, e.g. the location; source: the rule's citation) (slot, eligibility, capacity, essential_missing, complication_limit, \u2026): the message may join text and facts with +, e.g. ship.hull_record + " has " + capacity_at("prow") + " prow weapon slot(s)".` },
+      { syntax: 'declare modifier "target" <expr> [core "stat"] [set <expr>] [text "sentence"]', at: "ship_build.MODIFIERS", summary: "An entry of the ship's modifier list: what it modifies, by how much, the ship stat it counts toward (core), a value it provides (set), and the sentence it comes from. Consecutive entries with one sentence form one line." },
       { syntax: 'add modifier "key" = <expr>', at: "MODIFIERS, DAMAGE_MODS", summary: "Add a named modifier (to-hit or damage) with the given value." },
       { syntax: 'set modifier "key" = <expr>', at: "MODIFIERS, DAMAGE_MODS", summary: "Set/overwrite a named modifier's value." },
       { syntax: 'cancel modifier "key"', at: "MODIFIERS, DAMAGE_MODS", summary: "Remove a named modifier entirely." },
@@ -17991,7 +18787,43 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       template: emptyCharacter()
     })
   };
+  var SHIP_RULES = /* @__PURE__ */ new Map();
+  var shipSeq = 0;
+  var fnv = (str2) => {
+    let h = 0xcbf29ce484222325n;
+    for (let i = 0; i < str2.length; i++) {
+      h ^= BigInt(str2.charCodeAt(i));
+      h = h * 0x100000001b3n & 0xffffffffffffffffn;
+    }
+    return h.toString(16).padStart(16, "0");
+  };
+  function shipRules(body) {
+    if (Array.isArray(body.dsl)) {
+      const text = body.dsl.join("\0");
+      for (const [k, e] of SHIP_RULES) if (e.text === text) return [k, e];
+      const key = `${fnv(text)}-${(++shipSeq).toString(36)}`;
+      const registry = new Registry();
+      const effects = body.dsl.flatMap((text2) => compile(String(text2)));
+      const reps = effects.flatMap((e) => (Array.isArray(e.replaces) ? e.replaces : e.replaces ? [e.replaces] : []).map((id) => [id, e.ref ?? null]));
+      const gone = (e) => reps.some(([id, ref]) => (id === e.qualifiedId || id === e.ruleId) && (ref === null || ref === e.ref));
+      registry.addAll(effects.filter((e) => !gone(e)));
+      SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry) });
+      while (SHIP_RULES.size > 4) SHIP_RULES.delete(SHIP_RULES.keys().next().value);
+      return [key, SHIP_RULES.get(key)];
+    }
+    const hit = SHIP_RULES.get(String(body.dslKey ?? ""));
+    if (!hit) throw new Error("unknown dslKey: send the rules again as dsl: [texts]");
+    return [String(body.dslKey), hit];
+  }
+  function shipRoute(body) {
+    const [dslKey, { registry, index }] = shipRules(body);
+    if (!body.ship || typeof body.ship !== "object") return { dslKey };
+    const r = buildShip(registry, body.ship, { index, system: body.system ?? "rt1", conditional: !!body.conditional });
+    delete r.log;
+    return { dslKey, ...r };
+  }
   var POST = {
+    "/api/ship": (body) => shipRoute(body),
     // Generic test through the test.* pipeline (Phase 3): rules gated on
     // test_name / talents / conditions apply; response stays flat (v1 shape)
     // plus `effects`. customRules/disabledRules select the rule layers.

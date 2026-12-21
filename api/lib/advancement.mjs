@@ -666,7 +666,10 @@ export function expandGrant(text) {
     }
     const base = m[1].trim();
     const grants = [], choices = [];
-    for (const seg of m[2].split(',').map((x) => x.trim()).filter(Boolean)) {
+    // A printed list may join its last segment with "and" — "Weapon Training
+    // (Chain, and Las or Solid Projectile)" (Core p.58) — the connective is
+    // not part of the speciality.
+    for (const seg of m[2].split(',').map((x) => x.trim().replace(/^and\s+/i, '')).filter(Boolean)) {
         if (PLACEHOLDER.test(seg)) {
             choices.push({ key: `${base} (${seg})`, options: null, base });          // write-in
         } else if (OR_SPLIT.test(seg)) {

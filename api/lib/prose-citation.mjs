@@ -38,7 +38,12 @@ export function citationOf(entry) {
     const e = entry ?? {};
     const useText = e._text_source !== undefined && e._text_source !== null;
     const source = (useText ? e._text_source : e._source) ?? null;
-    const page = (useText ? e._text_book_page : e._book_page) ?? null;
+    // Re-ingested records (DH2 Stage 1, 2026-12-20) carry `_text_source` with
+    // no `_text_book_page` when the text sits on the stat page itself; the
+    // pair is then still whole, so `_book_page` is the text's printed page.
+    const textPage = e._text_book_page
+        ?? (useText && e._text_source === e._source ? e._book_page : undefined);
+    const page = (useText ? textPage : e._book_page) ?? null;
     return {
         book: bookLabel(source),
         page: Number.isInteger(page) ? page : null,

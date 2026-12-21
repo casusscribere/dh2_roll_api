@@ -49,9 +49,13 @@ test('pack: catalog dimensions and required fields', () => {
     assert.equal(CHARGEN_PACK.aptitudes.length, 19);            // 10 named + 9 characteristic-based
     assert.equal(Object.keys(CHARGEN_PACK.characteristicAptitudes).length, 9);
     for (const pair of Object.values(CHARGEN_PACK.characteristicAptitudes)) assert.equal(pair.length, 2);
-    // 85 core-tier talents + 14 elite-advance-gated (SoB 9, Astropath 5; 2026-08-26)
-    assert.equal(CHARGEN_PACK.talents.length, 99);
-    assert.equal(CHARGEN_PACK.talents.filter((t) => t.eliteAdvance).length, 14);
+    // 85 core-tier talents + 31 elite-advance-gated (SoB 9, Astropath 5;
+    // 2026-08-26 — plus Core Inquisitor 9 + Untouchable 8, corpus talents.json
+    // section core_elite_advance_talents, Core pp.88–91, DH2 re-ingest 2026-12-20)
+    assert.equal(CHARGEN_PACK.talents.length, 116);
+    assert.equal(CHARGEN_PACK.talents.filter((t) => t.eliteAdvance).length, 31);
+    assert.equal(CHARGEN_PACK.talents.filter((t) => t.eliteAdvance === 'inquisitor').length, 9);
+    assert.equal(CHARGEN_PACK.talents.filter((t) => t.eliteAdvance === 'untouchable').length, 8);
     assert.ok(CHARGEN_PACK.talents.every((t) => [1, 2, 3].includes(t.tier) && Array.isArray(t.aptitudes) && t.ref.startsWith('dh2:talent:')));
     assert.equal(CHARGEN_PACK.skills.length, 28);
     assert.ok(CHARGEN_PACK.skills.every((s) => s.characteristic && Array.isArray(s.aptitudes)));
@@ -68,7 +72,9 @@ test('pack: catalog dimensions and required fields', () => {
     assert.equal(CHARGEN_PACK.eliteAdvances.length, 5);        // + core Psyker (2026-08-26)
     const psyker = CHARGEN_PACK.eliteAdvances.find((e) => e.id === 'psyker');
     assert.equal(psyker.xpCost, 300);
-    assert.deepEqual(psyker.prerequisites, ['Willpower 40', 'No Untouchable elite advance (A Void in the Warp, p.90)']);
+    // re-ingest atom (Core p.90, src_dh2_core_p91): the parenthetical page
+    // reference was editorial, not printed in the prerequisite
+    assert.deepEqual(psyker.prerequisites, ['Willpower 40', 'No Untouchable elite advance']);
     assert.ok(psyker.instantChanges.length >= 3);
 });
 
@@ -105,7 +111,7 @@ test('GET /api/chargen/pack serves the pack through dispatch', async () => {
     const res = await dispatch('GET', '/api/chargen/pack');
     assert.equal(res.status, 200);
     assert.equal(res.body.packVersion, 1);
-    assert.equal(res.body.talents.length, 99);
+    assert.equal(res.body.talents.length, 116);
 });
 
 // ── ST-1 (decision D-N): citations are public, prose is not ────────────────

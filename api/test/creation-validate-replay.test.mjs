@@ -46,7 +46,14 @@ function completeDoc() {
         homeworldRef: 'dh2:home_world:feral_world',
         backgroundRef: 'dh2:background:outcast',
         roleRef: 'dh2:role:desperado',
-        choices: { roleTalent: 'Quick Draw', 'Enemy (chosen group)': 'Enforcers' },
+        // Outcast's printed choice points (Core p.58, src_dh2_core_p59; DH2
+        // re-ingest 2026-12-20 replaced the unprinted "Enemy (chosen group)")
+        choices: {
+            roleTalent: 'Quick Draw',
+            'Fieldcraft or Social': 'Fieldcraft',
+            'Acrobatics or Sleight of Hand': 'Acrobatics',
+            'Weapon Training (Las or Solid Projectile)': 'Weapon Training (Las)',
+        },
     });
     doc.characteristics = Object.fromEntries(
         ['ws', 'bs', 's', 't', 'ag', 'int', 'per', 'wp', 'fel']
@@ -140,7 +147,9 @@ test('a ledger replays cleanly onto the same origin: same mechanics, same costs'
         ({ doc } = applyAdvance(doc, CHARGEN_PACK, a, { source: 'Creation' }));
     };
     buy((a) => a.kind === 'characteristic' && a.ref === 'ag');          // 100 (Ag+Finesse held)
-    buy((a) => a.kind === 'skill' && a.name === 'Dodge' && a.rank === 1); // 100
+    // Outcast grants Dodge at rank 1 (Core p.58, src_dh2_core_p59), so the
+    // first purchasable Dodge rank is 2 (Trained): matches 2 → 200
+    buy((a) => a.kind === 'skill' && a.name === 'Dodge' && a.rank === 2); // 200
     buy((a) => a.kind === 'talent' && a.name === 'Jaded');              // 300 (Defence)
     const entries = doc.xp.ledger;
 
@@ -149,9 +158,9 @@ test('a ledger replays cleanly onto the same origin: same mechanics, same costs'
     const { doc: replayed, conflicts } = replayPurchases(base, CHARGEN_PACK, entries);
     assert.deepEqual(conflicts, []);
     assert.equal(replayed.characteristics.ag.advances, 1);
-    assert.equal(replayed.skills.Dodge.advances, 1);
+    assert.equal(replayed.skills.Dodge.advances, 2);
     assert.ok(replayed.talents.some((t) => (t.name ?? t) === 'Jaded'));
-    assert.equal(xpSummary(replayed).spent, 500);
+    assert.equal(xpSummary(replayed).spent, 600);
     assert.ok(replayed.xp.ledger.every((e) => e.source === 'Creation'));
 });
 

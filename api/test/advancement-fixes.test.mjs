@@ -282,11 +282,14 @@ test('D-12: origin members are matched by NAME when they carry no ref (migrated 
     const d = mk([], 2000);
     d.origin.background = { name: 'Outcast' };                    // v3→v4 migration keeps names only
     d.origin.role = { name: 'Assassin' };
-    d.talents = [{ name: 'Enemy (chosen group)' }, { name: 'Jaded' }];
+    // Outcast's printed starting talent is Weapon Training (Chain, and Las or
+    // Solid Projectile) — Core p.58, corpus backgrounds.json `outcast`
+    // (src_dh2_core_p59); the pre-re-ingest "Enemy (chosen group)" was unprinted.
+    d.talents = [{ name: 'Weapon Training (Chain)' }, { name: 'Jaded' }];
     d.xp.ledger = [{ kind: 'characteristic', ref: 'ws', name: 'WS advance 1', rank: 1, cost: 500 }];
     d.characteristics.ws.advances = 1;
     assert.deepEqual(validateBuild(d, PACK).warnings, [],
-        'Enemy from the background, Jaded from the role talent choice');
+        'Weapon Training from the background, Jaded from the role talent choice');
 
     // an origin naming something the pack does not know grants nothing
     const unknown = mk([], 2000);

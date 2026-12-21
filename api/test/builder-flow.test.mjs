@@ -45,12 +45,18 @@ const seqRng = (dice) => {
 
 const wizard = (rng) => createWizard({ pack: CHARGEN_PACK, api, rng });
 
+const OUTCAST_CHOICES = {
+    'Fieldcraft or Social': 'Fieldcraft',
+    'Acrobatics or Sleight of Hand': 'Acrobatics',
+    'Weapon Training (Las or Solid Projectile)': 'Weapon Training (Las)',
+};
+
 async function chooseOrigin(w, roleChoices = { roleTalent: 'Quick Draw' }) {
     await w.choose('homeWorld', { ref: 'dh2:home_world:feral_world' });
-    // Outcast's "Enemy (chosen group)" is a WRITE-IN choice since the grant
-    // validation landed (a literal "Enemy (chosen group)" talent is not legal
-    // post-CC content) — the fixture names its group.
-    await w.choose('background', { ref: 'dh2:background:outcast', choices: { 'Enemy (chosen group)': 'Enforcers' } });
+    // Outcast's printed box (Core p.58, src_dh2_core_p59 — DH2 re-ingest
+    // 2026-12-20) carries three "or" choice points; the fixture answers each.
+    // (The pre-re-ingest "Enemy (chosen group)" write-in was unprinted.)
+    await w.choose('background', { ref: 'dh2:background:outcast', choices: OUTCAST_CHOICES });
     await w.choose('role', { ref: 'dh2:role:desperado', choices: roleChoices });
 }
 
@@ -85,9 +91,11 @@ test('background and role grants land; the role talent choice resolves', async (
     assert.equal(d.origin.role.name, 'Desperado');
     assert.deepEqual(d.aptitudes.map((a) => a.name).sort(), [...EXPECTED.aptitudes].sort());
     assert.ok(d.talents.some((t) => t.name === 'Quick Draw'), 'role talent choice');
-    assert.ok(d.talents.some((t) => t.name === 'Enemy (Enforcers)'), 'write-in specialization granted');
-    assert.equal(d.skills.Awareness.advances, 1, 'background skill grant');
-    assert.ok(d.xp.ledger.some((e) => e.name === 'Awareness' && e.cost === 0 && /^Character creation:/.test(e.source)),
+    assert.ok(d.talents.some((t) => t.name === 'Weapon Training (Chain)'), 'fixed paren segment granted');
+    assert.ok(d.talents.some((t) => t.name === 'Weapon Training (Las)'), 'paren "or" choice resolved');
+    assert.equal(d.skills.Acrobatics.advances, 1, 'background skill choice resolved');
+    assert.equal(d.skills.Stealth.advances, 1, 'background skill grant');
+    assert.ok(d.xp.ledger.some((e) => e.name === 'Stealth' && e.cost === 0 && /^Character creation:/.test(e.source)),
         'origin grants ledger at 0 XP');
     assert.equal(d.xp.total, EXPECTED.startingXp);
     assert.deepEqual(w.state.pendingChoices, []);

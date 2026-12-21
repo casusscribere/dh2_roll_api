@@ -120,7 +120,10 @@ test('applyOrigin: hand-computed starting character (Feral World / Outcast / Ass
         homeworldRef: 'dh2:home_world:feral_world',
         backgroundRef: 'dh2:background:outcast',
         roleRef: 'dh2:role:assassin',
-        choices: { roleTalent: 'Leap Up' },
+        // Outcast's printed background aptitude is the choice "Fieldcraft or
+        // Social" (Core p.58, corpus backgrounds.json `outcast`, src_dh2_core_p59);
+        // the pre-re-ingest single "Knowledge" was unprinted.
+        choices: { roleTalent: 'Leap Up', 'Fieldcraft or Social': 'Social' },
     });
     const o = res.doc;
     assert.equal(o.origin.homeworld.ref, 'dh2:home_world:feral_world');
@@ -128,7 +131,7 @@ test('applyOrigin: hand-computed starting character (Feral World / Outcast / Ass
     assert.equal(res.emperorsBlessing, 3);
     assert.equal(res.woundsFormula, '9+1d5');
     assert.ok(o.aptitudes.some((a) => a.name === 'Toughness' && a.source === 'homeworld'));
-    assert.ok(o.aptitudes.some((a) => a.source === 'background'));
+    assert.ok(o.aptitudes.some((a) => a.name === 'Social' && a.source === 'background'));
     assert.ok(o.talents.some((t) => t.name === 'Leap Up'));
     assert.equal(o.xp.total, PACK.startingXp);
     // "X or Y" role aptitudes surface as choices when unanswered

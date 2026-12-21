@@ -286,7 +286,14 @@ test('elite advances: listed, cost-carried, appended to origin (created when abs
     const d = mk([], 5000);
     const offered = listAvailableAdvances(d, PACK).filter((a) => a.kind === 'elite_advance');
     assert.ok(offered.length > 0);
-    assert.ok(!offered.some((a) => a.ref === 'dh2:elite_advance:inquisitor'), 'entries without an xpCost are not offered');
+    // Inquisitor carries its printed 1000 xp since the DH2 re-ingest (Core
+    // p.88, corpus elite_advances.json `inquisitor`, src_dh2_core_p89); the
+    // "no xpCost → not offered" rule is proven on a pack copy that blanks it.
+    assert.equal(offered.find((a) => a.ref === 'dh2:elite_advance:inquisitor')?.cost, 1000);
+    const blanked = structuredClone(PACK);
+    blanked.eliteAdvances.find((e) => e.id === 'inquisitor').xpCost = null;
+    assert.ok(!listAvailableAdvances(d, blanked).some((a) => a.ref === 'dh2:elite_advance:inquisitor'),
+        'entries without an xpCost are not offered');
 
     const sister = offered.find((a) => a.ref === 'dh2:elite_advance:sister_of_battle');
     assert.equal(sister.cost, 750);
