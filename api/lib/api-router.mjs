@@ -35,7 +35,8 @@ import {
 } from './advancement.mjs';
 import { compile } from './dsl/compiler.mjs';
 import { Registry } from './pipeline.mjs';
-import { buildShip, indexShipRules } from './ship-build.mjs';
+import { buildShip, indexShipRules, shipFacts } from './ship-build.mjs';
+import { policyFor } from './policies.mjs';
 import { DslError } from './dsl/tokenizer.mjs';
 import { DSL_DOCS } from './dsl/docs.mjs';
 import {
@@ -151,6 +152,17 @@ function shipRoute(body) {
 
 const POST = {
     '/api/ship': (body) => shipRoute(body),
+    // A ship action (R5, 2026-12-22): { dsl|dslKey, ship, action: "Extended Repairs", inputs: {…} } -> the RT
+    // procedure's result, with the ship's `declare action_modifier` bonuses for that action.
+    '/api/ship/action': (body) => {
+        const [dslKey, { registry, index }] = shipRules(body);
+        const system = body.system ?? 'rt1';
+        const proc = policyFor(system).ship?.actions?.[String(body.action ?? '')];
+        if (!proc) throw new Error(`no procedure for the ship action "${body.action}" (system ${system})`);
+        const facts = body.ship?.facts ?? shipFacts(registry, body.ship ?? {}, { index, system });
+        const mods = facts.actionModifiers.filter((m) => m.action === body.action);
+        return { dslKey, ...proc(body.inputs ?? {}, mods) };
+    },
     // Generic test through the test.* pipeline (Phase 3): rules gated on
     // test_name / talents / conditions apply; response stays flat (v1 shape)
     // plus `effects`. customRules/disabledRules select the rule layers.

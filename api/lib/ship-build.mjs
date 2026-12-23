@@ -22,9 +22,10 @@
  * contribution (`set x += n`) is added — unless the stat is still unknown (null). "current" counts only working
  * parts; "nominal" counts every part.
  */
-import { CHECKPOINTS, runCheckpoint } from './pipeline.mjs';
+import { CHECKPOINTS } from './pipeline.mjs';
 import { RollContext } from './context.mjs';
 import { policyFor } from './policies.mjs';
+import { emptyShipFacts } from './dsl/vocabulary.mjs';
 
 const BASE_STATS = ['speed', 'manoeuvrability', 'detection', 'armour', 'turrets', 'integrity'];
 
@@ -42,7 +43,47 @@ export function indexShipRules(registry) {
         return { bound, unbound };
     };
     const c = one(CHECKPOINTS.SHIP_COMPONENTS);
-    return { bound: c.bound, unbound: c.unbound, modifiers: one(CHECKPOINTS.SHIP_MODIFIERS), validate: one(CHECKPOINTS.SHIP_VALIDATE) };
+    return { bound: c.bound, unbound: c.unbound, modifiers: one(CHECKPOINTS.SHIP_MODIFIERS), validate: one(CHECKPOINTS.SHIP_VALIDATE),
+        hull: one(CHECKPOINTS.SHIP_HULL), derived: one(CHECKPOINTS.SHIP_DERIVED), base: one(CHECKPOINTS.SHIP_BASE) };
+}
+
+/** Every rule ref the ship carries (parts and modifier sources), each once, in order. */
+const carriedRefs = (ship) => [...new Set([...(ship.parts ?? []), ...(ship.modifierSources ?? [])].flatMap((p) => p.refs ?? []))];
+
+/** Run a checkpoint's unbound rules, then the bound rules whose ref the ship carries (R2, 2026-12-22: a keyword's rule
+ *  runs only on ships that carry it, at every checkpoint — DERIVED and BASE included). */
+function runCarried(one, ship, ctx) {
+    const list = [...one.unbound, ...new Set(carriedRefs(ship).flatMap((ref) => one.bound.get(ref) ?? []))];
+    list.sort((a, b) => (a.priority - b.priority) || (a._seq - b._seq));   // priority order across bound and unbound
+    runEffects(list, ctx);
+}
+
+/**
+ * ship_build.HULL (R1, 2026-12-22): the declarations phase. Runs first: the unbound HULL rules once, then for every
+ * distinct ref the ship carries the rules bound to it, once (with the first part or source carrying it as the
+ * component scope). -> { builtIns, grants, componentModifiers, actions, actionModifiers, toggles }.
+ */
+export function shipFacts(registry, ship, { index = null, system = 'rt1' } = {}) {
+    const idx = (index ?? indexShipRules(registry)).hull;
+    const ctx = new RollContext({ ship, system, part: null, shipFactsOut: emptyShipFacts() });
+    runEffects(idx.unbound, ctx);
+    const holders = [...(ship.parts ?? []), ...(ship.modifierSources ?? [])];
+    for (const ref of carriedRefs(ship)) {
+        const effects = idx.bound.get(ref);
+        if (!effects) continue;
+        ctx.part = holders.find((p) => (p.refs ?? []).includes(ref)) ?? null;
+        runEffects(effects, ctx);
+    }
+    const facts = ctx.shipFactsOut;
+    facts.toggles = ctx.togglesSeen ?? [];
+    return facts;
+}
+
+/** Merge the switches several runs registered (first registration wins). */
+function mergeToggles(...lists) {
+    const out = [];
+    for (const t of lists.flat()) if (t && !out.some((x) => x.label === t.label)) out.push(t);
+    return out;
 }
 
 function runEffects(effects, ctx) {
@@ -62,6 +103,7 @@ function fold(base, contributions, onlyWorking) {
     for (const c of counted) if ('set' in c) provided[c.stat] = Math.max(provided[c.stat] ?? -Infinity, c.set);
     Object.assign(s, provided);
     for (const c of counted) if ('delta' in c && s[c.stat] !== null && s[c.stat] !== undefined) s[c.stat] += c.delta;
+    Object.defineProperty(s, '_counted', { value: counted, enumerable: false });   // for parts_raise_total at DERIVED
     return s;
 }
 
@@ -92,8 +134,10 @@ export function shipModifiers(registry, ship, { index = null, system = 'rt1' } =
     const idx = (index ?? indexShipRules(registry)).modifiers;
     const policy = policyFor(system).ship;
     const list = [];
+    const facts = ship.facts ?? shipFacts(registry, ship, { index, system });
+    const seen = [];
     for (const src of ship.modifierSources ?? []) {
-        const ctx = new RollContext({ ship, system, part: src, declaredModifiers: [] });
+        const ctx = new RollContext({ ship, system, part: src, declaredModifiers: [], facts, togglesSeen: seen });
         runEffects(idx.unbound, ctx);
         for (const ref of src.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
         const items = ctx.declaredModifiers;
@@ -122,33 +166,73 @@ export function shipModifiers(registry, ship, { index = null, system = 'rt1' } =
         }
         delete m._src;
     }
-    return { modifiers: list, tally, powerAdjustments };
+    return { modifiers: list, tally, powerAdjustments, facts, toggles: mergeToggles(facts.toggles, seen) };
 }
 
 /** The checks (ship_build.VALIDATE): bound rules per part, then the ship-level rules once -> findings. */
-export function shipFindings(registry, ship, { index = null, system = 'rt1' } = {}) {
-    const idx = (index ?? indexShipRules(registry)).validate;
-    const ctx = new RollContext({ ship, system, part: null, findings: [] });
+export function shipFindings(registry, ship, { index = null, system = 'rt1', facts = null } = {}) {
+    const all = index ?? indexShipRules(registry);
+    const idx = all.validate;
+    const own = !ship.facts && !facts;                       // facts from this ship's own parts: check its built-ins too
+    const f = facts ?? ship.facts ?? shipFacts(registry, ship, { index: all, system });
+    const ctx = new RollContext({ ship, system, part: null, findings: [], facts: f });
     (ship.parts ?? []).forEach((part, i) => {
         ctx.part = { ...part, index: part.index ?? i };
         for (const ref of part.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
     });
     ctx.part = null;
     runEffects(idx.unbound, ctx);
+    if (own) ctx.findings.push(...builtInFindings(ship, f));
     return ctx.findings;
 }
 
+/** The automatic check every `declare builtin` brings (R1): the ship has that many of the record (by id), working,
+ *  in the slots named. Engine mechanism: the rule declares WHAT the hull comes with; this counts. */
+export function builtInFindings(ship, facts) {
+    const out = [];
+    const parts = (ship.parts ?? []).filter((p) => !p.isHull);
+    const disabled = (p) => p.working === false || !!p.disabled || ['unpowered', 'damaged', 'destroyed'].includes(String(p.state ?? '').toLowerCase());
+    for (const b of facts?.builtIns ?? []) {
+        const mine = parts.filter((p) => p.ref === b.ref);
+        const working = mine.filter((p) => !disabled(p)).length;
+        const label = b.name ?? mine[0]?.name ?? b.ref;
+        const who = b.source ? String(b.source).replace(/^Special rule: /, '') : 'Built in';
+        if (working < b.count) {
+            out.push({ kind: 'built_in', message: `${who}: the hull comes with ${b.count} × ${label}${b.power != null ? ` (${b.power} Power each)` : ''}; this ship has ${working} working.`,
+                value: working, expected: b.count, field: label, source: null, part: null, partIndex: null, rule: b.rule ?? null });
+        }
+        if (b.at?.length) {
+            const wrong = mine.filter((p) => !b.at.includes(String(p.location ?? '').toLowerCase()));
+            if (wrong.length) out.push({ kind: 'built_in', message: `${who}: ${label} belongs in the ${b.at.join(' / ')} slot${b.at.length > 1 ? 's' : ''}; fitted at ${wrong.map((p) => p.location || '—').join(', ')}.`,
+                value: wrong.map((p) => p.location ?? null).join(', '), expected: b.at.join(','), field: `${label} slot`, source: null, part: null, partIndex: null, rule: b.rule ?? null });
+        }
+    }
+    return out;
+}
+
 /** Space and Power: sums over the loadout (engine mechanism; the rules' Power adjustments come from shipModifiers). */
-export function shipTotals(ship, powerAdjustments = []) {
+export function shipTotals(ship, powerAdjustments = [], facts = null) {
     let usedS = 0, usedP = 0, gen = 0, unknown = 0, idle = 0;
-    for (const c of ship.loadout ?? []) {
-        if (c.isHull || c.option) continue;                  // an unchosen option costs nothing
-        if (c.powerGenerated != null) gen += c.powerGenerated;
-        else if (c.power != null) usedP += c.power;
-        if (c.space != null) usedS += c.space;
+    const adjustments = [];
+    const mods = (facts ?? ship.facts)?.componentModifiers ?? [];
+    (ship.loadout ?? []).forEach((c, i) => {
+        if (c.isHull || c.option) return;                     // an unchosen option costs nothing
+        const add = { power_generated: 0, power: 0, space: 0 };
+        for (const m of mods) {                               // `declare component_modifier` (R1): another component's numbers
+            if (!(m.field in add)) continue;
+            const hit = m.by === 'ref' ? c.ref === m.sel : String(c.type ?? c.role ?? '').toLowerCase() === String(m.sel).toLowerCase();
+            if (!hit) continue;
+            if (m.field === 'power_generated' && c.powerGenerated == null) continue;     // only a part that generates Power
+            if (m.field === 'power' && (c.powerGenerated != null || c.power == null)) continue;
+            add[m.field] += Number(m.value) || 0;
+            adjustments.push({ index: i, field: m.field, delta: Number(m.value) || 0, source: m.source, rule: m.rule, text: m.text ?? null });
+        }
+        if (c.powerGenerated != null) gen += c.powerGenerated + add.power_generated;
+        else if (c.power != null) usedP += c.power + add.power;
+        if (c.space != null) usedS += c.space + add.space;
         if (c.space == null && c.power == null && c.powerGenerated == null) unknown += 1;
         if (c.drawsPower === false && c.power != null) idle += c.power;
-    }
+    });
     let total = ship.powerTotal != null ? ship.powerTotal : (gen || ship.powerTotalPrinted) ?? null;
     if (total != null && powerAdjustments.length) total += powerAdjustments.reduce((a, x) => a + x.delta, 0);
     return {
@@ -156,6 +240,7 @@ export function shipTotals(ship, powerAdjustments = []) {
         space_remaining: ship.spaceTotal != null ? ship.spaceTotal - usedS : null,
         power_remaining: total != null ? total - usedP : null,
         components_without_values: unknown, power_idle: idle,
+        ...(adjustments.length ? { component_adjustments: adjustments } : {}),
     };
 }
 
@@ -165,13 +250,15 @@ export function shipTotals(ship, powerAdjustments = []) {
  */
 export function buildShip(registry, ship, { index = null, system = 'rt1', conditional = false } = {}) {
     const idx = index ?? indexShipRules(registry);
+    const facts = ship.facts ?? shipFacts(registry, ship, { index: idx, system });
+    const seen = [...(facts.toggles ?? [])];
     const stats = ship.hull?.stats ?? null;
     const base = { shields: null, morale: null, population: null };
     for (const k of BASE_STATS) base[k] = stats && typeof stats[k] === 'number' ? stats[k] : null;
 
     const ctx = new RollContext({ ship, system, shipStats: base, shipContributions: [], shipFolded: false, part: null,
-        collectConditional: conditional });
-    runCheckpoint(registry, CHECKPOINTS.SHIP_BASE, ctx);      // e.g. Morale and Crew Population start at 100
+        collectConditional: conditional, facts, togglesSeen: seen });
+    runCarried(idx.base, ship, ctx);                          // e.g. Morale and Crew Population start at 100
     // BASE contributions with no part are the base itself
     for (const c of ctx.shipContributions.splice(0)) {
         if ('set' in c) base[c.stat] = c.set;
@@ -186,8 +273,9 @@ export function buildShip(registry, ship, { index = null, system = 'rt1', condit
     ctx.collectConditional = false;
     const contributions = ctx.shipContributions;
     const derived = (line) => {
-        const d = new RollContext({ ship, system, shipStats: { ...line }, shipContributions: [], shipFolded: true, part: null });
-        runCheckpoint(registry, CHECKPOINTS.SHIP_DERIVED, d);
+        const d = new RollContext({ ship, system, shipStats: { ...line }, shipContributions: [], shipFolded: true, part: null,
+            shipCounted: line._counted ?? [], facts, togglesSeen: seen });
+        runCarried(idx.derived, ship, d);
         return d.shipStats;
     };
     const out = {
@@ -197,8 +285,12 @@ export function buildShip(registry, ship, { index = null, system = 'rt1', condit
         contributions,
         log: ctx.log,
     };
-    if (ship.modifierSources) Object.assign(out, shipModifiers(registry, ship, { index: idx, system }));
-    if (ship.loadout) out.totals = shipTotals(ship, out.powerAdjustments ?? []);
-    out.findings = shipFindings(registry, ship, { index: idx, system });
+    const withFacts = ship.facts ? ship : { ...ship, facts };
+    if (ship.modifierSources) Object.assign(out, shipModifiers(registry, withFacts, { index: idx, system }));
+    if (ship.loadout) out.totals = shipTotals(ship, out.powerAdjustments ?? [], facts);
+    out.findings = shipFindings(registry, ship, { index: idx, system, facts: ship.facts ? null : facts });
+    if (!ship.facts) out.findings.push(...builtInFindings(ship, facts));
+    out.facts = facts;
+    out.toggles = mergeToggles(seen, out.toggles ?? []);
     return out;
 }

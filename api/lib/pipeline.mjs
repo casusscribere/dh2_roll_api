@@ -60,6 +60,7 @@ export const CHECKPOINTS = Object.freeze({
     // --- ship_build pipeline (RT voidships): the first pipeline that rolls no
     //     dice. lib/ship-build.mjs owns the fold (base → set → += per stat);
     //     rules contribute stat effects per part and adjust the folded line. ---
+    SHIP_HULL: 'ship_build.HULL',             // first: declarations (built-ins, class grants, component modifiers, actions) -> ship facts
     SHIP_BASE: 'ship_build.BASE',             // once per ship, before the parts (base values every vessel has)
     SHIP_COMPONENTS: 'ship_build.COMPONENTS', // once per part (hull, component, upgrade/history), component scope bound
     SHIP_DERIVED: 'ship_build.DERIVED',       // once per stat line, after the fold (house rules: `set armour = …`)

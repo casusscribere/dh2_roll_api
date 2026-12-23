@@ -184,6 +184,10 @@ export const FACT_DEFS = [
         ship: (c) => !!c.ship?.simplifiedRules } },
     { name: 'faction', type: 'string', summary: 'ship_build: the vessel\'s Faction tag ("Imperium", "Ork", …; "" if none). Special rules attached to a faction apply to every vessel with that tag. Scope: ship.', scopes: {
         ship: (c) => String(c.ship?.faction ?? '') } },
+    { name: 'variant', type: 'string', summary: 'ship_build: the hull classes of the profile (variant) the part is fitted as, e.g. "transport" or "cruiser,battlecruiser"; "" if unknown. Scope: component.', scopes: {
+        component: (c) => (Array.isArray(c.part?.variant) ? c.part.variant : String(c.part?.variant ?? '').split(',')).map(classWord).filter(Boolean).join(',') } },
+    { name: 'type', type: 'string', summary: 'ship_build: the part\'s component type ("Void Shields", "Plasma Drive", "Macrobattery", …; "" if unknown). Scope: component.', scopes: {
+        component: (c) => String(c.part?.type ?? c.part?.role ?? '') } },
     { name: 'hull_class', type: 'string', summary: 'ship_build: the hull class ("transport", "raider", "frigate", "light_cruiser", "cruiser", …; "" if unknown). Scope: ship.', scopes: {
         ship: (c) => String(c.ship?.hull?.hullClass ?? '') } },
 ];
@@ -223,6 +227,24 @@ const renderParams = (params) => {
     const tail = params.slice(req.length);
     return `${req.map(show).join(', ')}${tail.length ? `[, ${tail.map(show).join(', ')}]` : ''}`;
 };
+
+/** The ship facts a ship_build.HULL run declares (hull keywords, 2026-12-22): built-in components, hull-class grants,
+ *  changes to other components' numbers, ship actions and action bonuses, and the switches rules asked about. */
+export const emptyShipFacts = () => ({ builtIns: [], grants: [], componentModifiers: [], actions: [], actionModifiers: [], toggles: [] });
+/** The facts in force for this context: computed for the ship (ctx.facts) or brought in by the caller (ship.facts). */
+const factsOf = (c) => c.facts ?? c.ship?.facts ?? null;
+const CLASS_WORDS = { t: 'transport', r: 'raider', f: 'frigate', lc: 'light_cruiser', c: 'cruiser', bc: 'battlecruiser', gc: 'grand_cruiser' };
+const classWord = (x) => { const k = String(x).trim().toLowerCase().replace(/[\s-]+/g, '_'); return CLASS_WORDS[k] ?? k; };
+/** A switch a rule reads: the ship's setting (ship.toggles[label]) or the rule's default; every read is registered so
+ *  the consumer can list the switch whatever its value. */
+function readToggle(c, label, dflt) {
+    const name = String(label);
+    const set = c.ship?.toggles ?? {};
+    const value = Object.hasOwn(set, name) ? !!set[name] : !!dflt;
+    const seen = (c.togglesSeen ??= []);
+    if (!seen.some((t) => t.label === name)) seen.push({ label: name, default: !!dflt, value, rule: c.ruleName ?? null });
+    return value;
+}
 
 /** Functions. Same shape: per-scope implementations, attacker = unscoped. */
 // --- voidship component states and ship conditions (GM rulings V13, V39, V40; 2026-12-21) ---
@@ -323,6 +345,8 @@ const FUNCTION_DEFS_RAW = [
         attacker: (c, [k]) => (c.ship?.extras ?? []).filter((x) => x.kind === String(k)).length } },
     { name: 'extras_named', params: [str('Kind')], returns: 'list', summary: 'ship_build: the names of the ship\'s extras of that kind (a list; join() makes it text).', scopes: {
         attacker: (c, [k]) => (c.ship?.extras ?? []).filter((x) => x.kind === String(k)).map((x) => x.name) } },
+    { name: 'has_extra', params: [str('Record id')], returns: 'bool', summary: 'ship_build: the ship has that extra (upgrade, past history, background, oddity) by record id (extra.ref) — Hidden Predator: has_extra("core/starship_tables/complications/wolf_in_sheeps_clothing"). Matches on ids, never names.', scopes: {
+        attacker: (c, [r]) => (c.ship?.extras ?? []).some((x) => x.ref === String(r)) } },
     { name: 'join', params: [val('list'), str('Separator')], returns: 'string', summary: 'The items of a list as text, e.g. join(extras_named("past_history"), ", ").', scopes: {
         attacker: (c, [l, sep]) => (Array.isArray(l) ? l : []).join(String(sep)) } },
     { name: 'has_origin', params: [str('Tag')], returns: 'bool', summary: 'ship_build: the current part carries the Origin tag (flat tags, GM 2026-12-21: an Adeptus Mechanicus part carries Human, Imperium and Adeptus Mechanicus). Case-blind.', scopes: {
@@ -346,6 +370,26 @@ const FUNCTION_DEFS_RAW = [
         attacker: (c, [n]) => (c.ship?.keywords ?? []).some((k) => normName(k.name ?? k) === normName(n)) } },
     { name: 'keyword_count', params: [str('Group')], returns: 'number', summary: 'ship_build: how many of the vessel\'s keywords belong to that group (e.g. "Klan": Da Klanz allows exactly one).', scopes: {
         attacker: (c, [g]) => (c.ship?.keywords ?? []).filter((k) => normName(k.group ?? '') === normName(g)).length } },
+    { name: 'toggle', params: [str('Label'), val('default')], returns: 'bool', summary: 'ship_build: a switch on the ship — its setting (ship.toggles[label]) or, when unset, the default. The switch is registered whatever its value, so the ship sheet lists it (GM 2026-12-22, Powered by Stars: on unless the GM switches it off). Any checkpoint.', scopes: {
+        attacker: (c, [l, d]) => readToggle(c, l, d) } },
+    { name: 'class_granted', params: [str('Classes')], returns: 'bool', summary: 'ship_build.VALIDATE: a hull keyword\'s `declare counts_as` lets this ship use parts of one of these hull classes ("cruiser" or "C,BC"), for the current part\'s type (a grant `for "Void Shields"` covers only that type). The hull-class checks add `and not class_granted(…)`.', scopes: {
+        attacker: (c, [cls]) => {
+            const want = String(cls).split(',').map(classWord).filter(Boolean);
+            const type = String(c.part?.type ?? c.part?.role ?? '').toLowerCase();
+            return (factsOf(c)?.grants ?? []).some((g) => want.includes(classWord(g.cls)) && (!g.forType || String(g.forType).toLowerCase() === type));
+        } } },
+    { name: 'parts_raise_total', params: [str('Stat')], returns: 'number', summary: 'ship_build.DERIVED: the sum of the increases the parts other than the hull made to that stat in this line (nominal or current) — for clamps such as Oversized Monstrosity: `priority 100 then set speed += 0 - parts_raise_total("speed")`. 0 elsewhere.', scopes: {
+        attacker: (c, [st]) => (c.shipCounted ?? []).filter((x) => x.stat === String(st) && !x.hull && 'delta' in x && x.delta > 0).reduce((a, x) => a + x.delta, 0) } },
+    { name: 'parts_with_ref', params: [str('Record id'), opt(str('Mode'))], returns: 'number', summary: 'ship_build: how many parts (not the hull) are that record (by id: the part\'s ref); Mode "working" counts only parts that are not Disabled. Matches on ids, never names.', scopes: {
+        attacker: (c, [r, m]) => (c.ship?.parts ?? []).filter((p) => !p.isHull && p.ref === String(r) && (m !== 'working' || (p.working !== false && !partDisabled(p)))).length } },
+    { name: 'parts_fitted_as', params: [str('Class'), str('Also has')], returns: 'list', summary: 'ship_build: the names of the parts (not the hull) fitted as their variant for the first hull class whose record also has a variant for the second — Hybrid Vessel: `parts_fitted_as("transport", "cruiser")` lists parts that must take the cruiser variant instead.', scopes: {
+        attacker: (c, [fit, also]) => {
+            const has = (v, k) => (Array.isArray(v) ? v : String(v ?? '').split(',')).map(classWord).includes(classWord(k));
+            return (c.ship?.parts ?? []).filter((p) => !p.isHull && has(p.variant, fit) && !has(p.variant, also)
+                && (p.variants ?? []).some((v) => has(v, also))).map((p) => p.name);
+        } } },
+    { name: 'has_variant', params: [str('Class')], returns: 'bool', summary: 'ship_build: the current part\'s record has a profile (variant) for that hull class ("cruiser", "transport"). Scope: component (bare call reads the current part).', scopes: {
+        attacker: (c, [cls]) => (c.part?.variants ?? []).some((v) => (Array.isArray(v) ? v : String(v).split(',')).map(classWord).includes(classWord(cls))) } },
     { name: 'hull_name_has', params: [str('Text')], returns: 'bool', summary: 'ship_build: the ship\'s hull name contains the text (case-blind) — "Valid hulls: Sword-class only".', scopes: {
         attacker: (c, [t]) => String(c.ship?.hull?.label ?? '').toLowerCase().includes(String(t).toLowerCase()) } },
 ];
@@ -470,7 +514,7 @@ for (const stat of SHIP_STATS) {
                 return;
             }
             ctx.shipContributions.push({ stat, [op === '=' ? 'set' : 'delta']: v, source: ctx.part?.name ?? meta?.ruleName ?? null,
-                rule: meta?.ruleName ?? null, uid: ctx.part?.uid ?? null, active: ctx.part ? ctx.part.working !== false : true,
+                rule: meta?.ruleName ?? null, uid: ctx.part?.uid ?? null, hull: !!ctx.part?.isHull, active: ctx.part ? ctx.part.working !== false : true,
                 conditional: !!ctx.pendingCircumstance, ...(ctx.pendingCircumstance ? { text: ctx.pendingCircumstance } : {}) });
         },
     };

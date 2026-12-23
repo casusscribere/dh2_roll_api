@@ -572,6 +572,74 @@ class Parser {
                     }
                     return { type: 'Action', action: 'declare_modifier', target, value, core, set, text, meta };
                 }
+                // ship_build.HULL declarations (hull keywords, 2026-12-22): ship facts every later phase reads
+                if (this.isKw('builtin')) {
+                    // declare builtin "<record id>" [count <expr>] [at "prow,port"] [power <expr>] [space <expr>] [locked] [name "…"] [text "…"]
+                    this.next();
+                    const ref = this.expectString('the built-in component\'s record id');
+                    const a = { type: 'Action', action: 'declare_builtin', ref, count: null, at: null, power: null, space: null, locked: false, name: null, text: null };
+                    for (;;) {
+                        if (this.isKw('count')) { this.next(); a.count = this.parseExpr(); }
+                        else if (this.isKw('at')) { this.next(); a.at = this.expectString('slot locations, e.g. "port,starboard"'); }
+                        else if (this.isKw('power')) { this.next(); a.power = this.parseExpr(); }
+                        else if (this.isKw('space')) { this.next(); a.space = this.parseExpr(); }
+                        else if (this.isKw('locked')) { this.next(); a.locked = true; }
+                        else if (this.isKw('name')) { this.next(); a.name = this.expectString('a display name'); }
+                        else if (this.isKw('text')) { this.next(); a.text = this.expectString('the sentence'); }
+                        else break;
+                    }
+                    return a;
+                }
+                if (this.isKw('counts_as')) {
+                    // declare counts_as "<hull class>" [for "<component type>"] [text "…"]
+                    this.next();
+                    const cls = this.expectString('a hull class (transport, raider, frigate, light_cruiser, cruiser, …)');
+                    let forType = null, text = null;
+                    for (;;) {
+                        if (this.isKw('for')) { this.next(); forType = this.expectString('a component type'); }
+                        else if (this.isKw('text')) { this.next(); text = this.expectString('the sentence'); }
+                        else break;
+                    }
+                    return { type: 'Action', action: 'declare_counts_as', cls, forType, text };
+                }
+                if (this.isKw('component_modifier')) {
+                    // declare component_modifier type "<type>" | ref "<id>" <field> <expr> [text "…"]
+                    this.next();
+                    let by;
+                    if (this.isKw('type')) by = 'type';
+                    else if (this.isKw('ref')) by = 'ref';
+                    else throw this.err("Expected 'type' or 'ref' after component_modifier");
+                    this.next();
+                    const sel = this.expectString(by === 'type' ? 'a component type' : 'a record id');
+                    const f = this.peek();
+                    const FIELDS = ['power_generated', 'power', 'space', 'capacity_percent'];
+                    if (f.type !== 'ident' || !FIELDS.includes(f.value)) throw this.err(`Expected a component field (${FIELDS.join(', ')})`);
+                    this.next();
+                    const value = this.parseExpr();
+                    let text = null;
+                    if (this.isKw('text')) { this.next(); text = this.expectString('the sentence'); }
+                    return { type: 'Action', action: 'declare_component_modifier', by, sel, field: f.value, value, text };
+                }
+                if (this.isKw('action_modifier')) {
+                    // declare action_modifier "<action>" <field> <expr> [text "…"]
+                    this.next();
+                    const name = this.expectString('an action name');
+                    const f = this.peek();
+                    if (f.type !== 'ident') throw this.err('Expected what the modifier changes (hull_integrity, test, …)');
+                    this.next();
+                    const value = this.parseExpr();
+                    let text = null;
+                    if (this.isKw('text')) { this.next(); text = this.expectString('the sentence'); }
+                    return { type: 'Action', action: 'declare_action_modifier', name, field: f.value, value, text };
+                }
+                if (this.isKw('action')) {
+                    // declare action "<name>" [text "…"] — a ship action the hull (or a component) grants
+                    this.next();
+                    const name = this.expectString('an action name');
+                    let text = null;
+                    if (this.isKw('text')) { this.next(); text = this.expectString('the sentence'); }
+                    return { type: 'Action', action: 'declare_action', name, text };
+                }
                 if (this.isKw('event')) {
                     this.next();
                     const name = this.expectString('an event name');
@@ -579,7 +647,7 @@ class Parser {
                     if (this.isPunct(',')) { this.next(); text = this.expectString('event description text'); }
                     return { type: 'Action', action: 'emit', name, text };
                 }
-                throw this.err("Expected 'test', 'status', 'table_roll', 'armour_damage', 'damage', 'smoke', 'scatter_hit', 'finding', 'modifier' or 'event' after declare");
+                throw this.err("Expected 'test', 'status', 'table_roll', 'armour_damage', 'damage', 'smoke', 'scatter_hit', 'finding', 'modifier', 'builtin', 'counts_as', 'component_modifier', 'action', 'action_modifier' or 'event' after declare");
             }
             case 'bump_quality': {                       // bump_quality "Blast" by <expr>
                 this.next();

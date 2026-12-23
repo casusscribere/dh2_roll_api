@@ -448,7 +448,7 @@ test('parser: the `declare …` namespace covers every record-producing verb', (
     assert.deepEqual([m.action, m.target, m.value.value, m.core, m.set.value, m.text], ['declare_modifier', 'Detection', 5, 'detection', 2, '+5 Detection.']);
     assert.equal(acts('declare modifier "BS", 10').core, null);
     throwsDsl(() => parse('quality "X" {\n  on ON_HIT\n  then declare victory\n}'), {
-        message: /^Expected 'test', 'status', 'table_roll', 'armour_damage', 'damage', 'smoke', 'scatter_hit', 'finding', 'modifier' or 'event' after declare$/,
+        message: /^Expected 'test', 'status', 'table_roll', 'armour_damage', 'damage', 'smoke', 'scatter_hit', 'finding', 'modifier', 'builtin', 'counts_as', 'component_modifier', 'action', 'action_modifier' or 'event' after declare$/,
         line: 3, col: 16,
     });
 });
@@ -1273,7 +1273,7 @@ test('vocabulary: the derived doc lists mirror the definitions exactly', () => {
     assert.deepEqual(FLAG_DOCS.map((f) => f.name), Object.keys(FLAG_DEFS));
     assert.deepEqual(FACT_DOCS.map((d) => d.name), FACT_DEFS.filter((d) => d.scopes.attacker).map((d) => d.name));
     assert.deepEqual(FUNCTION_DOCS.map((d) => d.name), FUNCTION_DEFS.filter((d) => d.scopes.attacker).map((d) => d.name));
-    assert.deepEqual(SCOPED_ONLY_DOCS.map((d) => d.name).sort(), ['armour', 'capacity_printed', 'category', 'depressurised', 'disabled', 'faction', 'fire_aboard', 'first_only', 'has_capacity', 'has_hull', 'has_variable', 'house_rules', 'hull_class', 'hull_name', 'hull_record', 'in_weapon_slot', 'is_hull', 'on_fire', 'present', 'simplified_rules', 'state', 'unnatural_toughness', 'variable', 'working']);
+    assert.deepEqual(SCOPED_ONLY_DOCS.map((d) => d.name).sort(), ['armour', 'capacity_printed', 'category', 'depressurised', 'disabled', 'faction', 'fire_aboard', 'first_only', 'has_capacity', 'has_hull', 'has_variable', 'house_rules', 'hull_class', 'hull_name', 'hull_record', 'in_weapon_slot', 'is_hull', 'on_fire', 'present', 'simplified_rules', 'state', 'type', 'unnatural_toughness', 'variable', 'variant', 'working']);
     for (const d of SCOPED_ONLY_DOCS) {
         assert.ok(!d.scopes.includes('attacker'), `${d.name} is listed as scope-only but has an attacker getter`);
     }

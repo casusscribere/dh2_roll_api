@@ -326,3 +326,138 @@ ship "Ancient" { on ship_build.VALIDATE when join(parts_raising("armour"), ", ")
         { name: 'Armour Plating', refs: [], raises: ['armour'] }, { name: 'Hull', isHull: true, raises: ['armour'] }] });
     assert.deepEqual(f.map((x) => [x.kind, x.value ?? x.message]), [['built_in', 1], ['restricted', 'Armour Plating']]);
 });
+
+// ---- hull keywords (2026-12-22): the HULL declarations phase, ref-gated DERIVED, toggles, grants, actions ----
+const KW_RULES = `
+package "test.hullkw" { system "rt1" }
+hull "Cargo Hauler (2)" {
+  meta { ref "kw:cargo2" }
+  on ship_build.HULL
+  then declare builtin "core/main_cargo_hold" count 2 power 2 locked
+}
+hull "Carrier" {
+  meta { ref "kw:carrier" }
+  on ship_build.HULL
+  then declare builtin "bk/landing_bay" count 2 at "port,starboard" power 1 locked
+}
+hull "Fiery Temperament" {
+  meta { ref "kw:fiery" }
+  on ship_build.HULL
+  then declare component_modifier type "Plasma Drive" power_generated 2 text "+2 Power Generated."
+}
+hull "Powered by Stars" {
+  meta { ref "kw:stars" }
+  on ship_build.HULL
+  when toggle("Plasma harvested this year", true) then declare component_modifier type "Plasma Drive" power_generated 10
+}
+hull "Outfitted for War" {
+  meta { ref "kw:outfitted" }
+  on ship_build.HULL
+  then declare counts_as "cruiser" for "Void Shields"
+}
+component "Cruiser-only shield (checks)" {
+  meta { ref "rec:cshield" }
+  on ship_build.VALIDATE
+  when ship.category == "F" and not class_granted("C") then declare finding "eligibility" "Valid hulls: Cruiser; this vessel is a frigate."
+}
+hull "Oversized Monstrosity" {
+  meta { ref "kw:oversized" }
+  on ship_build.DERIVED
+  priority 100
+  then set speed += 0 - parts_raise_total("speed")
+}
+component "Thrusters" {
+  meta { ref "thrusters" }
+  on ship_build.COMPONENTS
+  then set speed += 1
+}
+hull "Easy to Repair" {
+  meta { ref "kw:easy" }
+  on ship_build.HULL
+  then declare action_modifier "Extended Repairs" hull_integrity 2; declare action "Harvest plasma" text "Three days."
+}
+`;
+const kwReg = () => new Registry().addAll(compile(KW_RULES));
+const hullStats = { speed: 4, manoeuvrability: 10, detection: 10, armour: 15, turrets: 1, integrity: 40 };
+
+test('HULL: built-ins are declared by record id and checked automatically (count, working, slot)', () => {
+    const ship = { hull: { stats: hullStats }, parts: [{ name: 'Special rule: Carrier', isHull: true, refs: ['kw:carrier'] },
+        { name: 'Jovian bay', ref: 'bk/landing_bay', location: 'port' }, { name: 'Jovian bay', ref: 'bk/landing_bay', location: 'dorsal' }] };
+    const r = buildShip(kwReg(), ship);
+    assert.equal(r.facts.builtIns.length, 1);
+    assert.deepEqual(r.facts.builtIns[0].at, ['port', 'starboard']);
+    const bi = r.findings.filter((f) => f.kind === 'built_in');
+    assert.equal(bi.length, 1, 'two present, one in the wrong slot');
+    assert.match(bi[0].message, /port \/ starboard slots; fitted at dorsal/);
+    // a broken one doesn't count; names never match
+    ship.parts[1].state = 'destroyed'; ship.parts[2] = { name: 'Landing Bay', ref: 'other', location: 'starboard' };
+    assert.match(buildShip(kwReg(), ship).findings.find((f) => f.kind === 'built_in').message, /has 0 working/);
+});
+
+test('HULL: component modifiers change Power generated; a toggle defaults on and can be switched off', () => {
+    const loadout = [{ type: 'Plasma Drive', powerGenerated: 40 }, { type: 'Macrobattery', power: 4, space: 2 }];
+    const ship = { hull: { stats: hullStats }, loadout, parts: [{ name: 'Special rule: Fiery', isHull: true, refs: ['kw:fiery'] },
+        { name: 'Special rule: Stars', isHull: true, refs: ['kw:stars'] }] };
+    let r = buildShip(kwReg(), ship);
+    assert.equal(r.totals.power_total, 52);
+    assert.equal(r.totals.component_adjustments.length, 2);
+    assert.deepEqual(r.toggles.map((t) => [t.label, t.default, t.value]), [['Plasma harvested this year', true, true]]);
+    r = buildShip(kwReg(), { ...ship, toggles: { 'Plasma harvested this year': false } });
+    assert.equal(r.totals.power_total, 42);
+    assert.equal(r.toggles[0].value, false, 'still listed while off');
+});
+
+test('HULL: counts_as grants reach class_granted for the part type only; facts can be brought in', () => {
+    const parts = (type) => [{ name: 'Special rule: Outfitted', isHull: true, refs: ['kw:outfitted'] }, { name: 'Shield', type, refs: ['rec:cshield'] }];
+    assert.equal(buildShip(kwReg(), { category: 'F', hull: { stats: hullStats }, parts: parts('Void Shields') }).findings.length, 0);
+    assert.equal(buildShip(kwReg(), { category: 'F', hull: { stats: hullStats }, parts: parts('Macrobattery') }).findings.length, 1);
+    const facts = buildShip(kwReg(), { hull: { stats: hullStats }, parts: parts('Void Shields').slice(0, 1) }).facts;
+    // a per-component check call: one part, the hull's facts passed in (no built-in checks from a partial ship)
+    assert.equal(buildShip(kwReg(), { category: 'F', facts, parts: [{ name: 'Shield', type: 'Void Shields', refs: ['rec:cshield'] }] }).findings.length, 0);
+});
+
+test('DERIVED rules bound to a ref run only where carried; parts_raise_total clamps in priority order', () => {
+    const base = { hull: { stats: hullStats }, parts: [{ name: 'Thrusters', refs: ['thrusters'] }] };
+    assert.equal(buildShip(kwReg(), base).current.speed, 5, 'not carried: no clamp');
+    const r = buildShip(kwReg(), { ...base, parts: [...base.parts, { name: 'Special rule: Oversized', isHull: true, refs: ['kw:oversized'] }] });
+    assert.equal(r.current.speed, 4);
+    assert.equal(r.nominal.speed, 4);
+});
+
+test('ship actions: Extended Repairs (RT Core p.228) with action_modifier bonuses, via /api/ship/action', async () => {
+    const { dispatch } = await import('../lib/api-router.mjs');
+    const ship = { parts: [{ name: 'Special rule: Easy', isHull: true, refs: ['kw:easy'] }] };
+    let r = await dispatch('POST', '/api/ship/action', { dsl: [KW_RULES], ship, action: 'Extended Repairs',
+        inputs: { weeks: [{ dos: 2, dof: 0 }, { dos: 0, dof: 1 }], roll: 3, integrity: 30, maxIntegrity: 40 } });
+    assert.equal(r.status, 200);
+    assert.deepEqual([r.body.success, r.body.restored, r.body.bonus, r.body.integrity], [true, 5, 2, 35]);
+    r = await dispatch('POST', '/api/ship/action', { dsl: [KW_RULES], ship, action: 'Extended Repairs', inputs: { dos: 1, dof: 1, roll: 5 } });
+    assert.deepEqual([r.body.success, r.body.restored], [false, 0]);
+    r = await dispatch('POST', '/api/ship/action', { dsl: [KW_RULES], ship, action: 'Extended Repairs', inputs: { dos: 3, dof: 0, roll: 5, integrity: 38, maxIntegrity: 40 } });
+    assert.deepEqual([r.body.restored, r.body.capped], [2, true]);
+    const f = buildShip(kwReg(), { ...ship, hull: { stats: hullStats } }).facts;
+    assert.deepEqual(f.actions.map((a) => a.name), ['Harvest plasma']);
+});
+
+test('VALIDATE: parts_fitted_as (Hybrid Vessel) and has_extra (Hidden Predator) match variants and record ids', () => {
+    const reg = new Registry().addAll(compile(`
+package "test.hullkw2" { system "rt1" }
+hull "Hybrid" {
+  meta { ref "kw:hybrid" }
+  on ship_build.VALIDATE
+  when join(parts_fitted_as("transport", "cruiser"), ", ") != "" then declare finding "hull_type" "Take the cruiser variant: " + join(parts_fitted_as("transport", "cruiser"), ", ")
+}
+hull "Hidden" {
+  meta { ref "kw:hidden" }
+  on ship_build.VALIDATE
+  when not has_extra("hist/wisc") then declare finding "restricted" "Needs Wolf in Sheep's Clothing"
+}`));
+    const parts = [{ name: 'Special rule', isHull: true, refs: ['kw:hybrid', 'kw:hidden'] },
+        { name: 'Hold', variant: 'transport', variants: [['transport'], ['cruiser']] },
+        { name: 'Bridge', variant: 'T', variants: [['T']] },
+        { name: 'Quarters', variant: 'cruiser', variants: [['transport'], ['cruiser']] }];
+    let f = shipFindings(reg, { parts, extras: [{ name: 'Wolf', ref: 'other', kind: 'past_history' }] });
+    assert.deepEqual(f.map((x) => x.message).sort(), ["Needs Wolf in Sheep's Clothing", 'Take the cruiser variant: Hold']);
+    f = shipFindings(reg, { parts: parts.slice(0, 3).filter((p) => p.name !== 'Hold'), extras: [{ name: 'Wolf', ref: 'hist/wisc', kind: 'past_history' }] });
+    assert.deepEqual(f, []);
+});

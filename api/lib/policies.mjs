@@ -34,6 +34,36 @@ export const POLICIES = Object.freeze({
             /** Power the ship gains or loses from its rules ("the ship suffers −2 Power"): not from components, card
              *  abilities or the printed modifier line. */
             adjustsPower: (source, item) => item.target === 'Power' && !['component', 'card', 'printed'].includes(source.kind),
+            /** Ship actions (R5, 2026-12-22): RT procedures, resolved with the ship's `declare action_modifier` facts
+             *  (mods: [{ field, value, source, text }]). The rules' bonuses come from the DSL; the procedure is RT's. */
+            actions: Object.freeze({
+                /** RT Core p.228 Extended Repairs: a Tech-Use Test per week, degrees of success and failure tallied.
+                 *  Success (DoS > DoF): 1d5 Hull Integrity back (never above the maximum) and every damaged,
+                 *  depressurised and unpowered Component restored; destroyed ones must be replaced. Bonuses:
+                 *  action_modifier "Extended Repairs" hull_integrity n (Easy to Repair: +2), test n (to each Tech-Use Test). */
+                'Extended Repairs': (inp = {}, mods = [], rng = Math.random) => {
+                    const weeks = Array.isArray(inp.weeks) ? inp.weeks : [];
+                    const dos = weeks.length ? weeks.reduce((a, w) => a + (Number(w.dos) || 0), 0) : Number(inp.dos) || 0;
+                    const dof = weeks.length ? weeks.reduce((a, w) => a + (Number(w.dof) || 0), 0) : Number(inp.dof) || 0;
+                    const sum = (f) => mods.filter((m) => m.field === f).reduce((a, m) => a + (Number(m.value) || 0), 0);
+                    const success = dos > dof;
+                    const roll = inp.roll != null ? Math.max(1, Math.min(5, Number(inp.roll) || 1)) : 1 + Math.floor(rng() * 5);
+                    const bonus = sum('hull_integrity');
+                    let restored = success ? roll + bonus : 0;
+                    const cur = inp.integrity != null ? Number(inp.integrity) : null;
+                    const max = inp.maxIntegrity != null ? Number(inp.maxIntegrity) : null;
+                    let capped = false;
+                    if (success && cur != null && max != null && cur + restored > max) { restored = Math.max(0, max - cur); capped = true; }
+                    return {
+                        action: 'Extended Repairs', success, dos, dof, roll: success ? roll : null, bonus, restored, capped,
+                        integrity: cur != null ? cur + restored : null, testModifier: sum('test'),
+                        restoresComponents: success, modifiers: mods,
+                        text: success
+                            ? `Repairs succeed (${dos} DoS vs ${dof} DoF): +${restored} Hull Integrity (1d5 = ${roll}${bonus ? ` ${bonus > 0 ? '+' : '−'} ${Math.abs(bonus)} from the ship's rules` : ''}${capped ? ', capped at the maximum' : ''}); damaged, depressurised and unpowered Components are restored.`
+                            : `Repairs fail (${dos} DoS vs ${dof} DoF): nothing is repaired.`,
+                    };
+                },
+            }),
         }),
     }),
 });

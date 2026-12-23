@@ -16,7 +16,7 @@ import { qualityLevel } from '../rules/_util.mjs';
 import { DslError } from './tokenizer.mjs';
 import {
     FLAT_FACTS, FLAT_FUNCTIONS, SCOPED_FACTS, SCOPED_FUNCTIONS, SCOPE_NAMES, nameOf,
-    SLOT_DEFS, FLAG_DEFS,
+    SLOT_DEFS, FLAG_DEFS, emptyShipFacts,
 } from './vocabulary.mjs';
 
 /** Read-only facts (unscoped + legacy aliases) — DERIVED from vocabulary.mjs
@@ -243,6 +243,30 @@ export function applyAction(action, ctx, meta = {}) {
                 (ctx.declaredModifiers ??= []).push(m);
             }
             break;
+        // ship_build.HULL declarations (2026-12-22): ship facts, read by every later phase and by the consumer
+        case 'declare_builtin':
+        case 'declare_counts_as':
+        case 'declare_component_modifier':
+        case 'declare_action':
+        case 'declare_action_modifier': {
+            const facts = (ctx.shipFactsOut ??= emptyShipFacts());
+            const src = { source: ctx.part?.name ?? null, rule: meta.ruleName ?? null };
+            const num = (n) => (n ? evalNode(n, ctx) : null);
+            if (action.action === 'declare_builtin') {
+                facts.builtIns.push({ ref: action.ref, count: num(action.count) ?? 1,
+                    at: action.at ? String(action.at).split(',').map((x) => x.trim().toLowerCase()).filter(Boolean) : [],
+                    power: num(action.power), space: num(action.space) ?? 0, locked: !!action.locked, name: action.name, text: action.text, ...src });
+            } else if (action.action === 'declare_counts_as') {
+                facts.grants.push({ cls: String(action.cls).toLowerCase(), forType: action.forType, text: action.text, ...src });
+            } else if (action.action === 'declare_component_modifier') {
+                facts.componentModifiers.push({ by: action.by, sel: action.sel, field: action.field, value: evalNode(action.value, ctx), text: action.text, ...src });
+            } else if (action.action === 'declare_action') {
+                facts.actions.push({ name: action.name, text: action.text, ...src });
+            } else {
+                facts.actionModifiers.push({ action: action.name, field: action.field, value: evalNode(action.value, ctx), text: action.text, ...src });
+            }
+            break;
+        }
         case 'declare_scatter_hit':
             // this HIT scatters (Indirect (X), p.147): the engine rolls the
             // Scatter Diagram direction and clamps the distance at 0.
