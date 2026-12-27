@@ -32,6 +32,8 @@ const ACTION_TYPES = new Set(['Half', 'Full', 'Reaction', 'Free']);
  *  (status/generic/rule), prefixed alias facts (target_*, opposing_*), and the
  *  thin sugar verbs — was removed; `tools/migrate-dsl.mjs` rewrites old files. */
 export const CURRENT_DSL_VERSION = 3;
+/** Rule phases a `meta { phase "…" }` may declare (see the meta clause below). */
+export const RULE_PHASES = Object.freeze(['BUILD', 'DERIVE', 'PLAY']);
 const COMPARE_OPS = new Set(['==', '!=', '>=', '<=', '>', '<']);
 
 class Parser {
@@ -275,8 +277,11 @@ class Parser {
             this.next();
             rule.priority = n.value;
         } else if (this.isKw('meta')) {
-            // meta { page <INT> [ref "…"] [source "…"] } — rule-level provenance.
-            // `source` overrides the package's source book for this rule.
+            // meta { page <INT> [ref "…"] [source "…"] [phase "…"]… } — rule-level provenance.
+            // `source` overrides the package's source book for this rule. `phase`
+            // (repeatable) declares when a rule runs: BUILD (checks, editor only),
+            // DERIVE (fixed stat contributions) or PLAY (situational); consumers
+            // register only the phases they need. Absent = untagged (meta.phases unset).
             this.next();
             this.expectPunct('{');
             const meta = { page: null, ref: null, source: null };
@@ -290,7 +295,15 @@ class Parser {
                     meta.page = n.value;
                 } else if (this.isKw('ref')) { this.next(); meta.ref = this.expectString('a reference string'); }
                 else if (this.isKw('source')) { this.next(); meta.source = this.expectString('a source book name'); }
-                else throw this.err("Unexpected clause in meta body (expected 'page', 'ref' or 'source')");
+                else if (this.isKw('phase')) {
+                    this.next();
+                    const at = this.peek();
+                    const ph = this.expectString('a phase (BUILD, DERIVE or PLAY)');
+                    if (!RULE_PHASES.includes(ph)) throw this.err(`Unknown phase "${ph}" (expected BUILD, DERIVE or PLAY)`, at);
+                    meta.phases ??= [];
+                    if (!meta.phases.includes(ph)) meta.phases.push(ph);
+                }
+                else throw this.err("Unexpected clause in meta body (expected 'page', 'ref', 'source' or 'phase')");
             }
             this.expectPunct('}');
             rule.meta = meta;

@@ -289,7 +289,7 @@ test('parser: `meta` captures page/ref/source and rejects junk clauses', () => {
         message: /^Expected a page number after page$/, line: 2, col: 15,
     });
     throwsDsl(() => parse('quality "X" {\n  meta { author "me" }\n  on MODIFIERS then flag no_parry\n}'), {
-        message: /^Unexpected clause in meta body \(expected 'page', 'ref' or 'source'\)$/, line: 2, col: 10,
+        message: /^Unexpected clause in meta body \(expected 'page', 'ref', 'source' or 'phase'\)$/, line: 2, col: 10,
     });
     throwsDsl(() => parse('quality "X" {\n  meta { page 1\n'), {
         message: /^Unterminated meta \(expected '}'\)$/, line: 3, col: 1,

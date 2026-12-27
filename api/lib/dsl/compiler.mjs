@@ -142,9 +142,17 @@ export function compileRule(rule, pkg = null) {
         package: pkg?.name ?? null,
         system: pkg?.system ?? null,
         sourceBook: rule.meta?.source ?? pkg?.source ?? null,
+        // Declared phases (meta { phase "…" }): null = untagged.
+        phases: rule.meta?.phases ? [...rule.meta.phases] : null,
         when: br.when ? (ctx) => Boolean(evalNode(br.when, ctx)) : undefined,
         apply: (ctx) => { for (const a of br.actions) applyAction(a, ctx, meta); },
     }));
+}
+
+/** The effects a consumer registers for one phase (BUILD | DERIVE | PLAY). Untagged
+ *  effects are kept only with { untagged: true } (a consumer that can't yet tell). */
+export function effectsForPhase(effects, phase, { untagged = false } = {}) {
+    return effects.filter((e) => (e.phases ? e.phases.includes(phase) : untagged));
 }
 
 /** Compile DSL source (or a pre-parsed Program) into a flat array of Effects. */

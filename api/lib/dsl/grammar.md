@@ -60,10 +60,15 @@ clause      = "on" IDENT [ "." IDENT ]            (* pipeline.checkpoint; requir
                                                       is normalised away); other pipelines
                                                       are qualified: `on test.MODIFIERS` *)
             | "priority" INT                       (* ordering; optional *)
-            | "meta" "{" { "page" INT | "ref" STRING | "source" STRING } "}"
+            | "meta" "{" { "page" INT | "ref" STRING | "source" STRING | "phase" PHASE } "}"
                                                    (* rule provenance: book page, free-text
                                                       cross-reference, per-rule source-book
-                                                      override (else the package's) *)
+                                                      override (else the package's); phase
+                                                      (repeatable): when the rule runs, so a
+                                                      consumer registers only what it needs.
+                                                      Compiled effects carry `phases` (null =
+                                                      untagged); effectsForPhase() filters.
+                                                      PHASE = "BUILD" | "DERIVE" | "PLAY" *)
             | "replaces" STRING                    (* layered override (Phase 3): drop the named
                                                       rule's effects entirely when this rule's
                                                       layer is active. Takes a qualifiedId
