@@ -13,12 +13,16 @@ import { parse } from './parser.mjs';
 import { DslError } from './tokenizer.mjs';
 import { CHECKPOINTS } from '../pipeline.mjs';
 import { FACTS, FUNCTIONS, evalNode, applyAction, collectNames } from './interpreter.mjs';
+import { Registers, liftConditions, checkTypedAction, typedItem } from './typed-modifiers.mjs';
 import { SCOPED_FACTS, SCOPED_FUNCTIONS, SCOPE_NAMES, SLOT_DEFS, FLAG_DEFS, FUNCTION_ARITY, FUNCTION_DEFS } from './vocabulary.mjs';
 
 const KNOWN_CHECKPOINTS = new Set(Object.values(CHECKPOINTS));
+const NO_REGISTERS = new Registers();
+const TYPED = new Set(['modify', 'note']);
 
 const slug = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
+const ARG_LISTS = Object.fromEntries(FUNCTION_DEFS.filter((d) => d.params.some((p) => p.oneOf)).map((d) => [d.name, d.params.map((p) => p.oneOf ?? null)]));
 const SIGNATURES = Object.fromEntries(FUNCTION_DEFS.map((d) => [d.name, d.signature]));
 
 /** "1 argument" / "2 arguments" / "1 or 2 arguments". */
@@ -53,12 +57,29 @@ const collectFromAction = (a, acc) => {
  * the whole rule with one click) but get distinct effect `id`s when there is
  * more than one branch.
  */
-export function compileRule(rule, pkg = null) {
+export function compileRule(rule, pkg = null, registers = NO_REGISTERS) {
     // Namespaced pipelines (Phase 3): the `attack` pipeline is the default
     // namespace — `on attack.MODIFIERS` normalises to the unqualified id.
     const checkpoint = rule.on?.startsWith('attack.') ? rule.on.slice('attack.'.length) : rule.on;
     if (!KNOWN_CHECKPOINTS.has(checkpoint)) {
         throw new DslError(`Unknown checkpoint '${rule.on}' in rule "${rule.name}"`, rule.line, rule.col);
+    }
+
+    // Typed modifiers (`modify`, `note`): a branch that uses them uses nothing else; its play conditions (aboard,
+    // in(), toggle()) are lifted out of `when` and stored on each entry; every name is checked against the registers.
+    for (const br of rule.branches) {
+        const typed = br.actions.filter((a) => TYPED.has(a.action));
+        if (!typed.length || br._typed) continue;
+        if (checkpoint !== CHECKPOINTS.SHIP_MODIFIERS) throw new DslError(`'${typed[0].action}' belongs at ship_build.MODIFIERS, not '${rule.on}', in rule "${rule.name}"`, rule.line, rule.col);
+        if (typed.length !== br.actions.length) throw new DslError(`A branch that uses 'modify' or 'note' may hold nothing else in rule "${rule.name}" (put other actions in their own 'then')`, rule.line, rule.col);
+        const { when, condition } = liftConditions(br.when, registers, rule);
+        br.when = when;
+        for (const a of typed) {
+            a.condition = condition;
+            checkTypedAction(a, registers, rule);
+            if (a.action === 'modify') a.template = typedItem(a, { delta: 0, registers });
+        }
+        br._typed = true;
     }
 
     // Validate every referenced name across all branches.
@@ -92,6 +113,14 @@ export function compileRule(rule, pkg = null) {
     for (const node of names.callNodes) {
         const arity = FUNCTION_ARITY[node.name];
         if (!arity) continue;                                // unknown → already reported above
+        // a parameter with a fixed list of values (slot names, hull classes): a literal is checked here
+        (ARG_LISTS[node.name] ?? []).forEach((list, i) => {
+            const arg = node.args[i];
+            if (!list || arg?.type !== 'String') return;
+            for (const v of arg.value.split(',').map((x) => x.trim()).filter(Boolean)) {
+                if (!list.includes(v)) throw new DslError(`${node.name}(): unknown name "${v}" in rule "${rule.name}" (one of: ${list.join(', ')})`, rule.line, rule.col);
+            }
+        });
         const got = node.args.length;
         if (got < arity.min || got > arity.max) {
             throw new DslError(
@@ -144,6 +173,9 @@ export function compileRule(rule, pkg = null) {
         sourceBook: rule.meta?.source ?? pkg?.source ?? null,
         // Declared phases (meta { phase "…" }): null = untagged.
         phases: rule.meta?.phases ? [...rule.meta.phases] : null,
+        // A `keyword` block's rules: its name and the parameters its carrier supplies (part.params[ref]).
+        keyword: rule.keyword ?? null,
+        params: rule.params?.length ? rule.params.map((p) => ({ ...p })) : null,
         when: br.when ? (ctx) => Boolean(evalNode(br.when, ctx)) : undefined,
         apply: (ctx) => { for (const a of br.actions) applyAction(a, ctx, meta); },
     }));
@@ -156,9 +188,19 @@ export function effectsForPhase(effects, phase, { untagged = false } = {}) {
 }
 
 /** Compile DSL source (or a pre-parsed Program) into a flat array of Effects. */
-export function compile(src) {
+export function compile(src, { registers = null } = {}) {
     const program = typeof src === 'string' ? parse(src) : src;
-    return program.rules.flatMap((r) => compileRule(r, program.package ?? null));
+    const regs = (registers ?? new Registers()).add(program);      // the file's own `register` blocks always count
+    return program.rules.flatMap((r) => compileRule(r, program.package ?? null, regs));
+}
+
+/** The registers several rule files declare together (typed modifiers are checked against all of them):
+ *  parse each text once, then `compile(program, { registers })`. -> { programs, registers } */
+export function compileRegisters(sources) {
+    const programs = sources.map((s) => (typeof s === 'string' ? parse(s) : s));
+    const registers = new Registers();
+    for (const p of programs) registers.add(p);
+    return { programs, registers };
 }
 
 /** File-level info: the `dsl` version pragma and `package` header (or defaults).

@@ -33,7 +33,7 @@ import { loadProseOverlay } from './prose.mjs';
 import {
     listAvailableAdvances, applyAdvance, applyGrant, applyDivination, applyOrigin, replayPurchases, validateBuild, validateCreation, xpSummary,
 } from './advancement.mjs';
-import { compile } from './dsl/compiler.mjs';
+import { compile, compileRegisters } from './dsl/compiler.mjs';
 import { Registry } from './pipeline.mjs';
 import { buildShip, indexShipRules, shipFacts } from './ship-build.mjs';
 import { policyFor } from './policies.mjs';
@@ -128,13 +128,14 @@ function shipRules(body) {
         for (const [k, e] of SHIP_RULES) if (e.text === text) return [k, e];
         const key = `${fnv(text)}-${(++shipSeq).toString(36)}`;
         const registry = new Registry();
-        const effects = body.dsl.flatMap((text) => compile(String(text)));
+        const { programs, registers } = compileRegisters(body.dsl.map(String));   // names are checked across all the files
+        const effects = programs.flatMap((p) => compile(p, { registers }));
         // layered overrides: a rule's `replaces "pkg/rule-id"` (or a bare rule id) drops that rule's effects; a
         // replacing rule bound to a part (meta { ref }) replaces only the rules bound to the same part
         const reps = effects.flatMap((e) => (Array.isArray(e.replaces) ? e.replaces : e.replaces ? [e.replaces] : []).map((id) => [id, e.ref ?? null]));
         const gone = (e) => reps.some(([id, ref]) => (id === e.qualifiedId || id === e.ruleId) && (ref === null || ref === e.ref));
         registry.addAll(effects.filter((e) => !gone(e)));
-        SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry) });
+        SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry), registers: registers.toJSON() });
         while (SHIP_RULES.size > 4) SHIP_RULES.delete(SHIP_RULES.keys().next().value);
         return [key, SHIP_RULES.get(key)];
     }
@@ -144,7 +145,10 @@ function shipRules(body) {
 }
 function shipRoute(body) {
     const [dslKey, { registry, index }] = shipRules(body);
-    if (!body.ship || typeof body.ship !== 'object') return { dslKey };          // rules loaded, nothing to build
+    if (!body.ship || typeof body.ship !== 'object') {                            // rules loaded, nothing to build
+        const registers = SHIP_RULES.get(dslKey)?.registers;
+        return { dslKey, ...(registers && Object.keys(registers).length ? { registers } : {}) };
+    }
     const r = buildShip(registry, body.ship, { index, system: body.system ?? 'rt1', conditional: !!body.conditional });
     delete r.log;
     return { dslKey, ...r };

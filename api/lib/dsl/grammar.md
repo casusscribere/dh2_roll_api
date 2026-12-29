@@ -214,7 +214,27 @@ Other pipelines use qualified ids:
   `hull` and `ship` are labels for these.
   **`ship_build.MODIFIERS`** runs once per modifier source (`ship.modifierSources`): `declare modifier "target" n
   [core "stat"] [set n] [text "…"]` builds the ship's modifier list (`shipModifiers`; a `component.first_only` source
-  is one entry with its whole text). **`ship_build.VALIDATE`** runs the checks: rules bound by ref once per part, then
+  is one entry with its whole text). **Typed entries** (2026-12-29): `modify <target> <value> [for <receiver>]
+  [per degree] [min n] [arc "…"] [group "…"] [label "…"] [text "…"]` names what it changes with a typed target —
+  `stat("…")`, `test("Skill"[, "Spec"])`, `action("id")`, `attack("bs"[, "Weapon type"])`, `achievement("Type")`,
+  `loss("morale"[, "cause"])`, `table("id")`, `incoming(<target>)` — checked at compile time against fixed lists and
+  the top-level `register <kind> { "id" [as "Label"] [default on|off] }` declarations (kinds: skill, ship_action,
+  objective, circumstance, toggle, table, weapon_type, loss_cause, role). Receivers: `for crew | role("id") |
+  squadrons | allies(n) | enemies(n)` (default: the ship). In a branch holding only `modify` / `note "…"`, the play
+  conditions `aboard`, `in("circumstance")` and `toggle("id")` are lifted out of `when` and STORED on the entry
+  (`typed.when`: `{is}`, `{in}`, `{toggle}`, `{all}`, `{any}`, `{not}`), never tested at build time; they may only
+  be joined to build-time facts with `and`. Each list item carries `typed: { target, for, when?, dice?, per? }`,
+  `active` (true | false | null for the ship as built) and the older display fields. `evalCondition(cond, state)`
+  and `selectModifiers(modifiers, query, state)` (`lib/ship-build.mjs`) pick the entries that apply to one roll.
+  **Keyword blocks** (2026-12-29): `keyword "Name" [(n [= default], …)] [for hull|component|ship] { … }` is one
+  parameterised definition that expands to ordinary rules bound to its ref (`meta { ref }`, default `kw:<slug>`):
+  `modify`/`note` (MODIFIERS; a plain `modify stat("x") ±n | = n` also writes the stat line at COMPONENTS),
+  `builtin | counts_as | component_modifier | action | action_modifier` (HULL, as after `declare`), and
+  `require <predicate> else "message" [kind "…"] [field <expr>]` (VALIDATE; `slot("prow,dorsal")`,
+  `hull_at_least("cruiser")`, `hull_at_most("frigate")` check their names at compile time). Parameters come from
+  the carrier (`part.params[ref]`). `example "label" [(args)] { given … expect … }` blocks are tests the definition
+  carries, run by `runKeywordExamples(sources)` (`lib/keyword-examples.mjs`).
+  **`ship_build.VALIDATE`** runs the checks: rules bound by ref once per part, then
   unbound rules once — `declare finding "kind" <message> [value <expr>] [expected <expr>] [field <expr>]
   [source "citation"]` (`shipFindings`). `buildShip(…, { conditional: true })` lets a `has_circumstance("…")` branch run
   even when the circumstance is not in force and keeps its contributions as `conditional` (listed, never counted);

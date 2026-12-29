@@ -26,6 +26,8 @@ import { CHECKPOINTS } from './pipeline.mjs';
 import { RollContext } from './context.mjs';
 import { policyFor } from './policies.mjs';
 import { emptyShipFacts } from './dsl/vocabulary.mjs';
+import { evalCondition } from './dsl/typed-modifiers.mjs';
+export { evalCondition, selectModifiers } from './dsl/typed-modifiers.mjs';
 
 const BASE_STATS = ['speed', 'manoeuvrability', 'detection', 'armour', 'turrets', 'integrity'];
 
@@ -43,7 +45,9 @@ export function indexShipRules(registry) {
         return { bound, unbound };
     };
     const c = one(CHECKPOINTS.SHIP_COMPONENTS);
-    return { bound: c.bound, unbound: c.unbound, modifiers: one(CHECKPOINTS.SHIP_MODIFIERS), validate: one(CHECKPOINTS.SHIP_VALIDATE),
+    const params = new Map();                                 // ref -> a keyword rule that takes parameters (for the missing-value check)
+    for (const cp of Object.values(CHECKPOINTS)) if (String(cp).startsWith('ship_build.')) for (const e of registry.at(cp)) if (e.ref && e.params && !params.has(e.ref)) params.set(e.ref, e);
+    return { params, bound: c.bound, unbound: c.unbound, modifiers: one(CHECKPOINTS.SHIP_MODIFIERS), validate: one(CHECKPOINTS.SHIP_VALIDATE),
         hull: one(CHECKPOINTS.SHIP_HULL), derived: one(CHECKPOINTS.SHIP_DERIVED), base: one(CHECKPOINTS.SHIP_BASE) };
 }
 
@@ -86,8 +90,25 @@ function mergeToggles(...lists) {
     return out;
 }
 
+/** The values a keyword rule's parameters take on this part: part.params[ref] = [2] (in order) or { n: 2 }; else the
+ *  parameter's default. No value and no default: MISSING (the rule is skipped and a finding says so). */
+const MISSING = Symbol('missing keyword parameter');
+function bindParams(eff, part) {
+    const given = part?.params?.[eff.ref];
+    const out = {};
+    for (const [i, p] of eff.params.entries()) {
+        const v = Array.isArray(given) ? given[i] : given?.[p.name];
+        if (typeof v === 'number') out[p.name] = v;
+        else if (p.default !== null && p.default !== undefined) out[p.name] = p.default;
+        else return MISSING;
+    }
+    return out;
+}
+
 function runEffects(effects, ctx) {
     for (const eff of effects) {
+        ctx.params = eff.params ? bindParams(eff, ctx.part) : null;   // a keyword's parameters, from the part carrying it
+        if (ctx.params === MISSING) continue;                 // reported by shipFindings (keyword_parameter)
         ctx.pendingCircumstance = null;                       // set by has_circumstance() when collecting conditional effects
         if (eff.when && !eff.when(ctx)) continue;
         eff.apply(ctx);
@@ -113,7 +134,8 @@ export const MODIFIER_META = ['group', 'arc', 'min', 'action', 'gate', 'toggle',
 /** An entry that applies only in some situation (an action, a circumstance, a toggle, a trigger, other ships, tests
  *  against this ship, a component, or shown-only): listed, never added to the always-on stat tally. An arc does not
  *  make it situational. */
-export const isSituational = (m) => !!(m.action || m.gate || m.toggle || m.trigger || m.receivers || m.against || m.component || m.shown);
+export const isSituational = (m) => !!(m.action || m.gate || m.toggle || m.trigger || m.receivers || m.against || m.component || m.shown
+    || (m.typed && (m.typed.when || m.typed.for.kind !== 'ship' || m.typed.target.kind !== 'stat' || m.typed.dice || m.typed.per)));
 
 /**
  * Morale damage after modifiers (GM ruling V23, 2026-12-21; Hold Fast! counts as one of them):
@@ -129,6 +151,19 @@ export function moraleDamage(base, mods = []) {
     return Math.max(b + sum, floor, 0);
 }
 
+/** What a typed entry (`modify`) adds to its list item: the typed record, and whether its stored condition holds for
+ *  the ship as built (`active`: true | false | null — null when it depends on play, e.g. who is aboard). The switches
+ *  its condition reads are registered like any other toggle. */
+function typedFields(typed, ship, seen) {
+    if (!typed.when) return { typed };
+    const state = { circumstances: ship.circumstances ?? ship.situations ?? [], toggles: ship.toggles ?? {} };
+    (function walk(c) {
+        for (const x of c.all ?? c.any ?? (c.not ? [c.not] : [])) walk(x);
+        if (c.toggle && !seen.some((t) => t.label === c.label)) seen.push({ label: c.label, id: c.toggle, default: !!c.default, value: evalCondition(c, state), rule: null });
+    })(typed.when);
+    return { typed, active: evalCondition(typed.when, state) };
+}
+
 /** The modifier list: each source's rules declare entries; a whole-text source (firstOnly) is one entry. */
 export function shipModifiers(registry, ship, { index = null, system = 'rt1' } = {}) {
     const idx = (index ?? indexShipRules(registry)).modifiers;
@@ -142,7 +177,8 @@ export function shipModifiers(registry, ship, { index = null, system = 'rt1' } =
         for (const ref of src.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
         const items = ctx.declaredModifiers;
         const entry = (text, its) => ({ text, parsed: its.map((x) => ({ stat: x.target, delta: x.delta, core: x.core, ...(x.set !== null ? { set: x.set } : {}),
-                ...Object.fromEntries(MODIFIER_META.filter((k) => x[k] !== undefined && x[k] !== null).map((k) => [k, x[k]])) })),
+                ...Object.fromEntries(MODIFIER_META.filter((k) => x[k] !== undefined && x[k] !== null).map((k) => [k, x[k]])),
+                ...(x.note ? { note: true } : {}), ...(x.typed ? typedFields(x.typed, ship, seen) : {}) })),
             source: src.name, kind: src.kind, fromComponent: !!src.fromComponent });
         if (src.firstOnly) list.push(entry(src.text ?? null, items));
         else {
@@ -183,6 +219,14 @@ export function shipFindings(registry, ship, { index = null, system = 'rt1', fac
     ctx.part = null;
     runEffects(idx.unbound, ctx);
     if (own) ctx.findings.push(...builtInFindings(ship, f));
+    const told = new Set();                                   // a keyword that needs a number its carrier did not give
+    for (const p of [...(ship.parts ?? []), ...(ship.modifierSources ?? [])]) for (const ref of p.refs ?? []) {
+        const eff = all.params?.get(ref);
+        if (!eff || told.has(`${ref}|${p.name}`) || bindParams(eff, p) !== MISSING) continue;
+        told.add(`${ref}|${p.name}`);
+        ctx.findings.push({ kind: 'keyword_parameter', message: `${eff.keyword ?? eff.name}: needs a value for ${eff.params.filter((x) => x.default === null).map((x) => x.name).join(', ')}; ${p.name ?? 'this part'} gives none, so the rule was skipped.`,
+            value: null, expected: null, field: eff.keyword ?? null, source: eff.keyword ?? null, part: p.name ?? null, partIndex: p.index ?? null, rule: eff.name });
+    }
     return ctx.findings;
 }
 

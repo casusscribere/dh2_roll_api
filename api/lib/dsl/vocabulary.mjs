@@ -234,6 +234,10 @@ export const emptyShipFacts = () => ({ builtIns: [], grants: [], componentModifi
 /** The facts in force for this context: computed for the ship (ctx.facts) or brought in by the caller (ship.facts). */
 const factsOf = (c) => c.facts ?? c.ship?.facts ?? null;
 const CLASS_WORDS = { t: 'transport', r: 'raider', f: 'frigate', lc: 'light_cruiser', c: 'cruiser', bc: 'battlecruiser', gc: 'grand_cruiser' };
+/** Slot names and hull classes a rule may name (checked at compile time by slot() / hull_at_least() / hull_at_most()). */
+export const SLOT_NAMES = ['prow', 'dorsal', 'port', 'starboard', 'keel', 'aft', 'essential', 'supplemental'];
+export const HULL_CLASSES = ['transport', 'raider', 'frigate', 'light_cruiser', 'cruiser', 'battlecruiser', 'grand_cruiser'];
+const hullRank = (c) => { const a = HULL_CLASSES.indexOf(classWord(c.ship?.category ?? '')); return a >= 0 ? a : HULL_CLASSES.indexOf(classWord(c.ship?.hull?.hullClass ?? '')); };
 const classWord = (x) => { const k = String(x).trim().toLowerCase().replace(/[\s-]+/g, '_'); return CLASS_WORDS[k] ?? k; };
 /** A switch a rule reads: the ship's setting (ship.toggles[label]) or the rule's default; every read is registered so
  *  the consumer can list the switch whatever its value. */
@@ -372,6 +376,12 @@ const FUNCTION_DEFS_RAW = [
         attacker: (c, [g]) => (c.ship?.keywords ?? []).filter((k) => normName(k.group ?? '') === normName(g)).length } },
     { name: 'toggle', params: [str('Label'), val('default')], returns: 'bool', summary: 'ship_build: a switch on the ship — its setting (ship.toggles[label]) or, when unset, the default. The switch is registered whatever its value, so the ship sheet lists it (GM 2026-12-22, Powered by Stars: on unless the GM switches it off). Any checkpoint.', scopes: {
         attacker: (c, [l, d]) => readToggle(c, l, d) } },
+    { name: 'slot', params: [{ ...str('Slots'), oneOf: SLOT_NAMES }], returns: 'bool', summary: 'ship_build: the part sits in one of these slots — slot("prow") or slot("prow,dorsal"). Names are checked when the rule is compiled: prow, dorsal, port, starboard, keel, aft, essential, supplemental.', scopes: {
+        attacker: (c, [names]) => String(names).split(',').map((x) => x.trim()).includes(String(c.part?.location ?? '').toLowerCase()) } },
+    { name: 'hull_at_least', params: [{ ...str('Class'), oneOf: HULL_CLASSES }], returns: 'bool', summary: 'ship_build: the hull is this class or larger, in the order transport, raider, frigate, light_cruiser, cruiser, battlecruiser, grand_cruiser (from ship.category, else ship.hull_class). True when the class is unknown, so a check never flags a hull it cannot judge.', scopes: {
+        attacker: (c, [cls]) => { const r = hullRank(c); return r < 0 || r >= HULL_CLASSES.indexOf(cls); } } },
+    { name: 'hull_at_most', params: [{ ...str('Class'), oneOf: HULL_CLASSES }], returns: 'bool', summary: 'ship_build: the hull is this class or smaller (same order as hull_at_least). True when the class is unknown.', scopes: {
+        attacker: (c, [cls]) => { const r = hullRank(c); return r < 0 || r <= HULL_CLASSES.indexOf(cls); } } },
     { name: 'class_granted', params: [str('Classes')], returns: 'bool', summary: 'ship_build.VALIDATE: a hull keyword\'s `declare counts_as` lets this ship use parts of one of these hull classes ("cruiser" or "C,BC"), for the current part\'s type (a grant `for "Void Shields"` covers only that type). The hull-class checks add `and not class_granted(…)`.', scopes: {
         attacker: (c, [cls]) => {
             const want = String(cls).split(',').map(classWord).filter(Boolean);

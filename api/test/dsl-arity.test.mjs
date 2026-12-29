@@ -45,7 +45,8 @@ const whenRule = (expr) => `quality "X" { on MODIFIERS when ${expr} then flag no
 const valueRule = (expr) => `quality "X" { on MODIFIERS then add modifier "m" = ${expr} }`;
 
 /** A literal for one declared parameter — strings quoted, values bare. */
-const argFor = (p) => (p.kind === 'string' ? '"Proven"' : '1');
+// a parameter with a fixed list of names (slot(), hull_at_least()) takes one of them: any other literal is a compile error
+const argFor = (p) => (p.oneOf ? `"${p.oneOf[0]}"` : p.kind === 'string' ? '"Proven"' : '1');
 
 // =============================================================================
 // 1. TOO FEW / TOO MANY / ZERO

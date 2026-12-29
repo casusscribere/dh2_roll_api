@@ -1,0 +1,261 @@
+/**
+ * Typed modifiers (`modify`, `note`, `register`) — node --test. Synthetic rules and ships only.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { compile, compileRegisters } from '../lib/dsl/compiler.mjs';
+import { Registry } from '../lib/pipeline.mjs';
+import { shipModifiers, buildShip, isSituational, selectModifiers, evalCondition } from '../lib/ship-build.mjs';
+import { dispatch, _SHIP_RULES } from '../lib/api-router.mjs';
+
+const REGISTERS = `
+register skill { "Investigation", "Navigate", "Command" }
+register ship_action { "silent_running" as "Silent Running" }
+register objective { "Military", "Trade" }
+register circumstance { "warp" as "In the warp", "orbit" as "In orbit" }
+register toggle { "military_vs_planet" as "Military Objective against a planet", "lit" as "Running lights" default on }
+register table { "warp_travel_encounters" as "Warp Travel Encounters" }
+register weapon_type { "Macrobattery" }
+register loss_cause { "depressurisation" as "Depressurisation" }
+register role { "navigator" as "the Navigator" }
+`;
+const RULES = `${REGISTERS}
+ship "Agile" { meta { ref "agile" } on ship_build.MODIFIERS then modify stat("manoeuvrability") +5 }
+ship "Plates" { meta { ref "plates" } on ship_build.MODIFIERS then modify stat("armour") +2 arc "prow" text "+2 Armour in its front arc" }
+ship "Data" { meta { ref "data" } on ship_build.MODIFIERS when aboard then modify test("Investigation") +10 for crew }
+ship "Charts" { meta { ref "charts" } on ship_build.MODIFIERS when aboard and in("warp") then modify test("Navigate", "Warp") +10 for role("navigator") }
+ship "Dampened" { meta { ref "damp" } on ship_build.MODIFIERS then modify action("silent_running") +15; modify incoming(stat("detection")) -15 }
+ship "Bombard" { meta { ref "bomb" } on ship_build.MODIFIERS when toggle("military_vs_planet") then modify achievement("Military") +50 }
+ship "Geometries" { meta { ref "geo" } on ship_build.MODIFIERS then modify loss("morale") -1 min 1; modify loss("population", "depressurisation") -1d5 }
+ship "Guns" { meta { ref "guns" } on ship_build.MODIFIERS then modify attack("damage", "Macrobattery") +1; modify attack("bs") +5 per degree; modify table("warp_travel_encounters") -10 }
+ship "Beacon" { meta { ref "beacon" } on ship_build.MODIFIERS when toggle("lit") and not in("warp") then modify test("Command") +5 for allies(10) }
+ship "Sized" { meta { ref "sized" } on ship_build.MODIFIERS when component.has_variable and aboard then modify test("Command") component.variable * 5 for crew }
+ship "Lore" { meta { ref "lore" } on ship_build.MODIFIERS then note "An ancient and storied vessel." }
+`;
+const ship = (...refs) => ({ source: 'custom', modifierSources: refs.map((x) => ({ name: x, refs: [x], kind: 'other' })) });
+const flat = (out) => out.modifiers.flatMap((m) => m.parsed);
+const reg = () => new Registry().addAll(compile(RULES));
+
+test('a typed stat change counts in the tally; an arc totals apart; the old display fields are filled in', () => {
+    const out = shipModifiers(reg(), ship('agile', 'plates'), { system: 'rt1' });
+    const [a, p] = flat(out);
+    assert.deepEqual([a.stat, a.delta, a.core, a.group], ['Manoeuvrability', 5, 'manoeuvrability', 'Ship stats']);
+    assert.deepEqual(a.typed, { target: { kind: 'stat', name: 'manoeuvrability' }, for: { kind: 'ship' } });
+    assert.equal(p.arc, 'prow');
+    assert.deepEqual(out.tally, { manoeuvrability: 5, armour_prow: 2 });
+    assert.equal(isSituational(a), false);
+});
+
+test('play conditions are stored, not tested at build time; build-time facts still gate the branch', () => {
+    const out = shipModifiers(reg(), ship('data', 'charts', 'sized'), { system: 'rt1' });
+    const [d, c] = flat(out);
+    assert.equal(flat(out).length, 2);                                // "Sized": no variable on the source, so no entry
+    assert.deepEqual(d.typed, { target: { kind: 'test', name: 'Investigation' }, for: { kind: 'crew' }, when: { is: 'aboard' } });
+    assert.deepEqual([d.stat, d.group, d.gate, d.receivers, d.active], ['Investigation tests', 'Crew tests', 'Aboard', 'the crew', null]);
+    assert.deepEqual(c.typed.when, { all: [{ is: 'aboard' }, { in: 'warp', label: 'In the warp' }] });
+    assert.deepEqual(c.typed.target, { kind: 'test', name: 'Navigate', spec: 'Warp' });
+    assert.deepEqual([c.stat, c.gate, c.receivers], ['Navigate (Warp) tests', 'Aboard, In the warp', 'the Navigator']);
+    assert.deepEqual(out.tally, {});
+    assert.equal(isSituational(d), true);
+    const sized = { source: 'custom', modifierSources: [{ name: 's', refs: ['sized'], kind: 'other', variable: 2 }] };
+    assert.equal(flat(shipModifiers(reg(), sized, { system: 'rt1' }))[0].delta, 10);
+});
+
+test('actions, incoming, achievement, losses, attacks, tables, dice and per-degree values', () => {
+    const by = Object.fromEntries(flat(shipModifiers(reg(), ship('damp', 'bomb', 'geo', 'guns', 'lore'), { system: 'rt1' })).map((p) => [p.stat, p]));
+    assert.deepEqual([by['Silent Running'].delta, by['Silent Running'].action, by['Silent Running'].group], [15, 'Silent Running', 'Ship actions']);
+    assert.deepEqual([by['Detection against this ship'].against, by['Detection against this ship'].group], [true, 'Against this ship']);
+    assert.deepEqual(by['Detection against this ship'].typed.target, { kind: 'incoming', of: { kind: 'stat', name: 'detection' } });
+    assert.deepEqual([by['Military Achievement Points'].toggle, by['Military Achievement Points'].active], ['Military Objective against a planet', false]);
+    assert.equal(by['Morale damage'].min, 1);
+    const dep = by['Crew Population losses (Depressurisation)'];
+    assert.deepEqual([dep.delta, dep.typed.dice, dep.typed.target.cause], [0, { count: 1, sides: 5, bonus: 0, negative: true }, 'depressurisation']);
+    assert.equal(by['Macrobattery damage'].typed.target.weapon, 'Macrobattery');
+    assert.equal(by['Ship weapon Ballistic Skill'].typed.per, 'degree');
+    assert.equal(by['Warp Travel Encounters rolls'].delta, -10);
+    assert.deepEqual([by.Note.note, by.Note.shown, by.Note.group], [true, true, 'Notes']);
+});
+
+test('a toggle a typed entry reads is listed with the ship\'s switches and follows the ship\'s setting', () => {
+    const off = buildShip(reg(), { ...ship('bomb', 'beacon'), hull: { stats: null } });
+    assert.deepEqual(off.toggles.map((t) => [t.id, t.label, t.default, t.value]),
+        [['military_vs_planet', 'Military Objective against a planet', false, false], ['lit', 'Running lights', true, true]]);
+    const on = buildShip(reg(), { ...ship('bomb', 'beacon'), hull: { stats: null }, toggles: { military_vs_planet: true }, circumstances: ['warp'] });
+    const [m, b] = flat(on);
+    assert.deepEqual([m.active, b.active], [true, false]);            // the beacon is off in the warp
+});
+
+test('names are checked when the rules are compiled', () => {
+    const bad = (line, re) => assert.throws(() => compile(`${REGISTERS}\nship "X" { on ship_build.MODIFIERS ${line} }`), re);
+    bad('then modify test("Investigations") +10', /"Investigations" is not a registered skill.*Did you mean "Investigation"/s);
+    bad('then modify stat("Armour") +1', /Unknown ship stat "Armour".*Did you mean "armour"/s);
+    bad('then modify achievement("Millitary") +50', /not a registered objective/);
+    bad('when in("Warp") then modify stat("speed") +1', /"Warp" is not a registered circumstance.*Did you mean "warp"/s);
+    bad('when toggle("nope") then modify stat("speed") +1', /not a registered toggle/);
+    bad('then modify stat("armour") +1 arc "front"', /Unknown arc "front"/);
+    bad('then modify stat("speed") +1 min 1', /'min' applies to loss/);
+    bad('then modify stat("speed") +1 for role("cook")', /not a registered role/);
+    bad('when aboard or ship.house_rules then modify stat("speed") +1', /can only be joined to build-time facts with 'and'/);
+    bad('then modify stat("speed") +1; set speed += 1', /may hold nothing else/);
+    bad('then modify bogus("speed") +1', /Expected what is modified/);
+    bad('then modify incoming(incoming(stat("speed"))) +1', /cannot be nested/);
+    assert.throws(() => compile('ship "X" { on ship_build.COMPONENTS then modify stat("speed") +1 }'), /belongs at ship_build.MODIFIERS/);
+    assert.throws(() => compile('ship "X" { on ship_build.MODIFIERS then modify test("Tech-Use") +5 }'), /no file declares any \(add: register skill \{ "Tech-Use" \}\)/);
+    assert.throws(() => compile('register colour { "red" }'), /Unknown register 'colour'/);
+    assert.throws(() => compile('ship "X" { on ship_build.COMPONENTS when aboard then set speed += 1 }'), /Unknown fact 'aboard'/);
+});
+
+test('registers are shared across rule files; compiling a parsed program twice keeps the stored condition', () => {
+    const rule = 'ship "Data" { meta { ref "data" } on ship_build.MODIFIERS when aboard then modify test("Investigation") +10 for crew }';
+    assert.throws(() => compile(rule), /not a registered skill/);
+    const { programs, registers } = compileRegisters([REGISTERS, rule]);
+    for (let i = 0; i < 2; i++) {
+        const r = new Registry().addAll(programs.flatMap((p) => compile(p, { registers })));
+        assert.deepEqual(flat(shipModifiers(r, ship('data'), { system: 'rt1' }))[0].typed.when, { is: 'aboard' });
+    }
+    assert.deepEqual(registers.toJSON().ship_action, [{ id: 'silent_running', label: 'Silent Running' }]);
+});
+
+test('POST /api/ship: registers in one file serve typed rules in another, and are returned with the key', () => {
+    _SHIP_RULES.clear();
+    const rule = 'ship "Data" { meta { ref "data" } on ship_build.MODIFIERS when aboard then modify test("Investigation") +10 for crew }';
+    const r = dispatch('POST', '/api/ship', { dsl: [rule, REGISTERS] });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.registers.skill.length, 3);
+    const b = dispatch('POST', '/api/ship', { dslKey: r.body.dslKey, ship: ship('data') });
+    assert.equal(b.body.modifiers[0].parsed[0].typed.for.kind, 'crew');
+    assert.equal(dispatch('POST', '/api/ship', { dsl: [rule] }).status, 400);
+    _SHIP_RULES.clear();
+});
+
+test('evalCondition: three-valued; a toggle left unset reads its default', () => {
+    const c = { all: [{ is: 'aboard' }, { any: [{ in: 'warp' }, { toggle: 'lit', label: 'Running lights', default: true }] }] };
+    assert.equal(evalCondition(c, {}), null);                         // nobody said who is aboard
+    assert.equal(evalCondition(c, { aboard: false }), false);
+    assert.equal(evalCondition(c, { aboard: true }), true);           // the toggle's default
+    assert.equal(evalCondition(c, { aboard: true, toggles: { lit: false }, circumstances: [] }), false);
+    assert.equal(evalCondition(c, { aboard: true, toggles: { lit: false }, circumstances: ['warp'] }), true);
+    assert.equal(evalCondition({ not: { in: 'warp' } }, {}), null);
+    assert.equal(evalCondition(null, {}), true);
+});
+
+test('selectModifiers: the entries that apply to one number, by target, receiver and the state of play', () => {
+    const out = shipModifiers(reg(), ship('agile', 'data', 'charts', 'damp', 'geo', 'guns', 'beacon'), { system: 'rt1' });
+    const pick = (q, s) => selectModifiers(out.modifiers, q, s);
+    assert.equal(pick({ kind: 'test', name: 'Investigation', receiver: 'crew' }, { aboard: true }).total, 10);
+    assert.equal(pick({ kind: 'test', name: 'Investigation', receiver: 'crew' }, { aboard: false }).total, 0);
+    const unknown = pick({ kind: 'test', name: 'Investigation', receiver: 'crew' }, {});
+    assert.deepEqual([unknown.total, unknown.undecided.length], [0, 1]);
+    assert.equal(pick({ kind: 'test', name: 'Investigation' }, { aboard: true }).total, 0);           // the ship is not the crew
+    assert.equal(pick({ kind: 'test', name: 'Navigate', spec: 'Warp', receiver: { role: 'navigator' } }, { aboard: true, circumstances: ['warp'] }).total, 10);
+    assert.equal(pick({ kind: 'test', name: 'Navigate', spec: 'Stellar', receiver: { role: 'navigator' } }, { aboard: true, circumstances: ['warp'] }).total, 0);
+    assert.equal(pick({ kind: 'action', name: 'silent_running' }).total, 15);
+    assert.equal(pick({ kind: 'stat', name: 'detection', incoming: true }).total, -15);
+    assert.equal(pick({ kind: 'stat', name: 'detection' }).total, 0);
+    assert.deepEqual([pick({ kind: 'loss', name: 'morale' }).total, pick({ kind: 'loss', name: 'morale' }).min], [-1, 1]);
+    assert.deepEqual(pick({ kind: 'loss', name: 'population', cause: 'depressurisation' }).dice, [{ count: 1, sides: 5, bonus: 0, negative: true }]);
+    assert.equal(pick({ kind: 'loss', name: 'population', cause: 'fire' }).entries.length, 0);
+    assert.equal(pick({ kind: 'attack', name: 'damage', weapon: 'Macrobattery' }).total, 1);
+    assert.equal(pick({ kind: 'attack', name: 'damage', weapon: 'Lance' }).total, 0);
+    assert.equal(pick({ kind: 'test', name: 'Command', receiver: 'allies' }, { distance: 8, circumstances: [] }).total, 5);
+    assert.equal(pick({ kind: 'test', name: 'Command', receiver: 'allies' }, { distance: 12, circumstances: [] }).total, 0);
+    assert.equal(pick({ kind: 'stat', name: 'manoeuvrability' }).total, 5);
+});
+
+test('declare modifier still compiles and lists beside typed entries', () => {
+    const r = new Registry().addAll(compile(`${REGISTERS}
+ship "Old" { meta { ref "old" } on ship_build.MODIFIERS then declare modifier "Detection" 5 core "detection" text "+5 Detection" }
+ship "New" { meta { ref "new" } on ship_build.MODIFIERS then modify stat("detection") +3 text "+3 Detection" }`));
+    const out = shipModifiers(r, ship('old', 'new'), { system: 'rt1' });
+    assert.deepEqual(out.tally, { detection: 8 });
+    assert.equal(flat(out)[0].typed, undefined);
+});
+
+// --- keyword blocks: one parameterised definition, expanded to ordinary rules; require; examples ---
+import { parse } from '../lib/dsl/parser.mjs';
+import { runKeywordExamples } from '../lib/keyword-examples.mjs';
+
+const KEYWORDS = `${REGISTERS}
+keyword "Agile" { modify stat("manoeuvrability") +5 }
+keyword "Cargo Hauler" (n) for hull {
+  builtin "rec/main_cargo_hold" count n power 2 locked name "Main Cargo Hold"
+  note "The hull comes with its Main Cargo Holds."
+  example "two holds" (2) { expect builtin "rec/main_cargo_hold" count 2 }
+}
+keyword "Heavy Weapon" {
+  require slot("prow") or (slot("dorsal") and hull_at_least("grand_cruiser")) else "may only be mounted in a Prow slot, or a Dorsal slot on a grand cruiser" kind "placement"
+  example "prow" { given location "prow" expect no finding }
+  example "dorsal on a cruiser" { given location "dorsal" given category "C" expect finding "placement" }
+  example "dorsal on a grand cruiser" { given location "dorsal" given category "GC" expect no finding }
+}
+keyword "Dampened Drives" {
+  modify action("silent_running") +15
+  modify incoming(stat("detection")) -15
+  example "both" { expect modify action("silent_running") +15  expect modify incoming(stat("detection")) -15 }
+}
+keyword "Bracing" (per = 2) {
+  meta { ref "kw:bracing--abc123" page 12 }
+  when component.has_variable then modify stat("integrity") component.variable * per
+  when aboard then modify test("Command") +5 for crew
+  modify stat("shields") = 2
+  example "three power" { given variable 3 expect stat("integrity") +6 expect stat("shields") 2 expect modify test("Command") +5 for crew }
+  example "wrong on purpose" (3) { given variable 3 expect stat("integrity") +6 }
+}
+`;
+
+test('a keyword block expands to one rule per checkpoint, bound to its ref, with phases', () => {
+    const prog = parse(KEYWORDS);
+    assert.deepEqual(prog.keywords.map((k) => [k.name, k.ref, k.params.map((p) => p.name)]),
+        [['Agile', 'kw:agile', []], ['Cargo Hauler', 'kw:cargo-hauler', ['n']], ['Heavy Weapon', 'kw:heavy-weapon', []], ['Dampened Drives', 'kw:dampened-drives', []], ['Bracing', 'kw:bracing--abc123', ['per']]]);
+    const fx = compile(prog);
+    const of = (name) => fx.filter((e) => e.keyword === name).map((e) => [e.name, e.checkpoint, e.phases.join(',')]);
+    assert.deepEqual(of('Agile'), [['Agile (keyword stats)', 'ship_build.COMPONENTS', 'DERIVE'], ['Agile (keyword modifiers)', 'ship_build.MODIFIERS', 'PLAY']]);
+    assert.deepEqual(of('Cargo Hauler'), [['Cargo Hauler (keyword built-ins)', 'ship_build.HULL', 'BUILD'], ['Cargo Hauler (keyword modifiers)', 'ship_build.MODIFIERS', 'PLAY']]);
+    assert.deepEqual(of('Heavy Weapon'), [['Heavy Weapon (keyword check)', 'ship_build.VALIDATE', 'BUILD']]);
+    assert.equal(fx.find((e) => e.keyword === 'Bracing').page, 12);
+    assert.ok(fx.filter((e) => e.keyword === 'Bracing').every((e) => e.ref === 'kw:bracing--abc123'));
+});
+
+test('one statement feeds the stat line and the modifier list; parameters come from the carrier', () => {
+    const r = new Registry().addAll(compile(KEYWORDS));
+    const hull = { stats: { speed: 5, manoeuvrability: 10, detection: 0, armour: 0, turrets: 0, integrity: 30 } };
+    const part = (name, ref, extra = {}) => ({ name, refs: [ref], working: true, ...extra });
+    const s = { source: 'custom', hull,
+        parts: [part('a', 'kw:agile'), part('b', 'kw:bracing--abc123', { variable: 2 }), part('h', 'kw:cargo-hauler', { isHull: true, params: { 'kw:cargo-hauler': [4] } })],
+        modifierSources: [part('a', 'kw:agile'), part('b', 'kw:bracing--abc123', { variable: 2, kind: 'other' }), part('h', 'kw:cargo-hauler', { params: { 'kw:cargo-hauler': { n: 4 } } })] };
+    const out = buildShip(r, s);
+    assert.deepEqual([out.nominal.manoeuvrability, out.nominal.integrity, out.nominal.shields], [15, 34, 2]);
+    assert.equal(out.tally.manoeuvrability, 5);
+    assert.equal(out.tally.integrity, 4);
+    assert.equal(out.tally.shields, undefined);                        // a provided value is not a sum
+    assert.equal(out.facts.builtIns[0].count, 4);
+    const cmd = flat(out).find((p) => p.stat === 'Command tests');
+    assert.deepEqual([cmd.typed.when, out.nominal.morale ?? null], [{ is: 'aboard' }, null]);   // stored: no stat-line rule for it
+    assert.ok(!out.findings.some((f) => f.kind === 'keyword_parameter'));
+});
+
+test('a keyword that needs a number its carrier does not give is skipped and reported', () => {
+    const r = new Registry().addAll(compile(KEYWORDS));
+    const s = { source: 'custom', hull: { stats: null }, parts: [{ name: 'Hull rule', refs: ['kw:cargo-hauler'], isHull: true }], modifierSources: [] };
+    const out = buildShip(r, s);
+    assert.deepEqual(out.facts.builtIns, []);
+    assert.match(out.findings.find((f) => f.kind === 'keyword_parameter').message, /Cargo Hauler: needs a value for n/);
+});
+
+test('require: slot and hull-class names are checked at compile time', () => {
+    const bad = (pred, re) => assert.throws(() => compile(`keyword "X" { require ${pred} else "no" }`), re);
+    bad('slot("Prow")', /slot\(\): unknown name "Prow"/);
+    bad('slot("prow,dorsel")', /unknown name "dorsel"/);
+    bad('hull_at_least("grand cruiser")', /hull_at_least\(\): unknown name "grand cruiser"/);
+    assert.throws(() => compile('keyword "X" { }'), /does nothing/);
+    assert.throws(() => compile('keyword "X" { set speed += 1 }'), /Unexpected 'set' in keyword body/);
+    assert.throws(() => compile('keyword "X" (n) { modify stat("speed") n  example "e" (1, 2) { expect stat("speed") 1 } }'), /gives 2 values; the keyword takes 1/);
+});
+
+test('examples: each keyword carries its own tests; a wrong one is reported, not thrown', () => {
+    const res = runKeywordExamples([KEYWORDS]);
+    const by = Object.fromEntries(res.map((x) => [`${x.keyword}/${x.example}`, x]));
+    assert.equal(by['Agile/null'].ok, null);                           // no example: listed as untested
+    for (const k of ['Cargo Hauler/two holds', 'Heavy Weapon/prow', 'Heavy Weapon/dorsal on a cruiser', 'Heavy Weapon/dorsal on a grand cruiser', 'Dampened Drives/both', 'Bracing/three power']) assert.deepEqual([k, by[k].ok, by[k].failures], [k, true, []]);
+    assert.deepEqual(by['Bracing/wrong on purpose'].failures, ['stat("integrity"): expected 6, got 9']);
+});

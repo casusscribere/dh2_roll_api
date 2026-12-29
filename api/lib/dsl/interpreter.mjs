@@ -58,6 +58,8 @@ export function evalNode(node, ctx) {
             for (let k = 0; k < node.count; k++) sum += d(node.sides, ctx.rng, ctx.rollLabel ?? 'dsl');
             return sum;
         }
+        case 'Param':                                      // a keyword's parameter: the number its carrier supplies
+            return ctx.params?.[node.name] ?? 0;
         case 'Identifier':
             return factGetter(node.scope ?? null, node.name)(ctx);
         case 'Call':
@@ -242,6 +244,15 @@ export function applyAction(action, ctx, meta = {}) {
                 for (const [k, v] of Object.entries(action.meta ?? {})) m[k] = (v && typeof v === 'object') ? evalNode(v, ctx) : v;
                 (ctx.declaredModifiers ??= []).push(m);
             }
+            break;
+        case 'modify':
+            // a typed entry of the ship's modifier list: the compiler built its template (target, receiver, stored
+            // condition, display fields); only the numbers are worked out here. A die is carried, never rolled.
+            (ctx.declaredModifiers ??= []).push({ ...action.template, delta: evalNode(action.value, ctx),
+                ...(action.set ? { set: evalNode(action.set, ctx) } : {}), ...(action.min ? { min: evalNode(action.min, ctx) } : {}) });
+            break;
+        case 'note':
+            (ctx.declaredModifiers ??= []).push({ target: action.label ?? 'Note', delta: 0, core: null, set: null, text: action.text, group: action.group ?? 'Notes', shown: true, note: true });
             break;
         // ship_build.HULL declarations (2026-12-22): ship facts, read by every later phase and by the consumer
         case 'declare_builtin':

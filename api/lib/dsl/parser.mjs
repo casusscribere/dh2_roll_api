@@ -19,6 +19,7 @@
  *   Action     { action, ...fields }
  */
 import { tokenize, DslError } from './tokenizer.mjs';
+import { TARGET_KINDS, RECEIVER_KINDS, REGISTER_KINDS, usesPlayConditions } from './typed-modifiers.mjs';
 
 // Canonical rule kinds (dsl 3 — the v1 aliases status/generic/rule were removed;
 // tools/migrate-dsl.mjs rewrites old text).
@@ -34,6 +35,8 @@ const ACTION_TYPES = new Set(['Half', 'Full', 'Reaction', 'Free']);
 export const CURRENT_DSL_VERSION = 3;
 /** Rule phases a `meta { phase "…" }` may declare (see the meta clause below). */
 export const RULE_PHASES = Object.freeze(['BUILD', 'DERIVE', 'PLAY']);
+/** The ship stats a rule may write with `set <stat> …` (the stat-line slots). */
+const SHIP_STAT_SLOTS = new Set(['speed', 'manoeuvrability', 'detection', 'armour', 'shields', 'turrets', 'integrity', 'morale', 'population']);
 const COMPARE_OPS = new Set(['==', '!=', '>=', '<=', '>', '<']);
 
 class Parser {
@@ -59,7 +62,7 @@ class Parser {
 
     // --- program / rule ------------------------------------------------------
     parseProgram() {
-        const rules = [], tables = [], actions = [], packages = [], specLists = [];
+        const rules = [], tables = [], actions = [], packages = [], specLists = [], registers = [], keywords = [];
         let dslVersion = null;
         // `dsl <N>` pragmas and `package` blocks may appear at any top level
         // position (the FIRST of each wins) — several sources are routinely
@@ -82,9 +85,11 @@ class Parser {
             else if (this.isKw('spec_list')) specLists.push(this.parseSpecList());
             else if (this.isKw('action')) actions.push(this.parseActionDecl());
             else if (this.isKw('package')) packages.push(this.parsePackage());
+            else if (this.isKw('register') && this.peek(1)?.type === 'ident') registers.push(this.parseRegister());
+            else if (this.isKw('keyword') && this.peek(1)?.type === 'string') { const k = this.parseKeyword(); keywords.push(k); rules.push(...k.rules); }
             else rules.push(this.parseRule());
         }
-        return { type: 'Program', rules, tables, actions, specLists, dslVersion: dslVersion ?? CURRENT_DSL_VERSION, package: packages[0] ?? null, packages };
+        return { type: 'Program', rules, tables, actions, specLists, registers, keywords, dslVersion: dslVersion ?? CURRENT_DSL_VERSION, package: packages[0] ?? null, packages };
     }
 
     // package "dh2.core.weapon-qualities" { system "dh2"  source "Book"  [requires "pkg"]* }
@@ -105,6 +110,276 @@ class Parser {
         }
         this.expectPunct('}');
         return { type: 'Package', name, system, source, requires, line: kw.line, col: kw.col };
+    }
+
+    // register <kind> { "id" [as "Label"] [default on|off], … } — the names typed modifiers may use (skills, ship
+    // actions, objective types, circumstances, toggles, tables, …). Checked when a `modify` is compiled, so a
+    // misspelt name is an error. Same-kind declarations merge across files (the first label wins).
+    parseRegister() {
+        const kw = this.expectKw('register');
+        const k = this.next();
+        if (!Object.hasOwn(REGISTER_KINDS, k.value)) throw this.err(`Unknown register '${k.value}' (one of: ${Object.keys(REGISTER_KINDS).join(', ')})`, k);
+        this.expectPunct('{');
+        const entries = [];
+        while (!this.isPunct('}')) {
+            if (this.atEof()) throw this.err("Unterminated register (expected '}')");
+            const e = { id: this.expectString('a quoted name') };
+            if (this.isKw('as')) { this.next(); e.label = this.expectString('a label'); }
+            if (this.isKw('default')) {
+                this.next();
+                if (!this.isKw('on') && !this.isKw('off')) throw this.err("Expected 'on' or 'off' after default");
+                e.default = this.next().value === 'on';
+            }
+            entries.push(e);
+            if (this.isPunct(',') || this.isPunct(';')) this.next();
+        }
+        this.expectPunct('}');
+        return { type: 'Register', kind: k.value, entries, line: kw.line, col: kw.col };
+    }
+
+    // keyword "Name" [(p [= default], …)] [for hull | component | ship] { [meta {…}] <statements> [example …]* }
+    //
+    // ONE definition of a keyword, bound to every part that carries it (meta ref; default "kw:<name-slug>"). It
+    // expands to ordinary rules, one per checkpoint, so nothing downstream is new:
+    //   modify … / note …                       -> "<Name> (keyword modifiers)" at ship_build.MODIFIERS
+    //   modify stat("x") ±n | = n  (no play condition, receiver, arc or die) ALSO
+    //                                           -> "<Name> (keyword stats)" at ship_build.COMPONENTS (set x += n | = n)
+    //   builtin | counts_as | component_modifier | action | action_modifier …   (as after `declare`)
+    //                                           -> "<Name> (keyword built-ins | component modifiers | actions)" at ship_build.HULL
+    //   require <predicate> else "message" [kind "…"] [field <expr>]   |   finding "kind" <message> …  (as after `declare`)
+    //                                           -> "<Name> (keyword check)" at ship_build.VALIDATE (a finding when it fails)
+    // `when <predicate> then a; b` gates the statements joined by ';'. A parameter is a number the carrier supplies
+    // (part.params[ref] = [2] or { n: 2 }); inside the block its name is a value.
+    parseKeyword() {
+        const kw = this.expectKw('keyword');
+        const name = this.expectString('a quoted keyword name');
+        const params = [];
+        if (this.isPunct('(')) {
+            this.next();
+            while (!this.isPunct(')')) {
+                const t = this.peek();
+                if (t.type !== 'ident') throw this.err('Expected a parameter name');
+                this.next();
+                const prm = { name: t.value, default: null };
+                if (this.isOp('=')) {
+                    this.next();
+                    const neg = this.isOp('-') ? (this.next(), -1) : 1;
+                    const n = this.peek();
+                    if (n.type !== 'number') throw this.err('Expected a number as the default');
+                    prm.default = neg * this.next().value;
+                }
+                if (params.some((x) => x.name === prm.name)) throw this.err(`Duplicate parameter '${prm.name}'`, t);
+                params.push(prm);
+                if (this.isPunct(',')) this.next();
+            }
+            this.next();
+        }
+        let kind = 'component';
+        if (this.isKw('for')) {
+            this.next();
+            const t = this.peek();
+            if (t.type !== 'ident' || !['hull', 'component', 'ship'].includes(t.value)) throw this.err("Expected 'hull', 'component' or 'ship' after for");
+            kind = this.next().value;
+        }
+        this.expectPunct('{');
+        const outer = this.params;
+        this.params = new Map(params.map((x) => [x.name, x]));
+        const holder = { meta: null, branches: [] };
+        const groups = { stats: [], modifiers: [], builtins: [], componentModifiers: [], actions: [], check: [] };
+        const examples = [];
+        const HULL_GROUP = { builtin: 'builtins', counts_as: 'builtins', component_modifier: 'componentModifiers', action: 'actions', action_modifier: 'actions' };
+        const and = (l, r) => (l && r ? { type: 'Logical', op: 'and', left: l, right: r } : l ?? r);
+        const add = (group, when, action) => {
+            const last = groups[group][groups[group].length - 1];
+            if (last && last.when === when) last.actions.push(action); else groups[group].push({ when, actions: [action] });
+        };
+        const statement = (when) => {
+            const t = this.peek();
+            if (this.isKw('modify')) {
+                this.next();
+                const a = this.parseModify();
+                add('modifiers', when, a);
+                const plain = a.target.kind === 'stat' && !a.receiver && !a.arc && !a.dice && !a.per && SHIP_STAT_SLOTS.has(a.target.args[0]);
+                if (plain && !(when && usesPlayConditions(when))) add('stats', when, { type: 'Action', action: 'set_slot', slot: a.target.args[0], op: a.set ? '=' : '+=', value: a.set ?? a.value });
+            } else if (this.isKw('note')) add('modifiers', when, this.parseAction());
+            else if (t.type === 'ident' && Object.hasOwn(HULL_GROUP, t.value)) add(HULL_GROUP[t.value], when, this.parseDeclared());
+            else if (this.isKw('finding')) add('check', when, this.parseDeclared());   // a check with its own message, value and field (as after `declare`)
+            else if (this.isKw('require')) {
+                this.next();
+                const pred = this.parsePredicate();
+                this.expectKw('else');
+                const message = this.expectString('what to report when it fails');
+                let fkind = 'requirement', field = null;
+                for (;;) {
+                    if (this.isKw('kind')) { this.next(); fkind = this.expectString('a finding kind'); }
+                    else if (this.isKw('field')) { this.next(); field = this.parseExpr(); }
+                    else break;
+                }
+                groups.check.push({ when: and(when, { type: 'Unary', op: 'not', operand: pred }),
+                    actions: [{ type: 'Action', action: 'declare_finding', kind: fkind, message: { type: 'String', value: `${name}: ${message}` }, value: null, expected: null, field, source: name }] });
+            } else throw this.err(`Unexpected '${t.value ?? t.type}' in keyword body (expected modify | note | builtin | counts_as | component_modifier | action | action_modifier | require | finding | when | meta | example)`);
+        };
+        while (!this.isPunct('}')) {
+            if (this.atEof()) throw this.err("Unterminated keyword (expected '}')");
+            if (this.isKw('meta')) this.parseClause(holder);
+            else if (this.isKw('example')) examples.push(this.parseExample(params));
+            else {
+                let when = null;
+                if (this.isKw('when')) { this.next(); when = this.parsePredicate(); this.expectKw('then'); }
+                statement(when);
+                while (this.isPunct(';')) { this.next(); if (this.isPunct('}')) break; statement(when); }
+            }
+        }
+        this.next();
+        this.params = outer;
+        const ref = holder.meta?.ref ?? `kw:${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')}`;
+        const mk = (suffix, on, phases, branches) => ({ type: 'Rule', kind, name: `${name} (keyword ${suffix})`, tier: null, on, priority: null,
+            meta: { page: holder.meta?.page ?? null, ref, source: holder.meta?.source ?? null, phases }, replaces: null, branches,
+            params, keyword: name, line: kw.line, col: kw.col });
+        const rules = [];
+        if (groups.builtins.length) rules.push(mk('built-ins', 'ship_build.HULL', ['BUILD'], groups.builtins));
+        if (groups.componentModifiers.length) rules.push(mk('component modifiers', 'ship_build.HULL', ['DERIVE'], groups.componentModifiers));
+        if (groups.actions.length) rules.push(mk('actions', 'ship_build.HULL', ['PLAY'], groups.actions));
+        if (groups.stats.length) rules.push(mk('stats', 'ship_build.COMPONENTS', ['DERIVE'], groups.stats));
+        if (groups.modifiers.length) rules.push(mk('modifiers', 'ship_build.MODIFIERS', ['PLAY'], groups.modifiers));
+        if (groups.check.length) rules.push(mk('check', 'ship_build.VALIDATE', ['BUILD'], groups.check));
+        if (!rules.length) throw new DslError(`Keyword "${name}" does nothing (add a statement, or a note "…")`, kw.line, kw.col);
+        return { type: 'Keyword', name, kind, params, ref, examples, rules, line: kw.line, col: kw.col };
+    }
+
+    // example "label" [(args)] { given <fact> <value> … expect … } — a small ship carrying the keyword and what must
+    // come out (run by runKeywordExamples, lib/keyword-examples.mjs; never part of a ship build).
+    //   given category "GC" | hull_class "cruiser" | faction "Ork" | location "dorsal" | craftsmanship "Good" | variable 2
+    //         | house_rules | in "circumstance" | toggle "id" on|off | part "<record id>" [count n] [at "prow"]
+    //   expect stat("armour") ±n | modify <target> ±n [for …] | finding ["kind"] | no finding | builtin "<record id>" [count n]
+    parseExample(params) {
+        const kw = this.expectKw('example');
+        const label = this.expectString('a quoted example name');
+        const args = [];
+        const number = () => {
+            const neg = this.isOp('-') ? (this.next(), -1) : (this.isOp('+') ? (this.next(), 1) : 1);
+            const n = this.peek();
+            if (n.type !== 'number') throw this.err('Expected a number');
+            return neg * this.next().value;
+        };
+        if (this.isPunct('(')) {
+            this.next();
+            while (!this.isPunct(')')) { args.push(number()); if (this.isPunct(',')) this.next(); }
+            this.next();
+        }
+        if (args.length > params.length) throw this.err(`Example "${label}" gives ${args.length} values; the keyword takes ${params.length}`, kw);
+        this.expectPunct('{');
+        const given = { ship: {}, part: {}, parts: [], circumstances: [], toggles: {} }, expect = [];
+        const STRINGS = { category: 'ship', hull_class: 'ship', faction: 'ship', location: 'part', craftsmanship: 'part', type: 'part' };
+        while (!this.isPunct('}')) {
+            if (this.atEof()) throw this.err("Unterminated example (expected '}')");
+            if (this.isKw('given')) {
+                this.next();
+                const t = this.peek();
+                if (t.type !== 'ident') throw this.err('Expected what is given');
+                this.next();
+                if (Object.hasOwn(STRINGS, t.value)) given[STRINGS[t.value]][t.value] = this.expectString('a quoted value');
+                else if (t.value === 'variable') given.part.variable = number();
+                else if (t.value === 'house_rules') given.ship.houseRules = true;
+                else if (t.value === 'in') given.circumstances.push(this.expectString('a circumstance'));
+                else if (t.value === 'toggle') { const id = this.expectString('a toggle id'); if (!this.isKw('on') && !this.isKw('off')) throw this.err("Expected 'on' or 'off'"); given.toggles[id] = this.next().value === 'on'; }
+                else if (t.value === 'part') {
+                    const o = { ref: this.expectString('a record id'), count: 1, at: null };
+                    for (;;) {
+                        if (this.isKw('count')) { this.next(); o.count = number(); }
+                        else if (this.isKw('at')) { this.next(); o.at = this.expectString('a slot'); }
+                        else break;
+                    }
+                    given.parts.push(o);
+                } else throw this.err(`Unknown given '${t.value}' (category, hull_class, faction, location, craftsmanship, type, variable, house_rules, in, toggle, part)`, t);
+            } else if (this.isKw('expect')) {
+                this.next();
+                if (this.isKw('no')) { this.next(); this.expectKw('finding'); expect.push({ what: 'no_finding' }); }
+                else if (this.isKw('finding')) { this.next(); expect.push({ what: 'finding', kind: this.peek().type === 'string' ? this.next().value : null }); }
+                else if (this.isKw('builtin')) { this.next(); const e = { what: 'builtin', ref: this.expectString('a record id'), count: null }; if (this.isKw('count')) { this.next(); e.count = number(); } expect.push(e); }
+                else if (this.isKw('modify')) {
+                    this.next();
+                    const target = this.parseTypedTarget();
+                    const e = { what: 'modify', target, value: number(), receiver: null };
+                    if (this.isKw('for')) { const a = this.parseModifyClauses({ receiver: null }); e.receiver = a.receiver; }
+                    expect.push(e);
+                } else if (this.isKw('stat')) {
+                    const target = this.parseTypedTarget();
+                    if (target.kind !== 'stat') throw this.err('Expected stat("…")');
+                    expect.push({ what: 'stat', stat: target.args[0], value: number() });
+                } else throw this.err("Expected stat(…), modify …, finding, no finding or builtin after expect");
+            } else throw this.err("Expected 'given' or 'expect' in an example");
+            if (this.isPunct(';')) this.next();
+        }
+        this.next();
+        if (!expect.length) throw new DslError(`Example "${label}" expects nothing`, kw.line, kw.col);
+        return { label, args, given, expect, line: kw.line, col: kw.col };
+    }
+
+    // A typed target: stat("armour") | test("Skill"[, "Spec"]) | action("id") | attack("bs"[, "Weapon type"]) |
+    // achievement("Type") | loss("morale"[, "cause"]) | table("id") | incoming(<target>). Names are checked by the compiler.
+    parseTypedTarget(inner = false) {
+        const t = this.peek();
+        const kinds = [...Object.keys(TARGET_KINDS), 'incoming'];
+        if (t.type !== 'ident' || !kinds.includes(t.value)) throw this.err(`Expected what is modified (${kinds.map((k) => `${k}(…)`).join(', ')})`);
+        this.next();
+        this.expectPunct('(');
+        if (t.value === 'incoming') {
+            if (inner) throw this.err('incoming() cannot be nested', t);
+            const of = this.parseTypedTarget(true);
+            this.expectPunct(')');
+            return { kind: 'incoming', of };
+        }
+        const args = [this.expectString('a quoted name')];
+        while (this.isPunct(',')) { this.next(); args.push(this.expectString('a quoted name')); }
+        this.expectPunct(')');
+        const def = TARGET_KINDS[t.value];
+        if (args.length < def.min || args.length > def.max) throw this.err(`${t.value}() takes ${def.min === def.max ? def.min : `${def.min} or ${def.max}`} name${def.max === 1 ? '' : 's'}`, t);
+        return { kind: t.value, args };
+    }
+
+    // modify <target> ([+|-]<expr | dice> | = <expr>) [for <receiver>] [per degree] [min <expr>] [arc "prow"] [group "…"] [label "…"] [text "…"]
+    parseModify() {
+        const a = { type: 'Action', action: 'modify', target: this.parseTypedTarget(), value: null, dice: null, receiver: null,
+            set: null, per: null, min: null, arc: null, group: null, label: null, text: null, condition: null };
+        if (this.isOp('=')) { this.next(); a.set = this.parseExpr(); a.value = { type: 'Number', value: 0 }; return this.parseModifyClauses(a); }
+        if (this.isOp('+')) this.next();
+        const neg = this.isOp('-') && this.peek(1)?.type === 'dice';
+        if (neg) this.next();
+        if (this.peek().type === 'dice') {                        // a die is kept, never rolled at build time
+            const d = this.next();
+            let bonus = 0;
+            if ((this.isOp('+') || this.isOp('-')) && this.peek(1)?.type === 'number') { const sign = this.next().value === '-' ? -1 : 1; bonus = sign * this.next().value; }
+            a.dice = { count: d.count, sides: d.sides, bonus, ...(neg ? { negative: true } : {}) };
+            a.value = { type: 'Number', value: 0 };
+        } else a.value = this.parseExpr();
+        return this.parseModifyClauses(a);
+    }
+    parseModifyClauses(a) {
+        for (;;) {
+            if (this.isKw('for')) {
+                this.next();
+                const r = this.peek();
+                if (r.type !== 'ident' || !Object.hasOwn(RECEIVER_KINDS, r.value)) throw this.err(`Expected who receives it (${Object.keys(RECEIVER_KINDS).join(', ')})`);
+                this.next();
+                const def = RECEIVER_KINDS[r.value];
+                a.receiver = { kind: r.value };
+                if (def) {
+                    this.expectPunct('(');
+                    if (def.number) { const n = this.peek(); if (n.type !== 'number') throw this.err('Expected a range (a number)'); a.receiver.range = this.next().value; }
+                    else a.receiver.name = this.expectString('a quoted name');
+                    this.expectPunct(')');
+                }
+            }
+            else if (this.isKw('per')) { this.next(); this.expectKw('degree'); a.per = 'degree'; }
+            else if (this.isKw('min')) { this.next(); a.min = this.parseExpr(); }
+            else if (this.isKw('arc')) { this.next(); a.arc = this.expectString('an arc'); }
+            else if (this.isKw('group')) { this.next(); a.group = this.expectString('a modifier group'); }
+            else if (this.isKw('label')) { this.next(); a.label = this.expectString('a label'); }
+            else if (this.isKw('text')) { this.next(); a.text = this.expectString('the sentence'); }
+            else break;
+        }
+        return a;
     }
 
     // action "Name" { type Half|Full|Reaction|Free  [attack] [subtype <name>]* }
@@ -411,6 +686,8 @@ class Parser {
         if (t.type === 'dice') { this.next(); return { type: 'Dice', count: t.count, sides: t.sides }; }
         if (t.type === 'ident') {
             if (t.value === 'true' || t.value === 'false') { this.next(); return { type: 'Boolean', value: t.value === 'true' }; }
+            // a keyword's parameter (keyword "Name" (n) { … }): the number its carrier supplies
+            if (this.params?.has(t.value) && !this.isPunct('(', 1) && !this.isPunct('.', 1)) { this.next(); return { type: 'Param', name: t.value }; }
             this.next();
             // Scoped path (Stage 2): `scope.fact` or `scope.fn(args)` — e.g.
             // target.tb, weapon.pen, opposing_weapon.has_quality("Force"). The
@@ -502,11 +779,41 @@ class Parser {
                 return { type: 'Action', action: 'set_flag', flag: t2.value };
             }
             case 'corrode': { this.next(); return { type: 'Action', action: 'corrode', value: this.parseExpr() }; }
-            case 'declare': {
-                // Stage-3 declaration namespace — alternative surface syntax for
-                // the record-producing verbs: declare test | status | table_roll |
-                // armour_damage | damage | event.
+            case 'declare': { this.next(); return this.parseDeclared(); }
+            case 'bump_quality': {                       // bump_quality "Blast" by <expr>
                 this.next();
+                const name = this.expectString('a quality name');
+                this.expectKw('by');
+                return { type: 'Action', action: 'bump_quality', name, value: this.parseExpr() };
+            }
+            case 'add_quality': {                        // add_quality "Recharge"
+                this.next();
+                return { type: 'Action', action: 'add_quality', name: this.expectString('a quality name') };
+            }
+            case 'modify': { this.next(); return this.parseModify(); }
+            case 'note': {                               // note "…" [label "…"] [group "…"] — prose the sheet shows, never a number
+                this.next();
+                const a = { type: 'Action', action: 'note', text: this.expectString('the note'), group: null, label: null, condition: null };
+                for (;;) {
+                    if (this.isKw('group')) { this.next(); a.group = this.expectString('a modifier group'); }
+                    else if (this.isKw('label')) { this.next(); a.label = this.expectString('a label'); }
+                    else break;
+                }
+                return a;
+            }
+            case 'require_test': { this.next(); return this.parseRequireTest(); }
+            case 'roll_on': { this.next(); return this.parseRollOn(); }
+            case 'apply_status': { this.next(); return this.parseApplyStatus(); }
+            default:
+                throw this.err(`Unknown action '${kw}'`);
+        }
+    }
+
+    // What follows `declare` (also the bare statements of a `keyword` block: builtin, counts_as, …).
+    // Stage-3 declaration namespace — alternative surface syntax for
+    // the record-producing verbs: declare test | status | table_roll |
+    // armour_damage | damage | event.
+    parseDeclared() {
                 if (this.isKw('test')) { this.next(); return this.parseRequireTest(); }
                 if (this.isKw('status')) { this.next(); return this.parseApplyStatus(); }
                 if (this.isKw('table_roll')) { this.next(); return this.parseRollOn(); }
@@ -661,23 +968,6 @@ class Parser {
                     return { type: 'Action', action: 'emit', name, text };
                 }
                 throw this.err("Expected 'test', 'status', 'table_roll', 'armour_damage', 'damage', 'smoke', 'scatter_hit', 'finding', 'modifier', 'builtin', 'counts_as', 'component_modifier', 'action', 'action_modifier' or 'event' after declare");
-            }
-            case 'bump_quality': {                       // bump_quality "Blast" by <expr>
-                this.next();
-                const name = this.expectString('a quality name');
-                this.expectKw('by');
-                return { type: 'Action', action: 'bump_quality', name, value: this.parseExpr() };
-            }
-            case 'add_quality': {                        // add_quality "Recharge"
-                this.next();
-                return { type: 'Action', action: 'add_quality', name: this.expectString('a quality name') };
-            }
-            case 'require_test': { this.next(); return this.parseRequireTest(); }
-            case 'roll_on': { this.next(); return this.parseRollOn(); }
-            case 'apply_status': { this.next(); return this.parseApplyStatus(); }
-            default:
-                throw this.err(`Unknown action '${kw}'`);
-        }
     }
 
     // --- declaration bodies (shared by the legacy verbs and `declare …`) ------
