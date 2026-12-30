@@ -11,7 +11,7 @@ import { buildShip, isComponentSource, sourceParts } from './ship-build.mjs';
 import { effectsForPhase } from './dsl/compiler.mjs';
 import { LOSS_POOLS } from './dsl/typed-modifiers.mjs';
 import { COMPONENT_STATES, partDisabled, partState } from './dsl/vocabulary.mjs';
-import { own, recordEvent, registerEffectKind, resolveChange } from './kernel.mjs';
+import { own, recordEvent, registerEffectKind, resolveChange, shipNow } from './kernel.mjs';
 import { d } from './dice.mjs';
 export { playState } from './kernel.mjs';
 
@@ -22,7 +22,8 @@ const PART_FIELDS = ['state', ...Object.values(FLAG_FIELDS)];
 const isWorking = (part) => part.working !== false && !partDisabled(part);
 const sameText = (a, b) => String(a ?? '').trim().toLowerCase() === String(b ?? '').trim().toLowerCase();
 
-/** A ship in play from its build (copied, never changed). Its pools start full. */
+/** A ship in play from its build (copied, never changed). Its pools start full. A part given only as `working: false` is
+ *  Disabled, so that there is something to undo. */
 export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRules } = {}) {
     const ship = structuredClone(build);
     if (houseRules !== undefined) ship.houseRules = !!houseRules;
@@ -30,6 +31,7 @@ export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRul
     for (const p of ship.parts ?? []) {
         if (!p.uid || seen.has(p.uid)) throw new Error(`Component '${p.name ?? ''}' needs a uid of its own (${p.uid ? `'${p.uid}' is taken` : 'it has none'})`);
         seen.add(p.uid);
+        if (p.working === false && !partDisabled(p)) p.disabled = true;
     }
     const actor = {
         type: 'ship', name, rules: 'standard', build: ship, derived: null,
@@ -42,7 +44,8 @@ export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRul
 }
 
 /**
- * Derive the ship again from the present state of its components. A pool's maximum is the nominal one, or the current one
+ * Derive the ship again from the present state of its components and its switches. `nominal` is the ship as built, where only
+ * what the build itself lists is damaged; everything else is the ship as it now stands (shipNow). A pool's maximum is the nominal one, or the current one
  * where broken parts have lowered it; the pool comes down to a lowered maximum and never goes up. A pool whose maximum
  * the rules do not give keeps what it has. A modifier source of a component that is not among the parts is a finding: its
  * modifiers count whatever happens to the ship.
@@ -54,7 +57,10 @@ export function deriveActor(actor, rulesEntry, system = 'dh2') {
         if (partDisabled(part)) part.working = false;                        // buildShip counts a part by `working`
         else if ('state' in entry || 'disabled' in entry) part.working = true;
     }
-    const { nominal, current, modifiers = [], facts, findings } = buildShip(rulesEntry.registry, actor.build, { index: rulesEntry.index, system });
+    const built = (ship) => buildShip(rulesEntry.registry, ship, { index: rulesEntry.index, system });
+    const now = shipNow(actor);
+    const { current, modifiers = [], facts, findings } = built(now);
+    const { nominal } = built({ ...now, damaged: actor.build.damaged });
     const linked = sourceParts(actor.build);
     for (const src of actor.build.modifierSources ?? []) {
         if (!isComponentSource(src) || linked.has(src)) continue;

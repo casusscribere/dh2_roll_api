@@ -182,7 +182,7 @@ test('POLICIES: DH2 and RT count degrees differently; unknown systems fall back 
 });
 
 // --- Phase 3: the /api/ship route (the roster's transport) and conditional contributions ---------------------------
-import { dispatch, _SHIP_RULES } from '../lib/api-router.mjs';
+import { dispatch, MAX_SHIP_ENTRIES, _SHIP_RULES } from '../lib/api-router.mjs';
 
 test('POST /api/ship: rules sent once, then by key; conditional effects listed but not counted', () => {
     const dsl = [RULES];
@@ -469,4 +469,26 @@ hull "Hidden" {
     assert.deepEqual(f.map((x) => x.message).sort(), ["Needs Wolf in Sheep's Clothing", 'Take the cruiser variant: Hold']);
     f = shipFindings(reg, { parts: parts.slice(0, 3).filter((p) => p.name !== 'Hold'), extras: [{ name: 'Wolf', ref: 'hist/wisc', kind: 'past_history' }] });
     assert.deepEqual(f, []);
+});
+
+test('the ship routes refuse a ship with too many parts or modifier sources', () => {
+    assert.equal(MAX_SHIP_ENTRIES, 500);
+    const many = (n) => Array.from({ length: n }, (_, i) => ({ name: `Part ${i}`, refs: [] }));
+    const { dslKey } = dispatch('POST', '/api/ship', { dsl: [RULES] }).body;
+    for (const field of ['parts', 'modifierSources']) {
+        for (const [path, more] of [['/api/ship', {}], ['/api/ship/action', { action: 'Extended Repairs' }]]) {
+            const send = (n) => dispatch('POST', path, { dslKey, ship: { [field]: many(n) }, ...more });
+            const refused = send(MAX_SHIP_ENTRIES + 1);
+            assert.equal(refused.status, 400);
+            assert.match(refused.body.error, new RegExp(`${field}.*501.*500`));
+            assert.doesNotMatch(String(send(MAX_SHIP_ENTRIES).body.error ?? ''), /500/);
+        }
+    }
+});
+
+test('a modifier item names the part it comes from, when that part has a uid', () => {
+    const src = { name: 'Component: Gunnery deck', refs: ['gun'], kind: 'component', fromComponent: true };
+    const uids = (part) => shipModifiers(reg2(), { parts: [part], modifierSources: [src] }).modifiers.flatMap((m) => m.parsed).map((p) => p.uid);
+    assert.deepEqual(uids({ uid: 'g1', name: 'Gunnery deck' }), ['g1', 'g1']);
+    assert.deepEqual(uids({ name: 'Gunnery deck' }), [undefined, undefined]);
 });

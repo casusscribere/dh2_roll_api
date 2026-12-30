@@ -146,7 +146,16 @@ function shipRules(body) {
     if (!hit) throw new Error('unknown dslKey: send the rules again as dsl: [texts]');
     return [String(body.dslKey), hit];
 }
+/** The most parts, and the most modifier sources, a ship sent to a ship route may have. */
+export const MAX_SHIP_ENTRIES = 500;
+function checkShipSize(ship) {
+    for (const field of ['parts', 'modifierSources']) {
+        const n = ship?.[field]?.length;
+        if (n > MAX_SHIP_ENTRIES) throw new Error(`ship.${field} has ${n} entries (at most ${MAX_SHIP_ENTRIES})`);
+    }
+}
 function shipRoute(body) {
+    checkShipSize(body.ship);
     const [dslKey, { registry, index }] = shipRules(body);
     if (!body.ship || typeof body.ship !== 'object') {                            // rules loaded, nothing to build
         const registers = SHIP_RULES.get(dslKey)?.registers;
@@ -162,6 +171,7 @@ const POST = {
     // A ship action (R5, 2026-12-22): { dsl|dslKey, ship, action: "Extended Repairs", inputs: {…} } -> the RT
     // procedure's result, with the ship's `declare action_modifier` bonuses for that action.
     '/api/ship/action': (body) => {
+        checkShipSize(body.ship);
         const [dslKey, { registry, index }] = shipRules(body);
         const system = body.system ?? 'rt1';
         const proc = policyFor(system).ship?.actions?.[String(body.action ?? '')];

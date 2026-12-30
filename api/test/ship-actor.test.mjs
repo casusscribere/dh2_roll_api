@@ -301,3 +301,84 @@ test('playState gathers what a stored condition may ask', () => {
     assert.deepEqual(playState(doc, 'a'), { ...shared, distance: null, arc: null });
     assert.deepEqual(playState(doc, 'a', 'c'), { ...shared, distance: null, arc: null });
 });
+
+// ---- the ship as it now stands: what is damaged, which switches are set ----
+const SCREEN = 'undamaged("void screen")';
+const screenDown = (run) => applyEffect(run, 'a', becomes(NAMED('Invented Shield'), 'damaged'));
+const screenUp = (run) => applyEffect(run, 'a', becomes(NAMED('Invented Shield'), 'intact'));
+
+test('undamaged() in a ship_build rule sees damage taken in play, in the current line only', () => {
+    for (const at of [`ship "Clear" { on ship_build.DERIVED when ${SCREEN} then set speed += 3 }`,
+        `component "Clear" { meta { ref "inv:plate" } on ship_build.COMPONENTS when ${SCREEN} then set speed += 3 }`]) {
+        const run = start({ extra: at });
+        const speeds = () => [ship(run).derived.nominal.speed, ship(run).derived.current.speed];
+        assert.deepEqual(speeds(), [10, 10]);
+        screenDown(run);
+        assert.deepEqual(speeds(), [10, 7]);
+        screenUp(run);
+        assert.deepEqual(speeds(), [10, 10]);
+    }
+});
+
+test('undamaged() in an event rule sees damage taken in play', () => {
+    const run = start({ extra: `ship "Calm" { on ship_change.BEFORE when change.is("morale") and ${SCREEN} then reduce change by 2 }` });
+    const lost = () => applyEffect(run, 'a', loseMorale).amount;
+    assert.equal(lost(), 3);
+    screenDown(run);
+    assert.equal(lost(), 5);
+    screenUp(run);
+    assert.equal(lost(), 3);
+});
+
+test('a stored condition on a component is active as long as that component is undamaged', () => {
+    const extra = `ship "Calm" { meta { ref "inv:calm" } on ship_build.MODIFIERS when ${SCREEN} then modify loss("morale") -1 }`;
+    const run = start({ extra, ship: { ...build(), modifierSources: [{ name: 'Calm', refs: ['inv:calm'], kind: 'other' }] } });
+    const active = () => ship(run).derived.modifiers[0].parsed[0].active;
+    assert.equal(active(), true);
+    screenDown(run);
+    assert.equal(active(), false);
+    screenUp(run);
+    assert.equal(active(), true);
+});
+
+test('damage the caller lists stands in both lines and does not pile up', () => {
+    const given = { ...build(), damaged: ['Bridge'] };
+    const run = start({ ship: given, extra: 'ship "Helm" { on ship_build.DERIVED when undamaged("bridge") then set speed += 3 }' });
+    screenDown(run);
+    assert.deepEqual([ship(run).derived.nominal.speed, ship(run).derived.current.speed], [7, 7]);
+    assert.deepEqual(playState(run.encounter, 'a').damaged, ['bridge', 'void screen', 'invented shield']);
+    screenUp(run);
+    assert.deepEqual(playState(run.encounter, 'a').damaged, ['bridge']);
+    assert.deepEqual([ship(run).build.damaged, given.damaged], [['Bridge'], ['Bridge']]);
+});
+
+test('a toggle set in play goes over the one the ship was built with', () => {
+    const extra = 'register toggle { "drill" }\nship "Burn" { on ship_build.DERIVED when toggle("Hard burn", false) then set speed += 2 }\n'
+        + 'ship "Drill" { on ship_build.MODIFIERS when toggle("drill") then modify loss("morale") -1 }\n'
+        + 'ship "Vent" { on ship_change.BEFORE when change.is("population") and toggle("Hard burn", false) then cancel change }';
+    const entry = entryFor(extra);
+    const actor = newShipActor({ ...build(), toggles: { drill: true }, modifierSources: [{ name: 'Orders', refs: [], kind: 'other' }] }, entry, { name: 'X', system: 'rt2' });
+    assert.deepEqual([actor.derived.current.speed, actor.derived.modifiers[0].parsed[0].active], [7, true]);
+    assert.equal(playState({ actors: { a: actor } }, 'a').toggles.drill, true);
+    actor.toggles = { drill: false, 'Hard burn': true };
+    deriveActor(actor, entry, 'rt2');
+    assert.deepEqual([actor.derived.current.speed, actor.derived.nominal.speed, actor.derived.modifiers[0].parsed[0].active], [9, 9, false]);
+    assert.deepEqual(actor.build.toggles, { drill: true });
+
+    const encounter = { actors: { a: actor } };
+    const run = createRun({ encounter, rules: actorRules(entry, encounter), system: 'rt2' });
+    assert.equal(applyEffect(run, 'a', loseMorale).amount, 5);
+    assert.equal(applyEffect(run, 'a', { kind: 'lose', pool: 'population', amount: 1 }).cancelled, true);
+});
+
+test('a part given only as not working is disabled, and enabling it is a change', () => {
+    const given = build();
+    given.parts[1].working = false;
+    const run = start({ ship: given, extra: 'ship "Relief" { on ship_change.AFTER when change.flag == "disabled" and not change.gained then lose population 1 }' });
+    assert.equal(ship(run).build.parts[1].disabled, true);
+    assert.equal(ship(run).derived.current.shields, 0);
+    const e = applyEffect(run, 'a', flag(NAMED('Invented Shield'), 'disabled', false));
+    assert.deepEqual([e.from, e.to, e.rules], [true, false, ['test.actor/relief']]);
+    assert.equal(ship(run).derived.current.shields, 1);
+    assert.equal(run.events.length, 2);
+});

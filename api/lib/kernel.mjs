@@ -47,18 +47,34 @@ function depthUnder(run, parent) {
 }
 
 /**
+ * The build of an actor as it now stands, for whatever reads a ship (null for an actor with none). The build itself is not changed.
+ *   damaged: the types and the names of the damaged and destroyed parts, lower case, after what the build lists itself
+ *   toggles: the build's switches, under those set in play
+ */
+export function shipNow(actor) {
+    const { build } = actor;
+    if (!build) return null;
+    const broken = (build.parts ?? []).filter((p) => ['damaged', 'destroyed'].includes(partState(p)));
+    const damaged = [...(build.damaged ?? []), ...broken.flatMap((p) => [p.type ?? p.role, p.name])];
+    return {
+        ...build, toggles: { ...build.toggles, ...actor.toggles },
+        damaged: [...new Set(damaged.filter(Boolean).map((x) => String(x).trim().toLowerCase()))],
+    };
+}
+
+/**
  * The state of play the stored conditions of an actor's typed modifiers are read against (selectModifiers, evalCondition).
- * `damaged` lists the types and the names of the damaged and destroyed parts, lower case; it is left out for an actor with no
- * build, so that a question about its parts stays undecided. `distance` and `arc` come from the declared relation of the
+ * `damaged` and `toggles` are those of `shipNow`; `damaged` is left out for an actor with no build, so that a question about
+ * its parts stays undecided. `distance` and `arc` come from the declared relation of the
  * actor to `otherKey`, null when there is none.
  */
 export function playState(encounter, actorKey, otherKey = null) {
     const actor = encounter.actors[actorKey];
     const relation = own(encounter.relations, `${actorKey}>${otherKey}`);
-    const broken = actor.build?.parts?.filter((p) => ['damaged', 'destroyed'].includes(partState(p)));
+    const ship = shipNow(actor);
     return {
-        aboard: true, circumstances: encounter.environment?.circumstances ?? [], toggles: actor.toggles ?? {},
-        ...(broken ? { damaged: broken.flatMap((p) => [p.type ?? p.role, p.name]).filter(Boolean).map((x) => String(x).trim().toLowerCase()) } : {}),
+        aboard: true, circumstances: encounter.environment?.circumstances ?? [], toggles: ship?.toggles ?? actor.toggles ?? {},
+        ...(ship ? { damaged: ship.damaged } : {}),
         distance: relation?.range ?? null, arc: relation?.arc ?? null,
         statuses: actor.statuses, pools: actor.pools, counters: actor.counters,
     };
@@ -93,12 +109,13 @@ function intercept(change, standing) {
  */
 function runRules(run, checkpoint, actorKey, change, { source, chain, replaced, afterEach = () => {} }) {
     const actor = run.encounter.actors[actorKey];
+    const sourceActor = own(run.encounter.actors, source);
     const fired = [], raised = [];
     let replacedBy = null;
     const ctx = new RollContext({
         kernel: true, raised: [], effects: [], findings: run.findings, log: run.log, rng: run.rng, system: run.system,
         actor, statuses: actor.statuses, change,
-        ship: actor.build ?? null, sourceShip: own(run.encounter.actors, source)?.build ?? null,     // the `ship` and `source` scopes
+        ship: shipNow(actor), sourceShip: sourceActor ? shipNow(sourceActor) : null,     // the `ship` and `source` scopes
     });
     // Could a skipped rule have fired? Asked on copies whose dice all roll lowest, then highest, so the run's own dice
     // are not used up.

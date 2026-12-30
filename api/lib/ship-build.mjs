@@ -174,13 +174,19 @@ export const isComponentSource = (src) => !!(src.uid || src.fromComponent || src
  */
 export function sourceParts(ship) {
     const plain = (name) => String(name ?? '').replace(/^component:/i, '').trim().toLowerCase();
-    const out = new Map(), nth = new Map();
+    const byUid = new Map(), byName = new Map(), out = new Map(), nth = new Map();
+    for (const p of ship.parts ?? []) {
+        if (p.uid && !byUid.has(p.uid)) byUid.set(p.uid, p);
+        if (p.isHull) continue;
+        const name = plain(p.name);
+        if (!byName.has(name)) byName.set(name, []);
+        byName.get(name).push(p);
+    }
     for (const src of (ship.modifierSources ?? []).filter(isComponentSource)) {
         const key = JSON.stringify([plain(src.name), src.refs ?? [], src.text ?? null]);     // one part may bring several sources
         const n = nth.get(key) ?? 0;
         nth.set(key, n + 1);
-        const part = src.uid ? (ship.parts ?? []).find((p) => p.uid === src.uid)
-            : (ship.parts ?? []).filter((p) => !p.isHull && plain(p.name) === plain(src.name))[n];
+        const part = src.uid ? byUid.get(src.uid) : byName.get(plain(src.name))?.[n];
         if (part) out.set(src, part);
     }
     return out;
