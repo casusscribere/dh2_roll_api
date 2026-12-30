@@ -33,7 +33,7 @@ import { loadProseOverlay } from './prose.mjs';
 import {
     listAvailableAdvances, applyAdvance, applyGrant, applyDivination, applyOrigin, replayPurchases, validateBuild, validateCreation, xpSummary,
 } from './advancement.mjs';
-import { compile, compileRegisters } from './dsl/compiler.mjs';
+import { compile, compileActions, compileRegisters, compileTables } from './dsl/compiler.mjs';
 import { Registry } from './pipeline.mjs';
 import { buildShip, indexShipRules, shipFacts } from './ship-build.mjs';
 import { policyFor } from './policies.mjs';
@@ -111,7 +111,8 @@ const GET = {
 // --- /api/ship: an RT voidship through the ship_build pipeline -------------------------------------------------
 // The caller brings the rules (DSL packages: book, campaign, …). They are compiled once and kept by content, so later
 // calls send only the key the first one returned (`dslKey`). Ships are data; nothing here knows a voidship rule.
-// dslKey -> { text, registry, index }; the last few rule sets. FNV-1a is fast but not collision-resistant (and the
+// dslKey -> { text, registry, index, registers, actions }; the last few rule sets. The registry holds the set's effects
+// and roll_tables, `actions` its action declarations. FNV-1a is fast but not collision-resistant (and the
 // neutral bundle has no crypto), so an entry is reused only when its rule text matches exactly, and every new rule
 // set gets a key no other entry has: a crafted colliding rule set can never be served, or replace, someone else's.
 const SHIP_RULES = new Map();
@@ -135,7 +136,8 @@ function shipRules(body) {
         const reps = effects.flatMap((e) => (Array.isArray(e.replaces) ? e.replaces : e.replaces ? [e.replaces] : []).map((id) => [id, e.ref ?? null]));
         const gone = (e) => reps.some(([id, ref]) => (id === e.qualifiedId || id === e.ruleId) && (ref === null || ref === e.ref));
         registry.addAll(effects.filter((e) => !gone(e)));
-        SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry), registers: registers.toJSON() });
+        registry.addTables(programs.flatMap(compileTables));      // a later file's table replaces an earlier one of the same name
+        SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry), registers: registers.toJSON(), actions: programs.flatMap(compileActions) });
         while (SHIP_RULES.size > 4) SHIP_RULES.delete(SHIP_RULES.keys().next().value);
         return [key, SHIP_RULES.get(key)];
     }

@@ -57,6 +57,7 @@ Open http://localhost:3210 for the UI. It has six pages: **Home** (navigation + 
 | POST | `/api/resolve` | `{attacker, defender, options:{autoResolveTests}, customRules?, disabledRules?}` | full engagement: attack → Evasion/Field reaction → soak → apply → on-hit target effects |
 | POST | `/api/engage` | `{phase:'attack'|'damage'|'evasion'|'onhit', attacker, defender, options, state, …}` | resolve ONE engagement phase (the stepped UI). The client holds `state` and posts it back; re-posting a phase rerolls just it (a Fate Point reroll). Composes to `/api/resolve`. |
 | POST | `/api/ship` | `{dsl?:["<dsl>", …] \| dslKey?, ship, system?:"rt1", conditional?}` | an RT voidship through the `ship_build` pipeline: `{dslKey, base, nominal, current, contributions, modifiers, tally, powerAdjustments, totals, findings}`. The caller brings the rules (compiled once, cached by content; later calls pass the returned `dslKey`). `conditional` lists situational effects as uncounted contributions. Used by the voidship roster (`tools/voidship_roster/ship_engine.mjs`) |
+| POST | `/api/ship/action` | `{dsl?:["<dsl>", …] \| dslKey?, ship, action, inputs?, system?:"rt1"}` | one ship action's procedure (`POLICIES.<system>.ship.actions`, e.g. `"Extended Repairs"`) with the ship's `declare action_modifier` bonuses for it: `{dslKey, …result}`; 400 when the system has no procedure for that action. Rules are sent or keyed as for `/api/ship` |
 
 ### POST /api/attack
 

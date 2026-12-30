@@ -241,6 +241,15 @@ test('POST /api/ship: a rule set whose hash collides with another is never serve
     _SHIP_RULES.clear();
 });
 
+test('POST /api/ship: the rule set\'s roll_tables and actions are loaded with its effects', () => {
+    const dsl = ['roll_table "Invented Mishaps" { die 1d5 1-5: "Nothing" }', 'action "Invented Drill" { type Free }'];
+    const r = dispatch('POST', '/api/ship', { dsl });
+    assert.equal(r.status, 200);
+    const entry = _SHIP_RULES.get(r.body.dslKey);
+    assert.equal(entry.registry.table('invented mishaps')?.rows.length, 1);
+    assert.equal(entry.actions?.[0]?.name, 'Invented Drill');
+});
+
 // --- GM voidship keyword review (2026-12-21): modifier clauses, Morale damage, component states, origin tags ---
 import { moraleDamage, isSituational } from '../lib/ship-build.mjs';
 

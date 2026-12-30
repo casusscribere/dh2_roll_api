@@ -308,6 +308,14 @@ test('every GET route of the router is served over Express', async () => {
     }
 });
 
+// --- body size: a whole rule set travels in one request ----------------------
+test('POST /api/ship accepts a ~150 KB rule set (no 413)', async () => {
+    const rule = 'roll_table "Invented Mishaps" { die 1d5 1-5: "Nothing" }';
+    const res = await postJson('/api/ship', { dsl: [`${rule}\n${' '.repeat(150 * 1024)}`] });
+    assert.equal(res.status, 200);
+    assert.ok((await res.json()).dslKey);
+});
+
 // --- /api/chargen/* over HTTP (the Builder page's transport) -----------------
 test('GET /api/chargen/pack and POST /api/chargen/{advances,advance,validate,origin} are served over Express', async () => {
     const res = await fetch(`${base}/api/chargen/pack`);

@@ -16,7 +16,7 @@ import { weaponsJson as weaponData } from './lib/rules/sources.mjs';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));          // /api/ship carries whole rule sets (the default is 100 KB)
 // Serve the front-end (UI) from the sibling ui/ directory.
 app.use(express.static(join(__dirname, '..', 'ui')));
 
