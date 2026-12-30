@@ -326,7 +326,8 @@ Other pipelines use qualified ids:
 
 - **`ship_change.BEFORE`**, **`ship_change.AFTER`** — one change to a ship in play: a pool lost or restored, a
   component's state or flag, a status. A BEFORE rule may intercept it (`cancel change`, `reduce change by n [min n]`,
-  `set change = n`, `replace change with …`); an AFTER rule raises further effects.
+  `set change = n`, `replace change with …`); an AFTER rule raises further effects. Within one `then` list, `set change`
+  acts before every `reduce change`, whatever order they are written in; to reduce first, use two rules with priorities.
   Scope `change`: `change.kind`, `change.pool`, `change.amount`, `change.cause`, `change.to` (the component's new
   state, or the status's name), `change.flag`, and `change.is("lose" | "restore" | "component" | "status" | <pool>)`.
   Scope `source`: the other ship, with every `ship` fact (`source.faction`). Scope `relation`: `relation.range` (void

@@ -4,10 +4,11 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { applyEffect, createRun, MAX_CHAIN_DEPTH } from '../lib/kernel.mjs';
+import { applyEffect, createRun, MAX_CHAIN_DEPTH, MAX_RUN_EVENTS } from '../lib/kernel.mjs';
 import { compile } from '../lib/dsl/compiler.mjs';
 import { Registry } from '../lib/pipeline.mjs';
 import { shipModifiers } from '../lib/ship-build.mjs';
+import { rollScript } from '../lib/dice.mjs';
 import { riggedDice, d100 } from './helpers.mjs';
 
 const before = (name, then, when = '') => `ship "${name}" { on ship_change.BEFORE ${when ? `when ${when} ` : ''}then ${then} }\n`;
@@ -225,4 +226,78 @@ test('the input encounter is not mutated', () => {
     applyEffect(run, 'a', lose('integrity', 3));
     assert.deepEqual(doc, copy);
     assert.deepEqual([cur(run, 'integrity'), cur(run, 'morale')], [37, 99]);
+});
+
+test('a loop through BEFORE rules stops with one finding', () => {
+    const A = before('A', 'lose population 1', 'change.is("morale")');
+    for (const B of [before, after].map((at) => at('B', 'lose morale 1', 'change.is("population")'))) {
+        const run = start(A + B);
+        applyEffect(run, 'a', lose('morale', 1));
+        assert.deepEqual(trail(run), [['e1', 'morale', 1, null], ['e2', 'population', 1, 'e1'], ['e3', 'morale', 1, 'e2']]);
+        assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: ['a', 'b', 'a'] }]);
+    }
+    const alone = start(before('Dread', 'lose morale 1', 'change.is("morale")'));   // skipped on its own change: silent
+    applyEffect(alone, 'a', lose('morale', 1));
+    assert.equal(alone.events.length, 2);
+    assert.deepEqual(alone.findings, []);
+});
+
+test('a loop of replacements ends in silence', () => {
+    const run = start(before('A', 'replace change with lose population 1', 'change.is("morale")')
+        + before('B', 'replace change with lose morale 1', 'change.is("population")'));
+    applyEffect(run, 'a', lose('morale', 4));
+    assert.deepEqual(run.events.map((e) => [e.pool, e.amount, e.cancelled]), [['morale', 0, true], ['population', 0, true], ['morale', 1, false]]);
+    assert.deepEqual(run.findings, []);
+});
+
+test('a loop is reported when the guarded rule needs a high roll', () => {
+    const run = start(after('A', 'lose population 1', 'change.is("morale") and not chance(50)') + after('B', 'lose morale 1', 'change.is("population")'),
+        { dice: [d100(90)] });
+    applyEffect(run, 'a', lose('morale', 1));
+    assert.equal(run.events.length, 3);
+    assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: ['a', 'b', 'a'] }]);
+});
+
+test('a die-valued modifier is rolled into the loss, under its own label', () => {
+    const loss = (modifier, face, amount) => {
+        const run = start(`ship "Odds" { on ship_build.MODIFIERS then modify loss("morale") ${modifier} }`);
+        run.rng = rollScript({ 'modifier:morale': face });
+        const e = applyEffect(run, 'a', lose('morale', amount));
+        assert.deepEqual(run.rng.trace.map((t) => [t.sides, t.label, t.value]), [[5, 'modifier:morale', face]]);
+        return e.amount;
+    };
+    assert.equal(loss('-1d5', 3, 4), 1);
+    assert.equal(loss('-1d5 min 2', 5, 4), 2);                                   // the same formula, minimum included
+    assert.equal(loss('+1d5+1', 3, 4), 8);
+    assert.equal(loss('-1d5+1', 3, 4), 2);                                       // -3 + 1
+});
+
+test('a modifier whose condition the state does not answer is listed, not counted', () => {
+    const run = start('ship "Crewed" { on ship_build.MODIFIERS when undamaged("chapel") then modify loss("morale") -2 }');
+    const e = applyEffect(run, 'a', lose('morale', 4));
+    assert.equal(e.amount, 4);
+    assert.equal(e.undecided.length, 1);
+    assert.deepEqual([e.undecided[0].delta, e.undecided[0].typed.when.undamaged], [-2, 'chapel']);
+    assert.deepEqual(run.undecided, e.undecided);
+    assert.equal('undecided' in applyEffect(run, 'a', lose('population', 4)), false);
+    assert.equal(run.undecided.length, 1);
+});
+
+test('a run stops at its event limit, with one finding', () => {
+    assert.equal(MAX_RUN_EVENTS, 200);
+    const run = start(Array.from({ length: 6 }, (_, i) => after(`Fan ${i}`, 'lose morale 1; lose population 1')).join(''),
+        { pools: { morale: { cur: 5000, max: 5000 }, population: { cur: 5000, max: 5000 } } });
+    applyEffect(run, 'a', lose('integrity', 1));
+    assert.equal(run.events.length, 200);
+    assert.equal(applyEffect(run, 'a', lose('integrity', 1)), null);
+    assert.equal(cur(run, 'integrity'), 39);
+    assert.deepEqual(run.findings.filter((f) => f.kind === 'event_limit'), [{ kind: 'event_limit', limit: 200 }]);
+});
+
+test('a change reduced to nothing runs no AFTER rule', () => {
+    const run = start(before('Brace', 'reduce change by 5') + after('Echo', 'lose population 1'));
+    const e = applyEffect(run, 'a', lose('morale', 4));
+    assert.deepEqual([e.amount, e.cancelled, e.rules], [0, false, ['brace']]);
+    assert.deepEqual(run.events, [e]);
+    assert.equal(cur(run, 'population'), 100);
 });
