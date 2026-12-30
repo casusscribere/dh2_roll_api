@@ -280,12 +280,12 @@ function readToggle(c, label, dflt) {
 // --- voidship component states and ship conditions (GM rulings V13, V39, V40; 2026-12-21) ---
 export const COMPONENT_STATES = ['intact', 'unpowered', 'damaged', 'destroyed'];
 /** The part's rung on the RT Core ladder (p.222); the legacy `working: false` with no state reads as damaged. */
-function partState(p) {
+export function partState(p) {
     const s = String(p?.state ?? '').toLowerCase();
     return COMPONENT_STATES.includes(s) ? s : 'intact';
 }
 /** Disabled: set directly, or automatically while unpowered, damaged or destroyed (V39). */
-function partDisabled(p) {
+export function partDisabled(p) {
     return !!p?.disabled || ['unpowered', 'damaged', 'destroyed'].includes(partState(p));
 }
 /** Whole-ship conditions: those set on the ship (Crippled, …) plus Fire Aboard while any part burns (V40). */

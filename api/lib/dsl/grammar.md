@@ -330,6 +330,10 @@ Other pipelines use qualified ids:
   acts before every `reduce change`, whatever order they are written in; to reduce first, use two rules with priorities.
   Scope `change`: `change.kind`, `change.pool`, `change.amount`, `change.cause`, `change.to` (the component's new
   state, or the status's name), `change.flag`, and `change.is("lose" | "restore" | "component" | "status" | <pool>)`.
+  Scope `component`, in a rule bound to a component (`meta { ref "…" }`): that component; the rule runs once for each
+  component of the ship that carries the ref and works (`meta { always }`: works or not).
+  A selector picks one component, never the hull: `random` rolls over the working ones, `named` and `of_type` take the first
+  whose whole name or type matches (case-blind), `this` is the component the rule is bound to. None: a finding, no change.
   Scope `source`: the other ship, with every `ship` fact (`source.faction`). Scope `relation`: `relation.range` (void
   units), `relation.arc`, `relation.facing`; each is null when it is not known. `relation.range <= 5` counts null as
   0 and is then true; `relation.range >= 1 and relation.range <= 5` is false.
