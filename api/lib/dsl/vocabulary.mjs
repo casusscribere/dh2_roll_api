@@ -17,6 +17,7 @@
 import { d } from '../dice.mjs';
 import { hasQuality, qualityLevel, normName } from '../rules/_util.mjs';
 import { actionType, isReaction, isAction, actionHasSubtype } from '../actions.mjs';
+import { LOSS_POOLS } from './typed-modifiers.mjs';
 
 const num = (x) => Number(x) || 0;
 
@@ -30,11 +31,12 @@ const hasNamed = (list, name) => (list ?? [])
 const findNamed = (list, name) => (list ?? [])
     .find((x) => normName(nameOf(x)).startsWith(normName(name)));
 
-export const SCOPE_NAMES = ['attacker', 'target', 'weapon', 'opposing_weapon', 'ship', 'component'];
+export const SCOPE_NAMES = ['attacker', 'target', 'weapon', 'opposing_weapon', 'ship', 'component', 'source', 'change', 'relation'];
 
 /**
  * Facts. `scopes.attacker` (when present) is also the UNSCOPED getter.
  * A fact with no attacker getter is reachable only through its scope (or an alias).
+ * `nullable` lists the scopes whose getter returns null when the context has no value.
  */
 export const FACT_DEFS = [
     // --- weapon / actor ------------------------------------------------------
@@ -78,8 +80,8 @@ export const FACT_DEFS = [
         attacker: (c) => actionType(c.action) } },
     { name: 'is_attack', type: 'bool', summary: 'The current action carries the "attack" subtype (the key designation, e.g. Standard Attack, Charge). Used by Defensive (-10 to attacks) and many others.', scopes: {
         attacker: (c) => actionHasSubtype(c.action, 'attack') } },
-    { name: 'range', type: 'string', summary: 'The range band, e.g. "Short Range", "Point Blank", "Melee".', scopes: {
-        attacker: (c) => c.rangeBand ?? '' } },
+    { name: 'range', type: 'string', nullable: ['relation'], summary: 'The range band, e.g. "Short Range", "Point Blank", "Melee". Scope relation: the distance to the other ship in void units, a number; null when it is not known.', scopes: {
+        attacker: (c) => c.rangeBand ?? '', relation: (c) => c.relation?.range ?? null } },
     { name: 'aim', type: 'number', summary: 'Aim bonus value applied (0 = none, 10 = half, 20 = full).', scopes: {
         attacker: (c) => c.aimValue ?? 0 } },
     { name: 'half_aim', type: 'bool', summary: 'Aiming as a Half Action (Aim dropdown = Half, or a "Half Aim" status). The aim bonus is +10.', scopes: {
@@ -193,7 +195,26 @@ export const FACT_DEFS = [
         component: (c) => String(c.part?.type ?? c.part?.role ?? '') } },
     { name: 'hull_class', type: 'string', summary: 'ship_build: the hull class ("transport", "raider", "frigate", "light_cruiser", "cruiser", …; "" if unknown). Scope: ship.', scopes: {
         ship: (c) => String(c.ship?.hull?.hullClass ?? '') } },
+    // --- a ship in play (ship_change.*, upkeep.ROUND_*): the change in hand and the other ship ---
+    { name: 'kind', type: 'string', summary: 'ship_change: what the change is: "lose", "restore", "component", "status", "clear_status" or "counter"; "" when there is none. Scope: change.', scopes: {
+        change: (c) => String(c.change?.kind ?? '') } },
+    { name: 'pool', type: 'string', summary: 'ship_change: the pool a loss or restore changes ("integrity", "population", "morale"); "" for other changes. Scope: change. (The function pool("…") reads a pool\'s value.)', scopes: {
+        change: (c) => String(c.change?.pool ?? '') } },
+    { name: 'amount', type: 'number', summary: 'ship_change: how much is lost or restored; at AFTER, what was applied. 0 for other changes. Scope: change.', scopes: {
+        change: (c) => num(c.change?.amount) } },
+    { name: 'cause', type: 'string', summary: 'ship_change: the cause a loss names (`lose morale 2 cause "fire"`); "" if none. Scope: change.', scopes: {
+        change: (c) => String(c.change?.cause ?? '') } },
+    { name: 'to', type: 'string', summary: 'ship_change: what the change leads to: the component\'s new state ("damaged"), or the name of the status; "" if neither. Scope: change.', scopes: {
+        change: (c) => String(c.change?.to ?? '') } },
+    { name: 'flag', type: 'string', summary: 'ship_change: the component flag that changes ("on_fire", "depressurised", "disabled"); "" if none. Scope: change.', scopes: {
+        change: (c) => String(c.change?.flag ?? '') } },
+    { name: 'arc', type: 'string', nullable: ['relation'], summary: 'The arc of this ship the other ship is in ("prow", "port", "starboard", "aft"); null when it is not known. Scope: relation.', scopes: {
+        relation: (c) => c.relation?.arc ?? null } },
+    { name: 'facing', type: 'string', nullable: ['relation'], summary: 'The side the other ship turns to this one ("prow", "port", "starboard", "aft"); null when it is not known. Scope: relation.', scopes: {
+        relation: (c) => c.relation?.facing ?? null } },
 ];
+// `source` is the other ship (the one an effect comes from): every `ship` fact, read from ctx.sourceShip.
+for (const { scopes } of FACT_DEFS) if (scopes.ship) scopes.source = (c) => scopes.ship({ ship: c.sourceShip });
 
 /** dsl 3: the legacy prefixed fact aliases (target_sb, target_armour,
  *  opposing_present, …) were REMOVED — use the scoped paths (target.sb, …).
@@ -223,6 +244,8 @@ export const FACT_ALIASES = {};
 const str = (name) => ({ name, kind: 'string', optional: false });
 const val = (name) => ({ name, kind: 'value', optional: false });
 const opt = (p) => ({ ...p, optional: true });
+/** A string from a fixed list (a literal is checked at load), exactly one of its names. */
+const one = (name, names) => ({ ...str(name), oneOf: names, single: true });
 
 const renderParams = (params) => {
     const req = params.filter((p) => !p.optional);
@@ -255,11 +278,11 @@ function readToggle(c, label, dflt) {
 
 /** Functions. Same shape: per-scope implementations, attacker = unscoped. */
 // --- voidship component states and ship conditions (GM rulings V13, V39, V40; 2026-12-21) ---
-const LADDER = ['intact', 'unpowered', 'damaged', 'destroyed'];
+export const COMPONENT_STATES = ['intact', 'unpowered', 'damaged', 'destroyed'];
 /** The part's rung on the RT Core ladder (p.222); the legacy `working: false` with no state reads as damaged. */
 function partState(p) {
     const s = String(p?.state ?? '').toLowerCase();
-    return LADDER.includes(s) ? s : 'intact';
+    return COMPONENT_STATES.includes(s) ? s : 'intact';
 }
 /** Disabled: set directly, or automatically while unpowered, damaged or destroyed (V39). */
 function partDisabled(p) {
@@ -271,6 +294,9 @@ function shipConditions(ship) {
     if (!out.includes('Fire Aboard') && (ship?.parts ?? []).some((p) => p.onFire)) out.push('Fire Aboard');
     return out;
 }
+/** Did the change in hand move this pool (before and after known) in a way `test` accepts? */
+const moved = (c, pool, test) => c.change?.pool === pool && typeof c.change.before === 'number' && typeof c.change.after === 'number'
+    && test(c.change.before, c.change.after);
 /** A part's flat Origin tags, lower-cased. */
 function partTags(p) {
     return (p?.originTags ?? p?.origin_tags ?? []).map((t) => String(t).toLowerCase());
@@ -409,6 +435,19 @@ const FUNCTION_DEFS_RAW = [
         attacker: (c, [cls]) => (c.part?.variants ?? []).some((v) => (Array.isArray(v) ? v : String(v).split(',')).map(classWord).includes(classWord(cls))) } },
     { name: 'hull_name_has', params: [str('Text')], returns: 'bool', summary: 'ship_build: the ship\'s hull name contains the text (case-blind) — "Valid hulls: Sword-class only".', scopes: {
         attacker: (c, [t]) => String(c.ship?.hull?.label ?? '').toLowerCase().includes(String(t).toLowerCase()) } },
+    // --- a ship in play: the ship actor (ctx.actor) and the change in hand ---
+    { name: 'pool', params: [one('Pool', LOSS_POOLS)], returns: 'number', summary: 'A ship in play: the current value of a pool: "integrity", "population" or "morale"; 0 when the ship has no such pool.', scopes: {
+        attacker: (c, [p]) => num(c.actor?.pools?.[p]?.cur) } },
+    { name: 'below', params: [one('Pool', LOSS_POOLS), val('n')], returns: 'bool', summary: 'A ship in play: the pool\'s current value is n or less, below("morale", 70). False when the ship has no such pool.', scopes: {
+        attacker: (c, [p, n]) => typeof c.actor?.pools?.[p]?.cur === 'number' && c.actor.pools[p].cur <= n } },
+    { name: 'crossed_below', params: [one('Pool', LOSS_POOLS), val('n')], returns: 'bool', summary: 'ship_change.AFTER: this change took the pool from above n to n or less: crossed_below("morale", 70) is true for 72 → 69 and for 71 → 70, false for 69 → 66.', scopes: {
+        attacker: (c, [p, n]) => moved(c, p, (before, after) => before > n && after <= n) } },
+    { name: 'crossed_above', params: [one('Pool', LOSS_POOLS), val('n')], returns: 'bool', summary: 'ship_change.AFTER: this change took the pool from n or less to above n, the reverse of crossed_below.', scopes: {
+        attacker: (c, [p, n]) => moved(c, p, (before, after) => before <= n && after > n) } },
+    { name: 'counter', params: [str('Name')], returns: 'number', summary: 'A ship in play: the value of one of its counters (`set counter "name" += 1`); 0 when it was never set.', scopes: {
+        attacker: (c, [n]) => num(c.actor?.counters?.[n]) } },
+    { name: 'is', params: [one('Kind', ['lose', 'restore', 'component', 'status', ...LOSS_POOLS])], returns: 'bool', summary: 'ship_change: the change is of this kind ("lose", "restore", "component", "status") or changes this pool ("integrity", "population", "morale"): change.is("lose") and change.is("morale"). "status" is a status gained; one cleared has change.kind "clear_status". Scope: change.', scopes: {
+        change: (c, [k]) => c.change?.kind === k || c.change?.pool === k } },
 ];
 
 /** The function table, with `signature` rendered from `params` — the docs and
@@ -647,4 +686,8 @@ export const FUNCTION_DOCS = [
 /** Scoped-only bases (no unscoped form) — documented under "scopes" in the reference. */
 export const SCOPED_ONLY_DOCS = FACT_DEFS.filter((d) => !d.scopes.attacker).map((d) => ({
     name: d.name, type: d.type, summary: d.summary, scopes: Object.keys(d.scopes),
+}));
+/** Scoped-only functions, in the same shape (the name is the call's signature). */
+export const SCOPED_ONLY_FUNCTION_DOCS = FUNCTION_DEFS.filter((d) => !d.scopes.attacker).map((d) => ({
+    name: d.signature, type: d.returns, summary: d.summary, scopes: Object.keys(d.scopes),
 }));

@@ -289,7 +289,7 @@ test('parser: `meta` captures page/ref/source and rejects junk clauses', () => {
         message: /^Expected a page number after page$/, line: 2, col: 15,
     });
     throwsDsl(() => parse('quality "X" {\n  meta { author "me" }\n  on MODIFIERS then flag no_parry\n}'), {
-        message: /^Unexpected clause in meta body \(expected 'page', 'ref', 'source' or 'phase'\)$/, line: 2, col: 10,
+        message: /^Unexpected clause in meta body \(expected 'page', 'ref', 'source', 'phase' or 'always'\)$/, line: 2, col: 10,
     });
     throwsDsl(() => parse('quality "X" {\n  meta { page 1\n'), {
         message: /^Unterminated meta \(expected '}'\)$/, line: 3, col: 1,
@@ -751,7 +751,7 @@ test('interpreter: collectNames walks the whole tree and ignores non-nodes', () 
 
 test('compiler: an unknown SCOPE is rejected with the legal scope list', () => {
     throwsDsl(() => compile('quality "Bad Scope" {\n  on MODIFIERS\n  when wielder.tb > 3\n  then flag no_parry\n}'), {
-        message: /^Unknown scope 'wielder' in rule "Bad Scope" \(scopes: attacker, target, weapon, opposing_weapon, ship, component\)$/,
+        message: /^Unknown scope 'wielder' in rule "Bad Scope" \(scopes: attacker, target, weapon, opposing_weapon, ship, component, source, change, relation\)$/,
         line: 1, col: 1,
     });
     throwsDsl(() => compile('quality "Bad Scope" { on MODIFIERS when wielder.has_trait("X") then flag no_parry }'), {
@@ -1061,6 +1061,7 @@ test('vocabulary: EVERY scoped fact getter returns its declared type in every co
             assert.equal(SCOPED_FACTS[scope][def.name], get, `${scope}.${def.name} must be the derived getter`);
             for (const [label, ctx] of Object.entries(CONTEXTS)) {
                 const v = get(ctx);
+                if (def.nullable?.includes(scope)) { assert.equal(v, null, `${scope}.${def.name} is null without a value`); continue; }
                 assert.equal(typeof v, TYPEOF[def.type],
                     `${scope}.${def.name} returned ${typeof v} (${v}) for the "${label}" context; declared ${def.type}`);
                 calls++;
@@ -1276,7 +1277,7 @@ test('vocabulary: the derived doc lists mirror the definitions exactly', () => {
     assert.deepEqual(FLAG_DOCS.map((f) => f.name), Object.keys(FLAG_DEFS));
     assert.deepEqual(FACT_DOCS.map((d) => d.name), FACT_DEFS.filter((d) => d.scopes.attacker).map((d) => d.name));
     assert.deepEqual(FUNCTION_DOCS.map((d) => d.name), FUNCTION_DEFS.filter((d) => d.scopes.attacker).map((d) => d.name));
-    assert.deepEqual(SCOPED_ONLY_DOCS.map((d) => d.name).sort(), ['armour', 'capacity_printed', 'category', 'depressurised', 'disabled', 'faction', 'fire_aboard', 'first_only', 'has_capacity', 'has_hull', 'has_variable', 'house_rules', 'hull_class', 'hull_name', 'hull_record', 'in_weapon_slot', 'is_hull', 'on_fire', 'present', 'simplified_rules', 'state', 'template', 'type', 'unnatural_toughness', 'variable', 'variant', 'working']);
+    assert.deepEqual(SCOPED_ONLY_DOCS.map((d) => d.name).sort(), ['amount', 'arc', 'armour', 'capacity_printed', 'category', 'cause', 'depressurised', 'disabled', 'facing', 'faction', 'fire_aboard', 'first_only', 'flag', 'has_capacity', 'has_hull', 'has_variable', 'house_rules', 'hull_class', 'hull_name', 'hull_record', 'in_weapon_slot', 'is_hull', 'kind', 'on_fire', 'pool', 'present', 'simplified_rules', 'state', 'template', 'to', 'type', 'unnatural_toughness', 'variable', 'variant', 'working']);
     for (const d of SCOPED_ONLY_DOCS) {
         assert.ok(!d.scopes.includes('attacker'), `${d.name} is listed as scope-only but has an attacker getter`);
     }

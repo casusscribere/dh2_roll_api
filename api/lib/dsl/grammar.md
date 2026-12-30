@@ -60,7 +60,7 @@ clause      = "on" IDENT [ "." IDENT ]            (* pipeline.checkpoint; requir
                                                       is normalised away); other pipelines
                                                       are qualified: `on test.MODIFIERS` *)
             | "priority" INT                       (* ordering; optional *)
-            | "meta" "{" { "page" INT | "ref" STRING | "source" STRING | "phase" PHASE } "}"
+            | "meta" "{" { "page" INT | "ref" STRING | "source" STRING | "phase" PHASE | "always" } "}"
                                                    (* rule provenance: book page, free-text
                                                       cross-reference, per-rule source-book
                                                       override (else the package's); phase
@@ -68,7 +68,10 @@ clause      = "on" IDENT [ "." IDENT ]            (* pipeline.checkpoint; requir
                                                       consumer registers only what it needs.
                                                       Compiled effects carry `phases` (null =
                                                       untagged); effectsForPhase() filters.
-                                                      PHASE = "BUILD" | "DERIVE" | "PLAY" *)
+                                                      PHASE = "BUILD" | "DERIVE" | "PLAY".
+                                                      always: a rule bound to a component runs
+                                                      in play even while the component does not
+                                                      work (compiled as `always: true`) *)
             | "replaces" STRING                    (* layered override (Phase 3): drop the named
                                                       rule's effects entirely when this rule's
                                                       layer is active. Takes a qualifiedId
@@ -166,7 +169,28 @@ action      = "add" "modifier" STRING "=" expr
                   [ "=>" ( "roll_on" STRING | "apply_status" STRING { "value" expr | "duration" expr | "location" expr } ) ]
                   [ "on_pass" action_list ]         (* what a PASSED test does; see below *)
             | "apply_status" STRING { "value" expr | "duration" expr | "location" expr } [ "," STRING ]
-            | "clear_status" STRING ;               (* the actor loses the named condition (upkeep.*) *)
+            | "clear_status" STRING                 (* the actor loses the named condition (upkeep.*) *)
+            | effect | intercept ;
+
+(* --- a ship in play --- *)
+effect      = "lose" pool expr [ "cause" STRING ]
+            | "restore" pool expr
+            | "component" selector ( "becomes" state | ( "gains" | "loses" ) part_flag )
+            | "set" "counter" STRING ( "=" | "+=" ) expr ;
+pool        = "integrity" | "population" | "morale" ;
+selector    = "chosen" | "this" | "struck" | "random" [ STRING ]
+            | "named" "(" STRING ")" | "of_type" "(" STRING ")" ;
+state       = "intact" | "unpowered" | "damaged" | "destroyed" ;
+part_flag   = "on_fire" | "depressurised" | "disabled" ;
+intercept   = "cancel" "change"
+            | "reduce" "change" "by" expr [ "min" expr ]
+            | "set" "change" "=" expr
+            | "replace" "change" "with" ( effect | <apply_status> | <clear_status> | <roll_on> | <require_test> ) ;
+            (* An effect raises one record, which the ship kernel applies; the attack,
+               test and power flows do not read it. A wrong pool, state, flag or
+               selector is a load-time error. An intercept acts on the change in hand:
+               it is legal only in a rule `on ship_change.BEFORE`, in the rule's own
+               `then` list (not in an on_pass list), and a load-time error elsewhere. *)
 
 declaration = "test" <require_test body> | "status" <apply_status body>
             | "table_roll" <roll_on body> | "armour_damage" expr
@@ -218,6 +242,8 @@ factor      = "(" expr ")" | value ;
 Other pipelines use qualified ids:
 - **`test.MODIFIERS`**, **`test.POST_ROLL`** (Phase 3) — the generic
   characteristic/skill-test pipeline behind `/api/test`; gate rules on `test_name`.
+- **`upkeep.ROUND_START`** — the start of a round for ships in play; the encounter tick below has no such
+  phase.
 - **`upkeep.TURN_START`**, **`upkeep.TURN_END`**, **`upkeep.ROUND_END`**
   (Phase 4) — per-actor ticks against the EncounterState (`/api/encounter/tick`).
   Rules read the actor's conditions and `declare damage …` / `require_test … =>
@@ -257,7 +283,8 @@ Other pipelines use qualified ids:
   `stat("…")`, `test("Skill"[, "Spec"])`, `action("id")`, `attack("bs"[, "Weapon type"])`, `achievement("Type")`,
   `loss("morale"[, "cause"])`, `table("id")`, `incoming(<target>)` — checked at compile time against fixed lists and
   the top-level `register <kind> { "id" [as "Label"] [default on|off] }` declarations (kinds: skill, ship_action,
-  objective, circumstance, toggle, table, weapon_type, loss_cause, role). Receivers: `for crew | role("id") |
+  objective, circumstance, toggle, table, weapon_type, loss_cause, role, and for ships in play counter and status; a
+  counter may add `reset round | never`, default never). Receivers: `for crew | role("id") |
   squadrons | allies(n) | enemies(n) | ships[(n)] | other_ships[(n)]` (default: the ship; `ships` = every ship, this one
   too, `other_ships` = every other ship; no range = the whole system). `undamaged("bridge")` is a play condition too: read from the ship's state, no switch. In a branch holding only `modify` / `note "…"`, the play
   conditions `aboard`, `in("circumstance")` and `toggle("id")` are lifted out of `when` and STORED on the entry
@@ -297,6 +324,22 @@ Other pipelines use qualified ids:
   `has_origin("Imperium")`, `parts_with_origin("Imperium", "weapon")`, `parts_without_origin(["weapon"|"other"])` (tagged parts sharing none
   of `ship.allowedOrigins`); `ship.faction`; keywords: `has_keyword("…")`, `keyword_count("Klan")`; `parts_named("Main Cargo Hold", "working")`, `parts_raising("armour")`.
 
+- **`ship_change.BEFORE`**, **`ship_change.AFTER`** — one change to a ship in play: a pool lost or restored, a
+  component's state or flag, a status. A BEFORE rule may intercept it (`cancel change`, `reduce change by n [min n]`,
+  `set change = n`, `replace change with …`); an AFTER rule raises further effects.
+  Scope `change`: `change.kind`, `change.pool`, `change.amount`, `change.cause`, `change.to` (the component's new
+  state, or the status's name), `change.flag`, and `change.is("lose" | "restore" | "component" | "status" | <pool>)`.
+  Scope `source`: the other ship, with every `ship` fact (`source.faction`). Scope `relation`: `relation.range` (void
+  units), `relation.arc`, `relation.facing`; each is null when it is not known. `relation.range <= 5` counts null as
+  0 and is then true; `relation.range >= 1 and relation.range <= 5` is false.
+  Functions on the ship itself: `pool("morale")`, `below("morale", 70)` (70 or less), `counter("name")`, and
+  `crossed_below("morale", 70)` / `crossed_above("morale", 70)`, true only when this change moved the pool across 70.
+
+```
+ship "Thin Walls" { on ship_change.AFTER when change.is("lose") and change.is("integrity") then lose population 1 cause "breach" }
+ship "Stout Hearts" { on ship_change.BEFORE when change.is("morale") and change.cause == "fire" then reduce change by 1 min 1 }
+```
+
 Planned per ROADMAP.md: `ship_attack.*`.
 
 ## Vocabulary (`when` / expressions)
@@ -322,7 +365,8 @@ authoritative, always-current list lives in `lib/dsl/docs.mjs`, served at
   `has_circumstance`, `circumstance_severity`, `configuration`, `is_power`,
   `is_action`, `is_reaction`, `action_subtype`, `quality_level`, `trait_level`,
   `condition_severity`, `condition_duration`, `condition_location`, `tens`,
-  `is_natural`, `chance`, `ceil`, `floor`, `half`
+  `is_natural`, `chance`, `ceil`, `floor`, `half`; for a ship in play `pool`, `below`,
+  `crossed_below`, `crossed_above`, `counter`, `change.is`
   (dsl 3 removed the prefixed aliases `target_*`/`opposing_*` and the
   `has_status`/`firing_mode` aliases — use the scoped/canonical forms)
 

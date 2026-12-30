@@ -20,10 +20,12 @@ import { SCOPED_FACTS, SCOPED_FUNCTIONS, SCOPE_NAMES, SLOT_DEFS, FLAG_DEFS, FUNC
 const KNOWN_CHECKPOINTS = new Set(Object.values(CHECKPOINTS));
 const NO_REGISTERS = new Registers();
 const TYPED = new Set(['modify', 'note']);
+/** The verbs that act on the change in hand (rules at ship_change.BEFORE), as written. */
+const INTERCEPTS = { cancel_change: 'cancel change', reduce_change: 'reduce change', set_change: 'set change', replace_change: 'replace change' };
 
 const slug = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
-const ARG_LISTS = Object.fromEntries(FUNCTION_DEFS.filter((d) => d.params.some((p) => p.oneOf)).map((d) => [d.name, d.params.map((p) => p.oneOf ?? null)]));
+const ARG_LISTS = Object.fromEntries(FUNCTION_DEFS.filter((d) => d.params.some((p) => p.oneOf)).map((d) => [d.name, d.params.map((p) => (p.oneOf ? { names: p.oneOf, single: !!p.single } : null))]));
 const SIGNATURES = Object.fromEntries(FUNCTION_DEFS.map((d) => [d.name, d.signature]));
 
 /** "1 argument" / "2 arguments" / "1 or 2 arguments". */
@@ -47,13 +49,18 @@ const collectFromValue = (v, acc) => {
 };
 const collectFromAction = (a, acc) => {
     for (const [k, v] of Object.entries(a)) {
-        if (k === 'type' || k === 'action') continue;      // the action's own tag
+        if (k === 'type' || k === 'action' || k === 'selector') continue;      // the action's own tag; a component selector is text
         collectFromValue(v, acc);
     }
 };
 
-/** An action list with every action nested in it (a `require_test`'s `on_pass` list, at any depth). */
-const withNested = (actions) => actions.flatMap((a) => [a, ...withNested(a.onPass ?? [])]);
+/** An action list with every action nested in it (a `require_test`'s `on_pass` list, a `replace change with` effect, at
+ *  any depth). */
+const withNested = (actions) => actions.flatMap((a) => [a, ...withNested(a.onPass ?? []), ...withNested(a.effect ? [a.effect] : [])]);
+
+const refuseIntercept = (a, label, where) => {
+    throw new DslError(`'${INTERCEPTS[a.action]}' may be used only in a rule at ship_change.BEFORE, not in ${label}`, where.line, where.col);
+};
 
 /**
  * The load-time checks on a list of branches ({ when?, actions }): every fact, function, scope, slot and flag they
@@ -96,8 +103,8 @@ function checkBranches(branches, where) {
         (ARG_LISTS[node.name] ?? []).forEach((list, i) => {
             const arg = node.args[i];
             if (!list || arg?.type !== 'String') return;
-            for (const v of arg.value.split(',').map((x) => x.trim()).filter(Boolean)) {
-                if (!list.includes(v)) throw new DslError(`${node.name}(): unknown name "${v}" in ${where.label} (one of: ${list.join(', ')})`, where.line, where.col);
+            for (const v of (list.single ? [arg.value] : arg.value.split(',').map((x) => x.trim()).filter(Boolean))) {
+                if (!list.names.includes(v)) throw new DslError(`${node.name}(): unknown name "${v}" in ${where.label} (one of: ${list.names.join(', ')})`, where.line, where.col);
             }
         });
         const got = node.args.length;
@@ -126,11 +133,14 @@ function checkBranches(branches, where) {
     }
 }
 
-/** checkBranches for action lists outside a rule (table rows, action outcomes), where `modify` and `note` have no meaning. */
+/** checkBranches for action lists outside a rule (table rows, action outcomes), where `modify`, `note` and the
+ *  intercept verbs have no meaning. */
 function checkLooseBranches(branches, where) {
     for (const br of branches) {
         const typed = withNested(br.actions).find((a) => TYPED.has(a.action));
         if (typed) throw new DslError(`'${typed.action}' belongs in a rule at ship_build.MODIFIERS, not in ${where.label}`, where.line, where.col);
+        const intercept = withNested(br.actions).find((a) => INTERCEPTS[a.action]);
+        if (intercept) refuseIntercept(intercept, where.label, where);
     }
     checkBranches(branches, where);
 }
@@ -153,8 +163,14 @@ export function compileRule(rule, pkg = null, registers = NO_REGISTERS) {
     // in(), toggle()) are lifted out of `when` and stored on each entry; every name is checked against the registers.
     for (const br of rule.branches) {
         const typed = br.actions.filter((a) => TYPED.has(a.action));
-        const nested = br.actions.flatMap((a) => withNested(a.onPass ?? [])).find((a) => TYPED.has(a.action));
+        const inner = br.actions.flatMap((a) => withNested([a]).slice(1));
+        const nested = inner.find((a) => TYPED.has(a.action));
         if (nested) throw new DslError(`'${nested.action}' belongs in a rule at ship_build.MODIFIERS, not in an on_pass list in rule "${rule.name}"`, rule.line, rule.col);
+        // Intercept verbs act on the change in hand, so they stand in the rule's own list; an on_pass list runs later.
+        const late = inner.find((a) => INTERCEPTS[a.action]);
+        if (late) refuseIntercept(late, `an on_pass list in rule "${rule.name}"`, rule);
+        const intercept = br.actions.find((a) => INTERCEPTS[a.action]);
+        if (intercept && checkpoint !== CHECKPOINTS.SHIP_CHANGE_BEFORE) refuseIntercept(intercept, `rule "${rule.name}" (at ${rule.on})`, rule);
         if (!typed.length || br._typed) continue;
         if (checkpoint !== CHECKPOINTS.SHIP_MODIFIERS) throw new DslError(`'${typed[0].action}' belongs at ship_build.MODIFIERS, not '${rule.on}', in rule "${rule.name}"`, rule.line, rule.col);
         if (typed.length !== br.actions.length) throw new DslError(`A branch that uses 'modify' or 'note' may hold nothing else in rule "${rule.name}" (put other actions in their own 'then')`, rule.line, rule.col);
@@ -197,6 +213,8 @@ export function compileRule(rule, pkg = null, registers = NO_REGISTERS) {
         sourceBook: rule.meta?.source ?? pkg?.source ?? null,
         // Declared phases (meta { phase "…" }): null = untagged.
         phases: rule.meta?.phases ? [...rule.meta.phases] : null,
+        // meta { always }: bound to a component, it runs in play even while that component does not work.
+        always: !!rule.meta?.always,
         // A `keyword` block's rules: its name and the parameters its carrier supplies (part.params[ref]).
         keyword: rule.keyword ?? null,
         params: rule.params?.length ? rule.params.map((p) => ({ ...p })) : null,

@@ -40,7 +40,11 @@ export const REGISTER_KINDS = {
     weapon_type: 'a ship weapon type an attack() may be limited to',
     loss_cause: 'a cause a loss() may be limited to',
     role: 'a crew role a `for role()` receiver names',
+    counter: 'a number a ship keeps in play (`set counter`, counter())',
+    status: 'a status a ship may have in play',
 };
+/** When a counter goes back to 0 (`register counter { "id" reset round }`); the first is the default. */
+export const COUNTER_RESETS = ['never', 'round'];
 
 /** target kind -> { min, max, how each argument is checked }. `fixed` = a list above; `register` = a DSL register. */
 export const TARGET_KINDS = {
@@ -61,14 +65,15 @@ const DEFAULT_GROUP = { stat: 'Ship stats', test: 'Crew tests', action: 'Ship ac
 const titled = (s) => String(s).replace(/_/g, ' ').replace(/\b[a-z]/g, (c) => c.toUpperCase());
 
 // ---- registers ------------------------------------------------------------------------------------------------------
-/** Registers: kind -> Map(id -> { id, label, default? }). */
+/** Registers: kind -> Map(id -> { id, label, default?, reset? }); `reset` is a counter's. */
 export class Registers {
     constructor() { this.kinds = new Map(Object.keys(REGISTER_KINDS).map((k) => [k, new Map()])); }
     /** Add the `register` declarations of a parsed Program (same id twice: the first label wins). */
     add(program) {
         for (const r of program?.registers ?? []) {
             const m = this.kinds.get(r.kind);
-            for (const e of r.entries) if (!m.has(e.id)) m.set(e.id, { id: e.id, label: e.label ?? titled(e.id), ...(e.default !== undefined ? { default: e.default } : {}) });
+            for (const e of r.entries) if (!m.has(e.id)) m.set(e.id, { id: e.id, label: e.label ?? titled(e.id), ...(e.default !== undefined ? { default: e.default } : {}),
+                ...(e.reset ? { reset: e.reset } : {}) });
         }
         return this;
     }

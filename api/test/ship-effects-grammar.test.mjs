@@ -1,0 +1,266 @@
+/**
+ * The ship_change grammar: effect verbs, intercept verbs, the change / source / relation scopes, the pool functions,
+ * the counter and status registers, and `meta { always }`. Nothing here applies an effect to a ship: each verb is run
+ * on a bare context and its record is checked. Every rule and name is invented.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { compile, compileActions, compileRegisters, compileTables } from '../lib/dsl/compiler.mjs';
+import { DslError } from '../lib/dsl/tokenizer.mjs';
+import { parse } from '../lib/dsl/parser.mjs';
+import { evalNode } from '../lib/dsl/interpreter.mjs';
+import { DSL_DOCS } from '../lib/dsl/docs.mjs';
+import { FACT_DEFS, SCOPE_NAMES, SCOPED_FACTS } from '../lib/dsl/vocabulary.mjs';
+import { CHECKPOINTS, PIPELINES } from '../lib/pipeline.mjs';
+import { RollContext } from '../lib/context.mjs';
+import { riggedDice, die } from './helpers.mjs';
+
+const rule = (actions, on = 'ship_change.AFTER', when = '') => `ship "Probe" { on ${on} ${when ? `when ${when} ` : ''}then ${actions} }`;
+const context = (init = {}, dice = []) => new RollContext({ raised: [], rng: riggedDice(dice), ...init });
+/** Compile the actions into a rule, apply it, and return the context. */
+const run = (actions, init, dice, on) => {
+    const ctx = context(init, dice);
+    for (const eff of compile(rule(actions, on))) eff.apply(ctx);
+    return ctx;
+};
+const raised = (...args) => run(...args).raised;
+/** Is the predicate true for this context? */
+const holds = (predicate, init) => compile(rule('lose morale 1', 'ship_change.AFTER', predicate))[0].when(context(init));
+/** The value of an expression in this context. */
+const value = (expr, init) => evalNode(parse(rule(`lose morale ${expr}`)).rules[0].actions[0].value, context(init));
+const refused = (fn, message) => assert.throws(fn, (e) => {
+    assert.ok(e instanceof DslError, `expected a DslError, got ${e}`);
+    assert.match(e.rawMessage, message);
+    return true;
+});
+
+// --- checkpoints -------------------------------------------------------------
+test('the ship_change pipeline and the round-start tick exist', () => {
+    assert.equal(CHECKPOINTS.SHIP_CHANGE_BEFORE, 'ship_change.BEFORE');
+    assert.equal(CHECKPOINTS.SHIP_CHANGE_AFTER, 'ship_change.AFTER');
+    assert.equal(CHECKPOINTS.UPKEEP_ROUND_START, 'upkeep.ROUND_START');
+    assert.deepEqual(PIPELINES.ship_change, ['ship_change.BEFORE', 'ship_change.AFTER']);
+    assert.ok(PIPELINES.upkeep.includes('upkeep.ROUND_START'));
+    assert.equal(compile(rule('lose morale 1', 'upkeep.ROUND_START'))[0].checkpoint, 'upkeep.ROUND_START');
+});
+
+// --- effect verbs ------------------------------------------------------------
+test('lose and restore push a pool record with the amount rolled', () => {
+    assert.deepEqual(raised('lose morale 1d5 cause "fire"', {}, [die(3, 5)]), [{ kind: 'lose', pool: 'morale', amount: 3, cause: 'fire' }]);
+    assert.deepEqual(raised('lose integrity 2; restore population 1 + 1'), [
+        { kind: 'lose', pool: 'integrity', amount: 2, cause: null },
+        { kind: 'restore', pool: 'population', amount: 2 },
+    ]);
+    assert.deepEqual(raised('lose population change.amount * 2', { change: { amount: 4 } }), [{ kind: 'lose', pool: 'population', amount: 8, cause: null }]);
+});
+
+test('component pushes a state or a flag for each kind of selector', () => {
+    const states = [
+        ['chosen', { by: 'chosen' }], ['this', { by: 'this' }], ['struck', { by: 'struck' }], ['random', { by: 'random' }],
+        ['random "void shield"', { by: 'random', type: 'void shield' }],
+        ['named("Invented Shield")', { by: 'named', name: 'Invented Shield' }],
+        ['of_type("Identifier")', { by: 'of_type', type: 'Identifier' }],      // a type is text, never read as an expression
+    ];
+    for (const [src, selector] of states) {
+        assert.deepEqual(raised(`component ${src} becomes damaged`), [{ kind: 'component', selector, state: 'damaged' }], src);
+    }
+    assert.deepEqual(raised('component random "void shield" gains on_fire'),
+        [{ kind: 'component', selector: { by: 'random', type: 'void shield' }, flag: 'on_fire', on: true }]);
+    assert.deepEqual(raised('component this loses depressurised'), [{ kind: 'component', selector: { by: 'this' }, flag: 'depressurised', on: false }]);
+    for (const s of ['intact', 'unpowered', 'damaged', 'destroyed']) assert.equal(raised(`component this becomes ${s}`)[0].state, s);
+    for (const f of ['on_fire', 'depressurised', 'disabled']) assert.equal(raised(`component this gains ${f}`)[0].flag, f);
+});
+
+test('set counter pushes the operator and the value', () => {
+    assert.deepEqual(raised('set counter "hits taken" += 1; set counter "hits taken" = 0'), [
+        { kind: 'counter', name: 'hits taken', op: '+=', value: 1 },
+        { kind: 'counter', name: 'hits taken', op: '=', value: 0 },
+    ]);
+});
+
+test('status, table and test verbs push records when the kernel runs them', () => {
+    const kernel = { kernel: true };
+    assert.deepEqual(raised('apply_status "Shaken" value 1 + 1 duration 1d5, "a near miss"', kernel, [die(4, 5)]),
+        [{ kind: 'status', name: 'Shaken', value: 2, duration: 4, location: null, reason: 'a near miss' }]);
+    assert.deepEqual(raised('clear_status "Shaken"', kernel), [{ kind: 'clear_status', name: 'Shaken' }]);
+    assert.deepEqual(raised('roll_on "Mishaps" + 5 row "Sparks"; roll_on "Mishaps"', kernel), [
+        { kind: 'table', table: 'Mishaps', value: 5, area: null, row: 'Sparks' },
+        { kind: 'table', table: 'Mishaps', value: 0, area: null, row: null },
+    ]);
+    const [t] = raised('require_test "Command" -10 "panic" => apply_status "Shaken" duration 2 on_pass restore morale 1', kernel);
+    const { onPass, ...rest } = t;
+    assert.deepEqual(rest, {
+        kind: 'test', characteristic: 'Command', value: -10, onFail: 'panic', onFailRollTable: null,
+        onFailApply: { name: 'Shaken', value: null, duration: 2, location: null }, onFailDamage: null, avoidsHit: false,
+    });
+    assert.deepEqual(onPass.map((a) => a.action), ['restore']);                    // still data: the kernel runs it
+    const [d] = raised('require_test "Command" 0 "panic" => damage 1d10', kernel, [die(7, 10)]);
+    assert.equal(d.onFailDamage(), 7);                                             // rolled only when asked for
+});
+
+test('without a kernel the same verbs keep their old targets', () => {
+    const ctx = run('apply_status "Shaken"; clear_status "Shaken"; roll_on "Mishaps"; require_test "Command" 0 "panic"',
+        { targetEffects: { tests: [], statuses: [] } });
+    assert.deepEqual(ctx.raised, []);
+    assert.equal(ctx.targetEffects.statuses[0].status, 'Shaken');
+    assert.deepEqual(ctx.targetEffects.cleared, [{ status: 'Shaken' }]);
+    assert.equal(ctx.tableRolls[0].table, 'Mishaps');
+    assert.equal(ctx.targetEffects.tests[0].modifier, 0);
+});
+
+test('a wrong pool, state, flag or selector is a load-time error that lists the right ones', () => {
+    const bad = (action, message) => refused(() => compile(rule(action)), message);
+    for (const verb of ['lose', 'restore']) bad(`${verb} hull 1`, /^Unknown pool 'hull' \(one of: (?=.*integrity)(?=.*population)(?=.*morale)/);
+    bad('component this becomes broken', /^Unknown component state 'broken' \(one of: intact, unpowered, damaged, destroyed\)$/);
+    bad('component this gains fire', /^Unknown component flag 'fire' \(one of: on_fire, depressurised, disabled\)$/);
+    bad('component any becomes damaged', /^Expected a component selector \(chosen, this, struck, random \["type"\], named\("…"\), of_type\("…"\)\)$/);
+    bad('component this burns', /^Expected 'becomes', 'gains' or 'loses' after the component$/);
+    bad('set counter "hits" 1', /^Expected '=' or '\+=' after the counter's name$/);
+    bad('lose morale chnace(5)', /^Unknown function 'chnace\(\)' in rule "Probe"$/);
+    bad('set counter "hits" = chnge.amount', /^Unknown scope 'chnge' in rule "Probe"/);
+});
+
+// --- action lists outside a rule's own branch --------------------------------
+test('the new verbs are checked in table rows, action outcomes and on_pass lists', () => {
+    const table = (a) => `roll_table "T" { die 1d5 1-4: "Quiet" 5: "Sparks" then ${a} }`;
+    const action = (a) => `action "X" { type Half success then ${a} }`;
+    const passed = (a) => rule(`require_test "Command" 0 "panic" on_pass ${a}`);
+    const replaced = (a) => rule(`replace change with ${a}`, 'ship_change.BEFORE');
+    for (const [compiler, src] of [[compileTables, table], [compileActions, action], [compile, passed], [compile, replaced]]) {
+        refused(() => compiler(src('lose hull 1')), /^Unknown pool 'hull'/);
+        refused(() => compiler(src('lose morale chnace(5)')), /^Unknown function 'chnace\(\)' in /);
+        refused(() => compiler(src('set counter "x" += detectoin')), /^Unknown fact 'detectoin' in /);
+        refused(() => compiler(src('lose morale pool("hull")')), /^pool\(\): unknown name "hull" in /);
+        assert.equal(compiler(src('component of_type("Call") gains on_fire')).length, 1);
+    }
+    const [t] = compileTables(table('lose morale 2; component random gains on_fire'));
+    assert.deepEqual(t.rows[1].actions.map((a) => a.action), ['lose', 'component']);
+    refused(() => compile(replaced('require_test "Command" 0 "panic" on_pass lose morale chnace(5)')), /^Unknown function 'chnace\(\)'/);
+    refused(() => compile(replaced('require_test "Command" 0 "panic" on_pass note "Hush"')), /^'note' belongs in a rule at ship_build\.MODIFIERS/);
+});
+
+// --- intercept verbs ---------------------------------------------------------
+const intercept = (actions, dice) => run(actions, { change: { kind: 'lose', pool: 'morale', amount: 5, reductions: [] } }, dice, 'ship_change.BEFORE');
+
+test('intercept verbs write onto the change', () => {
+    assert.equal(intercept('cancel change').change.cancelled, true);
+    assert.deepEqual(intercept('reduce change by 1d5 min 1; reduce change by 2', [die(3, 5)]).change.reductions, [{ by: 3, min: 1 }, { by: 2, min: null }]);
+    assert.equal(intercept('set change = change.amount - 1').change.set, 4);
+    const ctx = intercept('replace change with lose integrity 1d5 cause "fire"', [die(2, 5)]);
+    assert.deepEqual(ctx.change.replacement, { kind: 'lose', pool: 'integrity', amount: 2, cause: 'fire' });
+    assert.deepEqual(ctx.raised, []);                                              // the replacement is not also raised
+    assert.deepEqual(intercept('replace change with apply_status "Shaken"').change.replacement,
+        { kind: 'status', name: 'Shaken', value: null, duration: null, location: null, reason: null });
+    assert.deepEqual(intercept('replace change with set counter "saved" += 1').change.replacement, { kind: 'counter', name: 'saved', op: '+=', value: 1 });
+});
+
+test('intercept verbs belong only in a rule at ship_change.BEFORE', () => {
+    for (const verb of ['cancel change', 'reduce change by 1', 'set change = 1', 'replace change with lose morale 1']) {
+        const elsewhere = /only .* ship_change\.BEFORE/;
+        refused(() => compile(rule(verb)), elsewhere);
+        refused(() => compile(rule(verb, 'upkeep.ROUND_START')), elsewhere);
+        refused(() => compile(rule(`require_test "Command" 0 "panic" on_pass ${verb}`, 'ship_change.BEFORE')), elsewhere);
+        refused(() => compileTables(`roll_table "T" { die 1d5 1-5: "Quiet" then ${verb} }`), elsewhere);
+        refused(() => compileActions(`action "X" { type Half success then ${verb} }`), elsewhere);
+    }
+});
+
+test('malformed intercepts are refused', () => {
+    const bad = (action, message) => refused(() => compile(rule(action, 'ship_change.BEFORE')), message);
+    bad('set change += 1', /^Expected '=' after 'set change'$/);
+    bad('reduce change 1', /^Expected 'by'$/);
+    bad('replace change with emit "x"', /^Expected an effect after 'with'/);
+    bad('replace change with cancel change', /^Expected an effect after 'with'/);
+    bad('cancel morale', /^Expected 'modifier'$/);
+});
+
+// --- scopes ------------------------------------------------------------------
+test('the change scope reads the change in hand', () => {
+    const change = { kind: 'component', pool: null, amount: 0, cause: null, to: 'damaged', flag: 'on_fire' };
+    assert.ok(holds('change.kind == "component" and change.to == "damaged" and change.flag == "on_fire"', { change }));
+    assert.ok(holds('change.pool == "" and change.cause == "" and change.amount == 0', { change }));
+    assert.ok(holds('change.pool == "morale" and change.cause == "fire" and change.amount == 3', { change: { kind: 'lose', pool: 'morale', amount: 3, cause: 'fire' } }));
+    assert.ok(holds('change.kind == "" and change.amount == 0', {}));              // no change in hand
+});
+
+test('change.is matches a kind or a pool, and checks the word', () => {
+    const lose = { change: { kind: 'lose', pool: 'morale' } };
+    assert.ok(holds('change.is("lose") and change.is("morale")', lose));
+    assert.ok(!holds('change.is("restore") or change.is("component") or change.is("status") or change.is("integrity")', lose));
+    assert.ok(holds('change.is("status")', { change: { kind: 'status', to: 'Shaken' } }));
+    assert.ok(!holds('change.is("lose")', {}));
+    refused(() => compile(rule('lose morale 1', 'ship_change.AFTER', 'change.is("loose")')), /^is\(\): unknown name "loose"/);
+    refused(() => compile(rule('lose morale 1', 'ship_change.AFTER', 'change.is("lose,morale")')), /^is\(\): unknown name "lose,morale"/);
+});
+
+test('the source scope has every ship fact, read from the other ship', () => {
+    assert.ok(SCOPE_NAMES.includes('source'));
+    assert.deepEqual(Object.keys(SCOPED_FACTS.source), Object.keys(SCOPED_FACTS.ship));
+    const ships = { ship: { faction: 'Azure', category: 'F' }, sourceShip: { faction: 'Umber', category: 'C', parts: [{ onFire: true }] } };
+    assert.ok(holds('ship.faction == "Azure" and source.faction == "Umber" and source.category == "C"', ships));
+    assert.ok(holds('source.fire_aboard and not ship.fire_aboard', ships));
+    assert.ok(holds('source.faction == ""', { ship: ships.ship }));                // no source ship: not this one's facts
+});
+
+test('relation facts read ctx.relation, and are null without one', () => {
+    assert.ok(holds('relation.range <= 5 and relation.arc == "prow" and relation.facing == "aft"', { relation: { range: 4, arc: 'prow', facing: 'aft' } }));
+    for (const f of ['range', 'arc', 'facing']) {
+        assert.equal(SCOPED_FACTS.relation[f]({}), null);
+        assert.equal(SCOPED_FACTS.relation[f]({ relation: {} }), null);
+    }
+});
+
+// --- functions ---------------------------------------------------------------
+const actor = { pools: { morale: { cur: 70, max: 100 }, integrity: { cur: 31, max: 40 } }, counters: { hits: 2 } };
+
+test('pool, below and counter read the ship actor', () => {
+    assert.equal(value('pool("morale")', { actor }), 70);
+    assert.equal(value('pool("morale")', {}), 0);
+    assert.equal(value('counter("hits")', { actor }), 2);
+    assert.equal(value('counter("misses")', { actor }), 0);
+    assert.ok(holds('below("morale", 70)', { actor }));
+    assert.ok(!holds('below("morale", 69)', { actor }));
+    assert.ok(!holds('below("population", 70)', { actor }));                       // a pool the actor lacks is not low
+    refused(() => compile(rule('lose morale 1', 'ship_change.AFTER', 'below("hull", 70)')), /^below\(\): unknown name "hull"/);
+    refused(() => compile(rule('lose morale pool("morale,integrity")')), /^pool\(\): unknown name "morale,integrity"/);
+});
+
+test('crossed_below and crossed_above are true only when the change moved the pool across the value', () => {
+    const moved = (before, after, pool = 'morale') => ({ actor, change: { kind: after < before ? 'lose' : 'restore', pool, before, after } });
+    for (const [fn, before, after, want] of [
+        ['crossed_below', 72, 69, true], ['crossed_below', 69, 66, false], ['crossed_below', 71, 70, true], ['crossed_below', 70, 69, false], ['crossed_below', 69, 72, false],
+        ['crossed_above', 69, 72, true], ['crossed_above', 72, 75, false], ['crossed_above', 70, 71, true], ['crossed_above', 69, 70, false], ['crossed_above', 72, 69, false],
+    ]) assert.equal(holds(`${fn}("morale", 70)`, moved(before, after)), want, `${fn} ${before} → ${after}`);
+    assert.ok(!holds('crossed_below("integrity", 70)', moved(72, 69)));            // another pool moved
+    assert.ok(!holds('crossed_below("morale", 70)', { actor }));                   // no change in hand
+    assert.ok(!holds('crossed_below("morale", 70)', { actor, change: { kind: 'lose', pool: 'morale', amount: 5 } }));   // not applied yet
+});
+
+// --- registers and meta ------------------------------------------------------
+test('counter and status registers; a counter resets each round or never', () => {
+    const { registers } = compileRegisters(['register counter { "hits" as "Hits taken" reset round, "scars", "kills" reset never }  register status { "Shaken" }']);
+    assert.deepEqual(registers.toJSON(), {
+        counter: [{ id: 'hits', label: 'Hits taken', reset: 'round' }, { id: 'scars', label: 'Scars', reset: 'never' }, { id: 'kills', label: 'Kills', reset: 'never' }],
+        status: [{ id: 'Shaken', label: 'Shaken' }],
+    });
+    refused(() => parse('register counter { "hits" reset daily }'), /^Expected 'round' or 'never' after reset$/);
+    refused(() => parse('register status { "Shaken" reset round }'), /^'reset' applies to counters only$/);
+});
+
+test('meta { always } marks the compiled effect', () => {
+    const [marked] = compile('ship "Probe" { meta { phase "PLAY" always } on ship_change.BEFORE then cancel change }');
+    assert.equal(marked.always, true);
+    assert.deepEqual(marked.phases, ['PLAY']);
+    assert.equal(compile(rule('lose morale 1'))[0].always, false);
+});
+
+// --- docs --------------------------------------------------------------------
+test('every new verb, scoped fact and scoped function is in the reference', () => {
+    const syntax = DSL_DOCS.actions.map((a) => a.syntax).join('\n');
+    for (const verb of ['lose <pool>', 'restore <pool>', 'component <selector>', 'set counter', 'cancel change', 'reduce change by', 'set change =', 'replace change with']) {
+        assert.ok(syntax.includes(verb), verb);
+    }
+    const scoped = DSL_DOCS.scopes.scopedOnly.map((f) => f.name);
+    for (const def of FACT_DEFS.filter((d) => d.scopes.change)) assert.ok(scoped.includes(def.name), def.name);
+    assert.ok(scoped.includes('is("Kind")'));
+});

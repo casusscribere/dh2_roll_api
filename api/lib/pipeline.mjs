@@ -17,7 +17,8 @@
  * compiler normalises an explicit `attack.` prefix away. Every other pipeline
  * uses qualified ids ("test.MODIFIERS"). New pipelines land here as they are
  * built: `test` (generic tests), `upkeep` (encounter ticks), `power` (Focus
- * Power flow), `ship_build` (voidship stat lines); `ship_attack` per the roadmap.
+ * Power flow), `ship_build` (voidship stat lines), `ship_change` (one change to a
+ * ship in play); `ship_attack` per the roadmap.
  */
 export const CHECKPOINTS = Object.freeze({
     // --- attack pipeline (default namespace) — to-hit test ---
@@ -45,6 +46,7 @@ export const CHECKPOINTS = Object.freeze({
     // --- upkeep pipeline (Phase 4): per-actor ticks against the EncounterState.
     //     Rules read the actor's active conditions and declare damage / tests;
     //     the engine owns duration decrement, severity decay, and cooldowns. ---
+    UPKEEP_ROUND_START: 'upkeep.ROUND_START', // start of the round (ship encounters; tickEncounter has no such phase)
     UPKEEP_TURN_START: 'upkeep.TURN_START', // start of the actor's turn (On Fire burns, …)
     UPKEEP_TURN_END: 'upkeep.TURN_END',     // end of the actor's turn (Toxified test, cooldowns clear)
     UPKEEP_ROUND_END: 'upkeep.ROUND_END',   // end of the round (Haywire decay, durations tick)
@@ -66,6 +68,10 @@ export const CHECKPOINTS = Object.freeze({
     SHIP_DERIVED: 'ship_build.DERIVED',       // once per stat line, after the fold (house rules: `set armour = …`)
     SHIP_MODIFIERS: 'ship_build.MODIFIERS',   // once per modifier source (a rules text on the ship): `declare modifier …`
     SHIP_VALIDATE: 'ship_build.VALIDATE',     // checks: once per part (bound rules) and once for the ship: `declare finding …`
+    // --- ship_change pipeline: one change to a ship in play (a pool lost or restored, a component's state, a
+    //     status). BEFORE rules may reduce, set, cancel or replace it; AFTER rules raise further effects. ---
+    SHIP_CHANGE_BEFORE: 'ship_change.BEFORE', // the change is known, nothing applied yet
+    SHIP_CHANGE_AFTER: 'ship_change.AFTER',   // the change is applied (change before / after known)
 });
 
 /** pipeline → its checkpoint ids (unqualified ids belong to `attack`). */
@@ -75,6 +81,7 @@ export const PIPELINES = Object.freeze({
     upkeep: Object.values(CHECKPOINTS).filter((c) => c.startsWith('upkeep.')),
     power: Object.values(CHECKPOINTS).filter((c) => c.startsWith('power.')),
     ship_build: Object.values(CHECKPOINTS).filter((c) => c.startsWith('ship_build.')),
+    ship_change: Object.values(CHECKPOINTS).filter((c) => c.startsWith('ship_change.')),
 });
 
 const CHECKPOINT_SET = new Set(Object.values(CHECKPOINTS));

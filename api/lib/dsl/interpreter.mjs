@@ -101,12 +101,52 @@ export function evalNode(node, ctx) {
     throw new DslError(`Cannot evaluate node '${node.type}'`, 0, 0);
 }
 
+const evalOrNull = (node, ctx) => (node != null ? evalNode(node, ctx) : null);
+/** The variables of an apply_status (or of a require_test's on-fail condition), evaluated. */
+const statusFields = (a, ctx) => ({
+    name: a.name, value: evalOrNull(a.value, ctx), duration: evalOrNull(a.duration, ctx), location: evalOrNull(a.location, ctx),
+});
+/** The fields of a require_test, evaluated: the on-fail condition's variables too (Flame → On Fire with a duration), so
+ *  the consumer only attaches them. */
+const testFields = (a, ctx) => ({
+    characteristic: a.characteristic,
+    value: evalNode(a.value, ctx),
+    onFail: a.onFail,
+    onFailRollTable: a.onFailRollTable ?? null,
+    onFailApply: a.onFailApply ? statusFields(a.onFailApply, ctx) : null,
+    // LAZY: dice roll only if the test actually fails (Toxified's 1d10)
+    onFailDamage: a.onFailDamage ? () => evalNode(a.onFailDamage, ctx) : null,
+    // a PASSED test negates the hit entirely (Spray, p.149)
+    avoidsHit: !!a.avoidsHit,
+    // actions a PASSED test runs, as data: the consumer that resolves the test runs them
+    onPass: a.onPass ?? [],
+});
+
+/** The effect record of a verb that changes a ship in play, its expressions evaluated: what the kernel applies. The
+ *  status, table and test records carry the fields their verbs parse (a table's `value` is the roll's modifier). */
+function effectRecord(a, ctx) {
+    switch (a.action) {
+        case 'lose': return { kind: 'lose', pool: a.pool, amount: evalNode(a.value, ctx), cause: a.cause ?? null };
+        case 'restore': return { kind: 'restore', pool: a.pool, amount: evalNode(a.value, ctx) };
+        case 'component': return { kind: 'component', selector: { ...a.selector }, ...(a.state ? { state: a.state } : { flag: a.flag, on: a.on }) };
+        case 'set_counter': return { kind: 'counter', name: a.name, op: a.op, value: evalNode(a.value, ctx) };
+        case 'apply_status': return { kind: 'status', ...statusFields(a, ctx), reason: a.reason ?? null };
+        case 'clear_status': return { kind: 'clear_status', name: a.name };
+        case 'roll_on': return { kind: 'table', table: a.table, value: evalOrNull(a.value, ctx) ?? 0, area: evalOrNull(a.area, ctx), row: a.row ?? null };
+        case 'require_test': return { kind: 'test', ...testFields(a, ctx) };
+        default: throw new DslError(`'${a.action}' is not an effect`, 0, 0);
+    }
+}
+/** Verbs older than the kernel: they raise an effect record only when a kernel runs the rule (ctx.kernel). */
+const KERNEL_VERBS = new Set(['apply_status', 'clear_status', 'roll_on', 'require_test']);
+
 /** Apply one action node's mutation to the context. `meta.penKey` names the
  *  penetration-modifier slot for `set pen += …` (defaults from the rule name). */
 export function applyAction(action, ctx, meta = {}) {
     // label any dice rolled while evaluating this action's value (corrode, scatter
     // base, bonus dice) so the debug roll trace can name them.
     ctx.rollLabel = meta.ruleName ?? action.name ?? action.action;
+    if (ctx.kernel && KERNEL_VERBS.has(action.action)) { ctx.raised.push(effectRecord(action, ctx)); return; }
     switch (action.action) {
         case 'add_modifier':
         case 'set_modifier':
@@ -131,6 +171,26 @@ export function applyAction(action, ctx, meta = {}) {
             flag.apply(ctx);
             break;
         }
+        // --- a ship in play: one effect record each, applied by the kernel
+        case 'lose':
+        case 'restore':
+        case 'component':
+        case 'set_counter':
+            (ctx.raised ??= []).push(effectRecord(action, ctx));
+            break;
+        // --- intercepts (ship_change.BEFORE only, checked at load): what happens to the change in hand
+        case 'cancel_change':
+            ctx.change.cancelled = true;
+            break;
+        case 'reduce_change':
+            (ctx.change.reductions ??= []).push({ by: evalNode(action.value, ctx), min: evalOrNull(action.min, ctx) });
+            break;
+        case 'set_change':
+            ctx.change.set = evalNode(action.value, ctx);
+            break;
+        case 'replace_change':
+            ctx.change.replacement = effectRecord(action.effect, ctx);
+            break;
         case 'multiply_hits':
             ctx.additionalHits = (ctx.additionalHits || 0) * evalNode(action.value, ctx);
             break;
@@ -181,32 +241,14 @@ export function applyAction(action, ctx, meta = {}) {
             }
             break;
         }
-        case 'require_test':
+        case 'require_test': {
             // declare a test the target must pass, or suffer `onFail`; on failure,
             // optionally roll a roll_table (onFailRollTable) or apply a Condition
             // (onFailApply, e.g. Flame → On Fire).
-            ctx.targetEffects.tests.push({
-                source: meta.ruleName ?? meta.penKey,
-                characteristic: action.characteristic,
-                modifier: evalNode(action.value, ctx),
-                onFail: action.onFail,
-                onFailRollTable: action.onFailRollTable ?? null,
-                // evaluate the on-fail condition's structured vars now (e.g. Flame
-                // → On Fire with a duration), so the engine just attaches them.
-                onFailApply: action.onFailApply ? {
-                    name: action.onFailApply.name,
-                    value: action.onFailApply.value != null ? evalNode(action.onFailApply.value, ctx) : null,
-                    duration: action.onFailApply.duration != null ? evalNode(action.onFailApply.duration, ctx) : null,
-                    location: action.onFailApply.location != null ? evalNode(action.onFailApply.location, ctx) : null,
-                } : null,
-                // LAZY: dice roll only if the test actually fails (Toxified's 1d10)
-                onFailDamage: action.onFailDamage ? () => evalNode(action.onFailDamage, ctx) : null,
-                // a PASSED test negates the hit entirely (Spray, p.149)
-                avoidsHit: !!action.avoidsHit,
-                // actions a PASSED test runs, as data: the consumer that resolves the test runs them
-                onPass: action.onPass ?? [],
-            });
+            const { value, ...fields } = testFields(action, ctx);
+            ctx.targetEffects.tests.push({ source: meta.ruleName ?? meta.penKey, ...fields, modifier: value });
             break;
+        }
         case 'declare_damage':
             // direct damage declared against the actor (Phase 4 — upkeep ticks,
             // e.g. On Fire's 1d10 per round). Resolved dice roll NOW (the rule

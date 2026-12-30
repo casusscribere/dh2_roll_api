@@ -19,7 +19,8 @@
  *   Action     { action, ...fields }
  */
 import { tokenize, DslError } from './tokenizer.mjs';
-import { TARGET_KINDS, RECEIVER_KINDS, REGISTER_KINDS, usesPlayConditions } from './typed-modifiers.mjs';
+import { TARGET_KINDS, RECEIVER_KINDS, REGISTER_KINDS, LOSS_POOLS, COUNTER_RESETS, usesPlayConditions } from './typed-modifiers.mjs';
+import { COMPONENT_STATES } from './vocabulary.mjs';
 
 // Canonical rule kinds (dsl 3 — the v1 aliases status/generic/rule were removed;
 // tools/migrate-dsl.mjs rewrites old text).
@@ -40,6 +41,13 @@ export const CURRENT_DSL_VERSION = 3;
 export const RULE_PHASES = Object.freeze(['BUILD', 'DERIVE', 'PLAY']);
 /** The ship stats a rule may write with `set <stat> …` (the stat-line slots). */
 const SHIP_STAT_SLOTS = new Set(['speed', 'manoeuvrability', 'detection', 'armour', 'shields', 'turrets', 'integrity', 'morale', 'population']);
+/** The flags `component <selector> gains | loses` may name. */
+const COMPONENT_FLAGS = ['on_fire', 'depressurised', 'disabled'];
+/** How `component` picks a part: bare words, and the ones that take a name. */
+const BARE_SELECTORS = ['chosen', 'this', 'struck'];
+const NAMED_SELECTORS = { named: 'name', of_type: 'type' };
+/** The actions that change a ship in play: what `replace change with` may name. */
+const EFFECT_ACTIONS = ['lose', 'restore', 'component', 'set_counter', 'apply_status', 'clear_status', 'roll_on', 'require_test'];
 const COMPARE_OPS = new Set(['==', '!=', '>=', '<=', '>', '<']);
 
 class Parser {
@@ -115,7 +123,7 @@ class Parser {
         return { type: 'Package', name, system, source, requires, line: kw.line, col: kw.col };
     }
 
-    // register <kind> { "id" [as "Label"] [default on|off], … } — the names typed modifiers may use (skills, ship
+    // register <kind> { "id" [as "Label"] [default on|off] [reset round|never], … } — the names typed modifiers may use (skills, ship
     // actions, objective types, circumstances, toggles, tables, …). Checked when a `modify` is compiled, so a
     // misspelt name is an error. Same-kind declarations merge across files (the first label wins).
     parseRegister() {
@@ -132,6 +140,13 @@ class Parser {
                 this.next();
                 if (!this.isKw('on') && !this.isKw('off')) throw this.err("Expected 'on' or 'off' after default");
                 e.default = this.next().value === 'on';
+            }
+            if (k.value === 'counter') e.reset = COUNTER_RESETS[0];
+            if (this.isKw('reset')) {
+                if (k.value !== 'counter') throw this.err("'reset' applies to counters only");
+                this.next();
+                if (this.peek().type !== 'ident' || !COUNTER_RESETS.includes(this.peek().value)) throw this.err("Expected 'round' or 'never' after reset");
+                e.reset = this.next().value;
             }
             entries.push(e);
             if (this.isPunct(',') || this.isPunct(';')) this.next();
@@ -627,11 +642,12 @@ class Parser {
             this.next();
             rule.priority = n.value;
         } else if (this.isKw('meta')) {
-            // meta { page <INT> [ref "…"] [source "…"] [phase "…"]… } — rule-level provenance.
+            // meta { page <INT> [ref "…"] [source "…"] [phase "…"]… [always] } — rule-level provenance.
             // `source` overrides the package's source book for this rule. `phase`
             // (repeatable) declares when a rule runs: BUILD (checks, editor only),
             // DERIVE (fixed stat contributions) or PLAY (situational); consumers
             // register only the phases they need. Absent = untagged (meta.phases unset).
+            // `always`: a rule bound to a component runs in play even while that component does not work.
             rule.meta = this.parseMeta();
         } else if (this.isKw('when')) {
             this.next();
@@ -670,7 +686,8 @@ class Parser {
                 meta.phases ??= [];
                 if (!meta.phases.includes(ph)) meta.phases.push(ph);
             }
-            else throw this.err("Unexpected clause in meta body (expected 'page', 'ref', 'source' or 'phase')");
+            else if (this.isKw('always')) { this.next(); meta.always = true; }
+            else throw this.err("Unexpected clause in meta body (expected 'page', 'ref', 'source', 'phase' or 'always')");
         }
         this.expectPunct('}');
         return meta;
@@ -825,6 +842,18 @@ class Parser {
                     this.next();
                     return { type: 'Action', action: 'set_modifier', name, value: this.parseExpr() };
                 }
+                if (this.isKw('change')) {               // set change = e — intercept (ship_change.BEFORE)
+                    this.next();
+                    if (!this.isOp('=')) throw this.err("Expected '=' after 'set change'");
+                    this.next();
+                    return { type: 'Action', action: 'set_change', value: this.parseExpr() };
+                }
+                if (this.isKw('counter')) {              // set counter "name" (=|+=) e
+                    this.next();
+                    const name = this.expectString('a counter name');
+                    if (!this.isOp('=') && !this.isOp('+=')) throw this.err("Expected '=' or '+=' after the counter's name");
+                    return { type: 'Action', action: 'set_counter', name, op: this.next().value, value: this.parseExpr() };
+                }
                 const slotTok = this.peek();
                 if (slotTok.type !== 'ident') throw this.err("Expected 'modifier' or a slot name after 'set'");
                 this.next();
@@ -837,6 +866,7 @@ class Parser {
             }
             case 'cancel': {
                 this.next();
+                if (this.isKw('change')) { this.next(); return { type: 'Action', action: 'cancel_change' }; }
                 this.expectKw('modifier');
                 return { type: 'Action', action: 'cancel_modifier', name: this.expectString('a modifier name') };
             }
@@ -891,9 +921,72 @@ class Parser {
                 this.next();
                 return { type: 'Action', action: 'clear_status', name: this.expectString('a status name') };
             }
+            // --- a ship in play: effects (one record each) ---
+            case 'lose': {                               // lose <pool> <expr> [cause "…"]
+                this.next();
+                const a = { type: 'Action', action: 'lose', pool: this.parsePool(), value: this.parseExpr(), cause: null };
+                if (this.isKw('cause')) { this.next(); a.cause = this.expectString('a cause'); }
+                return a;
+            }
+            case 'restore': { this.next(); return { type: 'Action', action: 'restore', pool: this.parsePool(), value: this.parseExpr() }; }
+            case 'component': { this.next(); return this.parseComponentEffect(); }
+            // --- and intercepts: what a ship_change.BEFORE rule does to the change (the compiler checks where) ---
+            case 'reduce': {                             // reduce change by <expr> [min <expr>]
+                this.next();
+                this.expectKw('change');
+                this.expectKw('by');
+                const a = { type: 'Action', action: 'reduce_change', value: this.parseExpr(), min: null };
+                if (this.isKw('min')) { this.next(); a.min = this.parseExpr(); }
+                return a;
+            }
+            case 'replace': {                            // replace change with <effect>
+                this.next();
+                this.expectKw('change');
+                this.expectKw('with');
+                const at = this.peek();
+                const effect = this.parseAction(atEnd);
+                if (!EFFECT_ACTIONS.includes(effect.action)) throw this.err("Expected an effect after 'with' (lose, restore, component, set counter, apply_status, clear_status, roll_on or require_test)", at);
+                return { type: 'Action', action: 'replace_change', effect };
+            }
             default:
                 throw this.err(`Unknown action '${kw}'`);
         }
+    }
+
+    /** One word from a fixed list, or an error that shows the list. */
+    parseWord(list, what) {
+        const t = this.peek();
+        if (t.type !== 'ident') throw this.err(`Expected a ${what} (one of: ${list.join(', ')})`);
+        if (!list.includes(t.value)) throw this.err(`Unknown ${what} '${t.value}' (one of: ${list.join(', ')})`);
+        return this.next().value;
+    }
+    parsePool() { return this.parseWord(LOSS_POOLS, 'pool'); }
+
+    // component <selector> ( becomes <state> | gains <flag> | loses <flag> )
+    parseComponentEffect() {
+        const selector = this.parseSelector();
+        const a = { type: 'Action', action: 'component', selector };
+        if (this.isKw('becomes')) { this.next(); a.state = this.parseWord(COMPONENT_STATES, 'component state'); }
+        else if (this.isKw('gains') || this.isKw('loses')) { a.on = this.next().value === 'gains'; a.flag = this.parseWord(COMPONENT_FLAGS, 'component flag'); }
+        else throw this.err("Expected 'becomes', 'gains' or 'loses' after the component");
+        return a;
+    }
+
+    // chosen | this | struck | random ["type"] | named("…") | of_type("…")
+    parseSelector() {
+        const t = this.peek();
+        const word = t.type === 'ident' ? t.value : null;
+        if (BARE_SELECTORS.includes(word)) { this.next(); return { by: word }; }
+        if (word === 'random') {
+            this.next();
+            return this.peek().type === 'string' ? { by: 'random', type: this.next().value } : { by: 'random' };
+        }
+        if (word === null || !Object.hasOwn(NAMED_SELECTORS, word)) throw this.err('Expected a component selector (chosen, this, struck, random ["type"], named("…"), of_type("…"))');
+        this.next();
+        this.expectPunct('(');
+        const text = this.expectString(`a component ${NAMED_SELECTORS[word]}`);
+        this.expectPunct(')');
+        return { by: word, [NAMED_SELECTORS[word]]: text };
     }
 
     // What follows `declare` (also the bare statements of a `keyword` block: builtin, counts_as, …).
