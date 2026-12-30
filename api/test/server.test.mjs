@@ -10,6 +10,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { app } from '../server.mjs';
+import { GET_ROUTES, POST_ROUTES } from '../lib/api-router.mjs';
 
 let server, base;
 
@@ -282,6 +283,29 @@ test('POST /api/resolve resolves an engagement (attack → reaction → soak)', 
 test('GET unknown route returns 404', async () => {
     const res = await fetch(`${base}/api/does-not-exist`);
     assert.equal(res.status, 404);
+});
+
+// --- every dispatch route is served ------------------------------------------
+test('every POST route of the router is served over Express', async () => {
+    assert.ok(POST_ROUTES.includes('/api/ship'));
+    assert.ok(POST_ROUTES.includes('/api/ship/action'));
+    // these two answer with their own status, so they sit outside the POST table
+    assert.ok(POST_ROUTES.includes('/api/rules/validate'));
+    assert.ok(POST_ROUTES.includes('/api/character/validate'));
+    for (const path of POST_ROUTES) {
+        const res = await postJson(path, {});
+        await res.text();
+        assert.notEqual(res.status, 404, `POST ${path} is not served`);
+    }
+});
+
+test('every GET route of the router is served over Express', async () => {
+    assert.ok(GET_ROUTES.includes('/api/prose'));
+    for (const path of GET_ROUTES) {
+        const res = await fetch(`${base}${path}`);
+        await res.text();
+        assert.equal(res.status, 200, `GET ${path} is not served`);
+    }
 });
 
 // --- /api/chargen/* over HTTP (the Builder page's transport) -----------------

@@ -412,6 +412,17 @@ function validateRules(body) {
     }
 }
 
+/** POST endpoints that choose their own status: each returns { status, body }. */
+const POST_OWN_STATUS = {
+    '/api/rules/validate': validateRules,
+    '/api/character/validate': validateCharacterRoute,
+};
+
+/** Every path dispatch() answers, by verb. A transport that registers routes
+ *  one by one (Express) loops over these, so it cannot miss one. */
+export const GET_ROUTES = Object.keys(GET);
+export const POST_ROUTES = [...Object.keys(POST_OWN_STATUS), ...Object.keys(POST)];
+
 /**
  * Resolve one API call. `path` is the pathname only (no query string).
  * Returns { status, body } — never throws.
@@ -436,8 +447,7 @@ export function dispatch(method, path, body = {}) {
         } catch (err) { return { status: 400, body: { error: err.message } }; }
     }
     if (verb === 'POST') {
-        if (path === '/api/rules/validate') return validateRules(body ?? {});
-        if (path === '/api/character/validate') return validateCharacterRoute(body ?? {});
+        if (Object.hasOwn(POST_OWN_STATUS, path)) return POST_OWN_STATUS[path](body ?? {});
         const fn = POST[path];
         if (!fn) return { status: 404, body: { error: `Unknown endpoint ${path}` } };
         try { return { status: 200, body: fn(body ?? {}) }; }
