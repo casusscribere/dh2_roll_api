@@ -86,4 +86,4 @@ export const POLICIES = Object.freeze({
     }),
 });
 
-export const policyFor = (system) => POLICIES[system] ?? POLICIES.dh2;
+export const policyFor = (system) => (Object.hasOwn(POLICIES, system) ? POLICIES[system] : POLICIES.dh2);

@@ -48,3 +48,7 @@ test('each policy lists its action types: the RT lines add the ship ones', () =>
     assert.deepEqual(policyFor('rt1').actionTypes, ship);
     assert.deepEqual(policyFor('rt2').actionTypes, ship);
 });
+
+test('a system named like an inherited property is unknown, so it is DH2', () => {
+    for (const name of ['constructor', 'toString', '__proto__', undefined, null]) assert.equal(policyFor(name).system, 'dh2');
+});
