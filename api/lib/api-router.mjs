@@ -112,9 +112,10 @@ const GET = {
 // The caller brings the rules (DSL packages: book, campaign, …). They are compiled once and kept by content, so later
 // calls send only the key the first one returned (`dslKey`). Ships are data; nothing here knows a voidship rule.
 // dslKey -> { text, registry, index, registers, actions }; the last few rule sets. The registry holds the set's effects
-// and roll_tables, `actions` its action declarations. FNV-1a is fast but not collision-resistant (and the
-// neutral bundle has no crypto), so an entry is reused only when its rule text matches exactly, and every new rule
-// set gets a key no other entry has: a crafted colliding rule set can never be served, or replace, someone else's.
+// and roll_tables, `actions` its action declarations (look one up with findAction).
+// FNV-1a is fast but not collision-resistant (and the neutral bundle has no crypto), so an entry is reused only
+// when its rule text matches exactly, and every new rule set gets a key no other entry has: a crafted colliding rule
+// set can never be served, or replace, someone else's.
 const SHIP_RULES = new Map();
 export const _SHIP_RULES = SHIP_RULES;              // tests only
 let shipSeq = 0;
@@ -137,7 +138,7 @@ function shipRules(body) {
         const gone = (e) => reps.some(([id, ref]) => (id === e.qualifiedId || id === e.ruleId) && (ref === null || ref === e.ref));
         registry.addAll(effects.filter((e) => !gone(e)));
         registry.addTables(programs.flatMap(compileTables));      // a later file's table replaces an earlier one of the same name
-        SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry), registers: registers.toJSON(), actions: programs.flatMap(compileActions) });
+        SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry), registers: registers.toJSON(), actions: programs.flatMap((p) => compileActions(p)) });
         while (SHIP_RULES.size > 4) SHIP_RULES.delete(SHIP_RULES.keys().next().value);
         return [key, SHIP_RULES.get(key)];
     }
@@ -405,7 +406,9 @@ function validateRules(body) {
     try {
         // type-checked INSIDE the try so a wrong-typed `rules` takes the same
         // 400 { ok, error } path as a compile failure, minus line/col (D-6).
-        const effects = compile(dslText(body?.rules, 'rules') ?? '');
+        const text = dslText(body?.rules, 'rules') ?? '';
+        const effects = compile(text);
+        compileTables(text); compileActions(text);                // their load-time checks too
         return {
             status: 200,
             body: {

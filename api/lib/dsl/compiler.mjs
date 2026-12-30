@@ -13,6 +13,7 @@ import { parse } from './parser.mjs';
 import { DslError } from './tokenizer.mjs';
 import { CHECKPOINTS } from '../pipeline.mjs';
 import { FACTS, FUNCTIONS, evalNode, applyAction, collectNames } from './interpreter.mjs';
+import { policyFor } from '../policies.mjs';
 import { Registers, liftConditions, checkTypedAction, typedItem } from './typed-modifiers.mjs';
 import { SCOPED_FACTS, SCOPED_FUNCTIONS, SCOPE_NAMES, SLOT_DEFS, FLAG_DEFS, FUNCTION_ARITY, FUNCTION_DEFS } from './vocabulary.mjs';
 
@@ -52,6 +53,86 @@ const collectFromAction = (a, acc) => {
 };
 
 /**
+ * The load-time checks on a list of branches ({ when?, actions }): every fact, function, scope, slot and flag they
+ * name exists, and every call passes the arguments its vocabulary entry declares. `where` ({ label, line, col })
+ * names the declaration in the error.
+ */
+function checkBranches(branches, where) {
+    // Validate every referenced name across all branches.
+    const names = { facts: new Set(), calls: new Set(), scopedFacts: new Set(), scopedCalls: new Set(), callNodes: [] };
+    for (const br of branches) {
+        if (br.when) collectNames(br.when, names);
+        for (const a of br.actions) collectFromAction(a, names);
+    }
+    for (const f of names.facts) {
+        if (!(f in FACTS)) throw new DslError(`Unknown fact '${f}' in ${where.label}`, where.line, where.col);
+    }
+    for (const c of names.calls) {
+        if (!(c in FUNCTIONS)) throw new DslError(`Unknown function '${c}()' in ${where.label}`, where.line, where.col);
+    }
+    // Scoped paths (Stage 2): the scope must exist AND the fact/function must be
+    // available in that scope (e.g. `target.tb` yes; `target.jam_threshold` no).
+    for (const sf of names.scopedFacts) {
+        const [scope, f] = sf.split('.');
+        if (!SCOPE_NAMES.includes(scope)) throw new DslError(`Unknown scope '${scope}' in ${where.label} (scopes: ${SCOPE_NAMES.join(', ')})`, where.line, where.col);
+        if (!(f in SCOPED_FACTS[scope])) throw new DslError(`Fact '${f}' is not available in scope '${scope}' in ${where.label}`, where.line, where.col);
+    }
+    for (const sc of names.scopedCalls) {
+        const [scope, c] = sc.split('.');
+        if (!SCOPE_NAMES.includes(scope)) throw new DslError(`Unknown scope '${scope}' in ${where.label} (scopes: ${SCOPE_NAMES.join(', ')})`, where.line, where.col);
+        if (!(c in SCOPED_FUNCTIONS[scope])) throw new DslError(`Function '${c}()' is not available in scope '${scope}' in ${where.label}`, where.line, where.col);
+    }
+    // Call ARITY (finding D-2): the vocabulary declares each function's params,
+    // so a mis-called function fails HERE — at rule-load time — instead of
+    // evaluating to undefined and writing NaN into the context mid-combat. Runs
+    // after the name checks, so an unknown function still reports as unknown.
+    for (const node of names.callNodes) {
+        const arity = FUNCTION_ARITY[node.name];
+        if (!arity) continue;                                // unknown → already reported above
+        // a parameter with a fixed list of values (slot names, hull classes): a literal is checked here
+        (ARG_LISTS[node.name] ?? []).forEach((list, i) => {
+            const arg = node.args[i];
+            if (!list || arg?.type !== 'String') return;
+            for (const v of arg.value.split(',').map((x) => x.trim()).filter(Boolean)) {
+                if (!list.includes(v)) throw new DslError(`${node.name}(): unknown name "${v}" in ${where.label} (one of: ${list.join(', ')})`, where.line, where.col);
+            }
+        });
+        const got = node.args.length;
+        if (got < arity.min || got > arity.max) {
+            throw new DslError(
+                `Function '${node.name}()' expects ${arityPhrase(arity)}, got ${got} in ${where.label} (signature: ${SIGNATURES[node.name]})`,
+                where.line, where.col);
+        }
+    }
+    // Slots / flags (Stage 3): validate against the registered tables, incl. the
+    // slot's allowed modes (e.g. `set jam_threshold += …` is rejected).
+    for (const br of branches) {
+        for (const a of br.actions) {
+            if (a.action === 'set_slot') {
+                const slot = SLOT_DEFS[a.slot];
+                if (!slot) throw new DslError(`Unknown slot '${a.slot}' in ${where.label} (slots: ${Object.keys(SLOT_DEFS).join(', ')})`, where.line, where.col);
+                // A hand-built AST may omit `op`; the check and the MESSAGE must
+                // name the same operator (finding D-7 — it used to report
+                // 'undefined' while actually testing '=').
+                const op = a.op ?? '=';
+                if (!slot.modes.includes(op)) throw new DslError(`Slot '${a.slot}' does not support '${op}' in ${where.label} (modes: ${slot.modes.join(', ')})`, where.line, where.col);
+            } else if (a.action === 'set_flag' && !FLAG_DEFS[a.flag]) {
+                throw new DslError(`Unknown flag '${a.flag}' in ${where.label} (flags: ${Object.keys(FLAG_DEFS).join(', ')})`, where.line, where.col);
+            }
+        }
+    }
+}
+
+/** checkBranches for action lists outside a rule (table rows, action outcomes), where `modify` and `note` have no meaning. */
+function checkLooseBranches(branches, where) {
+    for (const br of branches) {
+        const typed = br.actions.find((a) => TYPED.has(a.action));
+        if (typed) throw new DslError(`'${typed.action}' belongs in a rule at ship_build.MODIFIERS, not in ${where.label}`, where.line, where.col);
+    }
+    checkBranches(branches, where);
+}
+
+/**
  * Compile one Rule AST node into an array of Effects — one per `when … then …`
  * branch. All branches of a rule share the same `ruleId` (so the UI can toggle
  * the whole rule with one click) but get distinct effect `id`s when there is
@@ -82,69 +163,7 @@ export function compileRule(rule, pkg = null, registers = NO_REGISTERS) {
         br._typed = true;
     }
 
-    // Validate every referenced name across all branches.
-    const names = { facts: new Set(), calls: new Set(), scopedFacts: new Set(), scopedCalls: new Set(), callNodes: [] };
-    for (const br of rule.branches) {
-        if (br.when) collectNames(br.when, names);
-        for (const a of br.actions) collectFromAction(a, names);
-    }
-    for (const f of names.facts) {
-        if (!(f in FACTS)) throw new DslError(`Unknown fact '${f}' in rule "${rule.name}"`, rule.line, rule.col);
-    }
-    for (const c of names.calls) {
-        if (!(c in FUNCTIONS)) throw new DslError(`Unknown function '${c}()' in rule "${rule.name}"`, rule.line, rule.col);
-    }
-    // Scoped paths (Stage 2): the scope must exist AND the fact/function must be
-    // available in that scope (e.g. `target.tb` yes; `target.jam_threshold` no).
-    for (const sf of names.scopedFacts) {
-        const [scope, f] = sf.split('.');
-        if (!SCOPE_NAMES.includes(scope)) throw new DslError(`Unknown scope '${scope}' in rule "${rule.name}" (scopes: ${SCOPE_NAMES.join(', ')})`, rule.line, rule.col);
-        if (!(f in SCOPED_FACTS[scope])) throw new DslError(`Fact '${f}' is not available in scope '${scope}' in rule "${rule.name}"`, rule.line, rule.col);
-    }
-    for (const sc of names.scopedCalls) {
-        const [scope, c] = sc.split('.');
-        if (!SCOPE_NAMES.includes(scope)) throw new DslError(`Unknown scope '${scope}' in rule "${rule.name}" (scopes: ${SCOPE_NAMES.join(', ')})`, rule.line, rule.col);
-        if (!(c in SCOPED_FUNCTIONS[scope])) throw new DslError(`Function '${c}()' is not available in scope '${scope}' in rule "${rule.name}"`, rule.line, rule.col);
-    }
-    // Call ARITY (finding D-2): the vocabulary declares each function's params,
-    // so a mis-called function fails HERE — at rule-load time — instead of
-    // evaluating to undefined and writing NaN into the context mid-combat. Runs
-    // after the name checks, so an unknown function still reports as unknown.
-    for (const node of names.callNodes) {
-        const arity = FUNCTION_ARITY[node.name];
-        if (!arity) continue;                                // unknown → already reported above
-        // a parameter with a fixed list of values (slot names, hull classes): a literal is checked here
-        (ARG_LISTS[node.name] ?? []).forEach((list, i) => {
-            const arg = node.args[i];
-            if (!list || arg?.type !== 'String') return;
-            for (const v of arg.value.split(',').map((x) => x.trim()).filter(Boolean)) {
-                if (!list.includes(v)) throw new DslError(`${node.name}(): unknown name "${v}" in rule "${rule.name}" (one of: ${list.join(', ')})`, rule.line, rule.col);
-            }
-        });
-        const got = node.args.length;
-        if (got < arity.min || got > arity.max) {
-            throw new DslError(
-                `Function '${node.name}()' expects ${arityPhrase(arity)}, got ${got} in rule "${rule.name}" (signature: ${SIGNATURES[node.name]})`,
-                rule.line, rule.col);
-        }
-    }
-    // Slots / flags (Stage 3): validate against the registered tables, incl. the
-    // slot's allowed modes (e.g. `set jam_threshold += …` is rejected).
-    for (const br of rule.branches) {
-        for (const a of br.actions) {
-            if (a.action === 'set_slot') {
-                const slot = SLOT_DEFS[a.slot];
-                if (!slot) throw new DslError(`Unknown slot '${a.slot}' in rule "${rule.name}" (slots: ${Object.keys(SLOT_DEFS).join(', ')})`, rule.line, rule.col);
-                // A hand-built AST may omit `op`; the check and the MESSAGE must
-                // name the same operator (finding D-7 — it used to report
-                // 'undefined' while actually testing '=').
-                const op = a.op ?? '=';
-                if (!slot.modes.includes(op)) throw new DslError(`Slot '${a.slot}' does not support '${op}' in rule "${rule.name}" (modes: ${slot.modes.join(', ')})`, rule.line, rule.col);
-            } else if (a.action === 'set_flag' && !FLAG_DEFS[a.flag]) {
-                throw new DslError(`Unknown flag '${a.flag}' in rule "${rule.name}" (flags: ${Object.keys(FLAG_DEFS).join(', ')})`, rule.line, rule.col);
-            }
-        }
-    }
+    checkBranches(rule.branches, { label: `rule "${rule.name}"`, line: rule.line, col: rule.col });
 
     // `set pen += …` writes to a named penetration-modifier slot; default it to
     // the rule's display name (e.g. "Razor Sharp" → "razor sharp").
@@ -216,12 +235,14 @@ export function programInfo(src) {
 }
 
 /** Compile one roll_table AST node into a runtime table: { name, die, rows }.
- *  Rows are sorted; a reversed range is rejected. Each row carries `actions` (its `then` list, or []). */
+ *  Rows are sorted; a reversed range is rejected, and so is a `then` list that names something unknown.
+ *  Each row carries `actions` (its `then` list, or []). */
 export function compileTable(table) {
     const rows = table.rows.map((r) => ({ ...r, actions: r.actions ?? [] })).sort((a, b) => a.lo - b.lo);
     for (const r of rows) {
         if (r.hi < r.lo) throw new DslError(`Table "${table.name}" has a reversed range ${r.lo}-${r.hi}`, table.line, table.col);
     }
+    checkLooseBranches(rows, { label: `table "${table.name}"`, line: table.line, col: table.col });
     return { name: table.name, die: table.die, rows };
 }
 
@@ -246,11 +267,32 @@ export function compileSpecLists(src, base = []) {
     return [...merged.values()];
 }
 
-/** Compile the action declarations: [{ name, type, attack }]. These are the
- *  Actions taxonomy (hooked via is_action()/action_type()), compiled once at load. */
-export function compileActions(src) {
+/** Compile the action declarations: [{ name, type, subtypes, system, granted, page, inputs, test, outcomes }].
+ *  `name`/`type`/`subtypes` are the Actions taxonomy (hooked via is_action()/action_type()), compiled once at load.
+ *  The type must be one the rule system knows: `system`, else the file's package system, else dh2. */
+export function compileActions(src, { system = null } = {}) {
     const program = typeof src === 'string' ? parse(src) : src;
-    return (program.actions ?? []).map((a) => ({ name: a.name, type: a.actionType, subtypes: a.subtypes ?? [] }));
+    const line = system ?? program.package?.system ?? 'dh2';
+    const types = policyFor(line).actionTypes;
+    return (program.actions ?? []).map((a) => {
+        if (!types.includes(a.actionType)) {
+            const at = a.typeAt ?? a;
+            throw new DslError(`Expected an action type (${types.join(' | ')})`, at.line, at.col);
+        }
+        const test = a.test ?? null;
+        const outcomes = {
+            success: a.outcomes?.success ?? [],
+            perDegree: a.outcomes?.perDegree ?? [],
+            failure: a.outcomes?.failure ?? [],
+        };
+        checkLooseBranches(
+            [{ when: test?.modifier, actions: [] }, ...Object.values(outcomes).map((actions) => ({ actions }))],
+            { label: `action "${a.name}"`, line: a.line, col: a.col });
+        return {
+            name: a.name, type: a.actionType, subtypes: a.subtypes ?? [], system: line,
+            granted: a.granted ?? false, page: a.meta?.page ?? null, inputs: a.inputs ?? [], test, outcomes,
+        };
+    });
 }
 
 /**

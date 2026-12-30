@@ -38,6 +38,12 @@ const byName = (name) => {
 export function registerActions(list = []) {
     for (const a of list) if (a && a.name) ACTIONS[a.name] = { type: a.type, subtypes: a.subtypes ?? [] };
 }
+/** The action called `name` (any case) in a list from compileActions, or undefined. When several files of a rule set
+ *  declare the same name the later one wins, as with roll_tables. */
+export const findAction = (actions, name) => {
+    const wanted = String(name ?? '').toLowerCase();
+    return (actions ?? []).findLast((a) => a.name.toLowerCase() === wanted);
+};
 /** Names of every known action (defaults + DSL-declared), for the UI/API. */
 export const availableActions = () => Object.keys(ACTIONS).sort();
 

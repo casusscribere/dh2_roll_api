@@ -28,7 +28,10 @@ const RULE_KINDS = new Set([
     'component', 'hull', 'ship',                                   // ship_build labels (RT voidships)
 ]);
 // `roll_table` and `action` are top-level DECLARATIONS, not checkpoint rules.
-const ACTION_TYPES = new Set(['Half', 'Full', 'Reaction', 'Free']);
+/** What an action declaration's `input` may ask the caller for. */
+const ACTION_INPUTS = ['component', 'target', 'weapon', 'number'];
+/** The words that open a clause in an action declaration's body. */
+const ACTION_BODY_KEYWORDS = new Set(['type', 'attack', 'subtype', 'granted', 'meta', 'input', 'test', 'success', 'per', 'failure']);
 /** The current (and only accepted) grammar version. dsl 1/2 text — kind aliases
  *  (status/generic/rule), prefixed alias facts (target_*, opposing_*), and the
  *  thin sugar verbs — was removed; `tools/migrate-dsl.mjs` rewrites old files. */
@@ -390,39 +393,101 @@ class Parser {
         return a;
     }
 
-    // action "Name" { type Half|Full|Reaction|Free  [attack] [subtype <name>]* }
-    //   `attack` is sugar for `subtype attack` — the key subtype many rules read.
+    // action "Name" { type <Type>  [attack] [subtype <name>]*  [granted] [meta { … }] [input <kind>, …]
+    //                 [test "Skill" <expr> [with stat("…")] [opposed "Skill" [with stat("…")]]]
+    //                 [success then …] [per degree then …] [failure then …] }
+    //   `attack` is sugar for `subtype attack` — the key subtype many rules read. Which types exist depends on
+    //   the rule system, so the compiler checks the type (`typeAt` is its position).
     parseActionDecl() {
         const kw = this.expectKw('action');
         const name = this.expectString('a quoted action name');
         this.expectPunct('{');
-        let actionType = null;
-        const subtypes = [];
-        const addSub = (s) => { if (!subtypes.includes(s)) subtypes.push(s); };
+        const decl = {
+            type: 'ActionDecl', name, actionType: null, typeAt: null, subtypes: [], granted: false, meta: null, inputs: [],
+            test: null, outcomes: { success: null, perDegree: null, failure: null }, line: kw.line, col: kw.col,
+        };
+        const addSub = (s) => { if (!decl.subtypes.includes(s)) decl.subtypes.push(s); };
+        const outcome = (key, clause, at) => {
+            if (decl.outcomes[key]) throw this.err(`Duplicate '${clause}' clause`, at);
+            this.expectKw('then');
+            decl.outcomes[key] = this.parseActionList(() => this.atActionBodyKeyword());
+        };
         while (!this.isPunct('}')) {
             if (this.atEof()) throw this.err("Unterminated action (expected '}')");
-            if (this.isKw('type')) {
-                this.next();
-                const t = this.peek();
-                if (t.type !== 'ident' || !ACTION_TYPES.has(t.value)) throw this.err('Expected an action type (Half | Full | Reaction | Free)');
-                this.next();
-                actionType = t.value;
-            } else if (this.isKw('attack')) {
-                this.next();
-                addSub('attack');
-            } else if (this.isKw('subtype')) {
-                this.next();
-                const t = this.peek();
-                if (t.type !== 'ident' && t.type !== 'string') throw this.err('Expected a subtype name after subtype');
-                this.next();
-                addSub(t.value);
-            } else {
-                throw this.err("Unexpected clause in action body (expected 'type', 'attack' or 'subtype')");
+            const at = this.peek();
+            if (!this.atActionBodyKeyword()) {
+                throw this.err("Unexpected clause in action body (expected 'type', 'attack', 'subtype', 'granted', 'meta', 'input', 'test', 'success', 'per degree' or 'failure')");
+            }
+            if (at.value === 'meta') { decl.meta = this.parseMeta(); continue; }
+            this.next();
+            switch (at.value) {
+                case 'type': {
+                    const t = this.peek();
+                    if (t.type !== 'ident') throw this.err('Expected an action type after type');
+                    this.next();
+                    decl.actionType = t.value;
+                    decl.typeAt = { line: t.line, col: t.col };
+                    break;
+                }
+                case 'attack': addSub('attack'); break;
+                case 'subtype': {
+                    const t = this.peek();
+                    if (t.type !== 'ident' && t.type !== 'string') throw this.err('Expected a subtype name after subtype');
+                    this.next();
+                    addSub(t.value);
+                    break;
+                }
+                case 'granted': decl.granted = true; break;
+                case 'input':
+                    decl.inputs.push(this.parseInputKind());
+                    while (this.isPunct(',')) { this.next(); decl.inputs.push(this.parseInputKind()); }
+                    break;
+                case 'test':
+                    if (decl.test) throw this.err("Duplicate 'test' clause", at);
+                    decl.test = this.parseActionTest();
+                    break;
+                case 'success': outcome('success', 'success', at); break;
+                case 'per': this.expectKw('degree'); outcome('perDegree', 'per degree', at); break;
+                case 'failure': outcome('failure', 'failure', at); break;
             }
         }
         this.expectPunct('}');
-        if (!actionType) throw new DslError(`Action "${name}" is missing a 'type' clause`, kw.line, kw.col);
-        return { type: 'ActionDecl', name, actionType, subtypes, line: kw.line, col: kw.col };
+        if (!decl.actionType) throw new DslError(`Action "${name}" is missing a 'type' clause`, kw.line, kw.col);
+        return decl;
+    }
+
+    atActionBodyKeyword() { const t = this.peek(); return t.type === 'ident' && ACTION_BODY_KEYWORDS.has(t.value); }
+
+    parseInputKind() {
+        const t = this.peek();
+        if (t.type !== 'ident') throw this.err(`Expected an input (${ACTION_INPUTS.join(', ')})`);
+        if (!ACTION_INPUTS.includes(t.value)) throw this.err(`Unknown input '${t.value}' (one of: ${ACTION_INPUTS.join(', ')})`);
+        return this.next().value;
+    }
+
+    // "Skill" <modifier-expr> [with stat("…")] [opposed "Skill" [with stat("…")]]
+    parseActionTest() {
+        const skill = this.expectString('the skill or characteristic to test');
+        const modifier = this.parseExpr();
+        const stat = this.parseWithStat();
+        let opposed = null;
+        if (this.isKw('opposed')) {
+            this.next();
+            const other = this.expectString("the opponent's skill or characteristic");
+            opposed = { skill: other, stat: this.parseWithStat() };
+        }
+        return { skill, modifier, stat, opposed };
+    }
+
+    // [with stat("…")] — a ship stat used in place of a characteristic; null when absent
+    parseWithStat() {
+        if (!this.isKw('with')) return null;
+        this.next();
+        this.expectKw('stat');
+        this.expectPunct('(');
+        const stat = this.expectString('a stat name');
+        this.expectPunct(')');
+        return stat;
     }
 
     // spec_list "Name" [open] { "A", "B", … } — a SPECIALIZATION SET for a
@@ -567,31 +632,7 @@ class Parser {
             // (repeatable) declares when a rule runs: BUILD (checks, editor only),
             // DERIVE (fixed stat contributions) or PLAY (situational); consumers
             // register only the phases they need. Absent = untagged (meta.phases unset).
-            this.next();
-            this.expectPunct('{');
-            const meta = { page: null, ref: null, source: null };
-            while (!this.isPunct('}')) {
-                if (this.atEof()) throw this.err("Unterminated meta (expected '}')");
-                if (this.isKw('page')) {
-                    this.next();
-                    const n = this.peek();
-                    if (n.type !== 'number') throw this.err('Expected a page number after page');
-                    this.next();
-                    meta.page = n.value;
-                } else if (this.isKw('ref')) { this.next(); meta.ref = this.expectString('a reference string'); }
-                else if (this.isKw('source')) { this.next(); meta.source = this.expectString('a source book name'); }
-                else if (this.isKw('phase')) {
-                    this.next();
-                    const at = this.peek();
-                    const ph = this.expectString('a phase (BUILD, DERIVE or PLAY)');
-                    if (!RULE_PHASES.includes(ph)) throw this.err(`Unknown phase "${ph}" (expected BUILD, DERIVE or PLAY)`, at);
-                    meta.phases ??= [];
-                    if (!meta.phases.includes(ph)) meta.phases.push(ph);
-                }
-                else throw this.err("Unexpected clause in meta body (expected 'page', 'ref', 'source' or 'phase')");
-            }
-            this.expectPunct('}');
-            rule.meta = meta;
+            rule.meta = this.parseMeta();
         } else if (this.isKw('when')) {
             this.next();
             const when = this.parsePredicate();
@@ -606,11 +647,41 @@ class Parser {
         }
     }
 
-    parseActionList() {
+    // meta { … }, with the parser at `meta` (rules and action declarations share it)
+    parseMeta() {
+        this.next();
+        this.expectPunct('{');
+        const meta = { page: null, ref: null, source: null };
+        while (!this.isPunct('}')) {
+            if (this.atEof()) throw this.err("Unterminated meta (expected '}')");
+            if (this.isKw('page')) {
+                this.next();
+                const n = this.peek();
+                if (n.type !== 'number') throw this.err('Expected a page number after page');
+                this.next();
+                meta.page = n.value;
+            } else if (this.isKw('ref')) { this.next(); meta.ref = this.expectString('a reference string'); }
+            else if (this.isKw('source')) { this.next(); meta.source = this.expectString('a source book name'); }
+            else if (this.isKw('phase')) {
+                this.next();
+                const at = this.peek();
+                const ph = this.expectString('a phase (BUILD, DERIVE or PLAY)');
+                if (!RULE_PHASES.includes(ph)) throw this.err(`Unknown phase "${ph}" (expected BUILD, DERIVE or PLAY)`, at);
+                meta.phases ??= [];
+                if (!meta.phases.includes(ph)) meta.phases.push(ph);
+            }
+            else throw this.err("Unexpected clause in meta body (expected 'page', 'ref', 'source' or 'phase')");
+        }
+        this.expectPunct('}');
+        return meta;
+    }
+
+    /** action { ";" action }. `atEnd` says whether the parser is at a word that opens the surrounding body's next clause. */
+    parseActionList(atEnd = () => this.atClauseKeyword()) {
         const actions = [this.parseAction()];
         while (this.isPunct(';')) {
             this.next();
-            if (this.isPunct('}') || this.atClauseKeyword()) break; // trailing ';' before a new branch / end
+            if (this.isPunct('}') || atEnd()) break; // trailing ';' before a new branch / end
             if (this.peek().type === 'number') break;               // … or before a roll_table's next row
             actions.push(this.parseAction());
         }

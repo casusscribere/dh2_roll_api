@@ -86,14 +86,33 @@ table_row   = INT [ "-" INT ] ":" STRING [ "=>" STRING { "," STRING } ]
                statuses are applied to the target when that row is rolled. `then`
                lists effects the row carries: the compiled row and the resolved roll
                hold them as `actions`, for the caller to run. The attack, parry and
-               power flows do not run them. *)
+               power flows do not run them.
+               These lists, and an action's outcome lists, are checked at load like a
+               rule's: an unknown name is an error. `modify` and `note` are refused. *)
 
 (* --- action declaration: the Actions taxonomy, compiled once at load --- *)
-action_decl = "action" STRING "{" { "type" action_type | "attack" | "subtype" IDENT } "}" ;
-action_type = "Half" | "Full" | "Reaction" | "Free" ;
+action_decl = "action" STRING "{" { "type" IDENT | "attack" | "subtype" IDENT | "granted"
+            | "meta" "{" … "}"                     (* as in a rule *)
+            | "input" input { "," input }
+            | "test" STRING expr [ with_stat ] [ "opposed" STRING [ with_stat ] ]
+            | "success" "then" action_list | "per" "degree" "then" action_list
+            | "failure" "then" action_list } "}" ;
+input       = "component" | "target" | "weapon" | "number" ;
+with_stat   = "with" "stat" "(" STRING ")" ;
+action_list = action { ";" action } ;
             (* `type` required. `attack` is sugar for `subtype attack` — the key
                subtype, read via is_attack / action_subtype("…") (e.g. Defensive's
-               -10 to attacks). Hooked via is_action("…"), action_type, is_reaction(). *)
+               -10 to attacks). Hooked via is_action("…"), action_type, is_reaction().
+               The compiler checks the type against the rule system (the package's
+               `system`, else dh2): dh2 has Half, Full, Reaction, Free; rt1 and rt2
+               add Manoeuvre, Shooting, Extended.
+               `granted`: the action must be granted before it can be used. `input`:
+               what the caller supplies. `test`: the skill, its modifier, and
+               optionally a stat to use and an opposing skill. `success`, `per degree`
+               and `failure` list the effects of the test. `test` and each outcome may
+               appear once. The compiled action holds all of this as data; nothing
+               runs it at load. When several files of one rule set declare the same
+               action, the later one wins. *)
 
 (* --- activation predicate: boolean over whitelisted facts --- *)
 predicate   = orExpr ;
@@ -375,4 +394,12 @@ roll_table "Hallucinogenic Effects" {
 // An action declaration — the Actions taxonomy, compiled once at load.
 action "Standard Attack" { type Half attack }
 action "Parry"           { type Reaction }
+
+// An action with a body (type Extended needs a package with system "rt1" or "rt2").
+action "Invented Drill" {
+  type Extended  input component
+  test "Tech-Use" -10
+  success then emit "Done", "The component works again."
+  failure then emit "Delayed"
+}
 ```

@@ -180,6 +180,7 @@ export function buildRegistry(customRules, disabledIds = []) {
     const disabled = new Set(disabledIds);
     // The user layer compiles first so its `replaces` can filter the core layer.
     const custom = (customRules && String(customRules).trim()) ? compile(customRules) : [];
+    if (customRules) compileActions(customRules);   // not registered, but a bad declaration is an error
     const replaced = new Set(custom.flatMap((e) => e.replaces ?? []));
     // Drop by ruleId / effect id (toggles), or by qualifiedId / ruleId (replaces).
     const keep = (effects) => effects.filter((e) =>

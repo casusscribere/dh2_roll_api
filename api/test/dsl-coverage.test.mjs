@@ -183,13 +183,13 @@ test('parser: package body rejects unknown clauses and unterminated bodies', () 
 
 test('parser: action body rejects an unknown clause with position', () => {
     throwsDsl(() => parse('action "Suppress" {\n  type Full\n  wibble\n}'), {
-        message: /^Unexpected clause in action body \(expected 'type', 'attack' or 'subtype'\)$/,
+        message: /^Unexpected clause in action body \(expected 'type', 'attack', 'subtype', 'granted', 'meta', 'input', 'test', 'success', 'per degree' or 'failure'\)$/,
         line: 3, col: 3,
     });
 });
 
-test('parser: action `type` must be one of the four action types', () => {
-    throwsDsl(() => parse('action "X" { type Instant }'), {
+test('action `type` must be one of the four action types (checked by compileActions: the types are the system\'s)', () => {
+    throwsDsl(() => compileActions('action "X" { type Instant }'), {
         message: /^Expected an action type \(Half \| Full \| Reaction \| Free\)$/, line: 1, col: 19,
     });
     throwsDsl(() => parse('action "X" { type "Half" }'), {
@@ -944,7 +944,10 @@ test('compiler: the defensive defaults hold for hand-built ASTs', () => {
 
     // programInfo / compileActions tolerate headers missing their optional arrays
     assert.deepEqual(programInfo({ dslVersion: 3, package: { name: 'p', system: 's', source: null } }).package.requires, []);
-    assert.deepEqual(compileActions({ actions: [{ name: 'Brace', actionType: 'Reaction' }] }), [{ name: 'Brace', type: 'Reaction', subtypes: [] }]);
+    assert.deepEqual(compileActions({ actions: [{ name: 'Brace', actionType: 'Reaction' }] }), [{
+        name: 'Brace', type: 'Reaction', subtypes: [], system: 'dh2', granted: false, page: null, inputs: [], test: null,
+        outcomes: { success: [], perDegree: [], failure: [] },
+    }]);
 });
 
 test('compiler: referencedNames buckets every player-facing accessor', () => {
