@@ -17,7 +17,7 @@ import {
     engageAttackRoll, engageDamage, engageEvasion, engageOnHit, withEngagementSystem,
     COMBAT_ACTIONS, RANGE_BANDS, AIM_MODES, HIT_LOCATIONS,
 } from './engine.mjs';
-import { rollScript } from './dice.mjs';
+import { rollScript, seededRng } from './dice.mjs';
 import {
     availableTalents, availableTraits, availableConditions, availableCircumstances,
     availableConfigurations, availableQualities, availableActionNames, availableValued, FIRING_MODES,
@@ -231,26 +231,27 @@ const POST = {
         };
     },
     // forcedRolls: caller-supplied die results (Foundry rolls its own dice for
-    // the table UX; the engine judges them — the dh2-roll-vm pattern).
-    '/api/test': (body) => resolveTest(body, body.forcedRolls ? rollScript(body.forcedRolls) : undefined, registryFor(body)),
+    // the table UX; the engine judges them — the dh2-roll-vm pattern), by
+    // position or by label. seed: makes the dice that are not forced repeatable.
+    '/api/test': (body) => resolveTest(body, rngFor(body), registryFor(body)),
     // Phase 6: a Focus Power test through the power.* pipeline (psy strength,
     // doubles → Phenomena → Perils, opposed resist, attack-mode hits, riders).
     '/api/power': (body) => {
-        const rng = rollScript(body.forcedRolls ?? []);
+        const rng = rngFor(body);
         const out = resolveFocusPower(body, rng, registryFor(body));
         out.rollTrace = rng.trace;
         return out;
     },
     '/api/damage': (body) => {
-        const out = rollDamage(body, body.forcedRolls ? rollScript(body.forcedRolls) : undefined, registryFor(body));
+        const out = rollDamage(body, rngFor(body), registryFor(body));
         if (out.error) throw new Error(out.error);
         return out;
     },
     '/api/soak': (body) => applySoak(body),
-    '/api/parry': (body) => resolveParry(body, body.forcedRolls ? rollScript(body.forcedRolls) : undefined, registryFor(body)),
-    '/api/attack': (body) => resolveAttack(body, body.forcedRolls ? rollScript(body.forcedRolls) : undefined, registryFor(body)),
+    '/api/parry': (body) => resolveParry(body, rngFor(body), registryFor(body)),
+    '/api/attack': (body) => resolveAttack(body, rngFor(body), registryFor(body)),
     '/api/resolve': (body) => {
-        const rng = rollScript(body.forcedRolls ?? []);
+        const rng = rngFor(body);
         const input = withEncounter(body);
         const out = resolveEngagement(input, rng, registryFor(body));
         annotateRecharge(out, body);
@@ -265,7 +266,7 @@ const POST = {
         const { phase, options = {}, state = {} } = body;
         const { attacker, defender, options: opts } = withEngagementSystem(withEncounter({ ...body, options }));
         const reg = registryFor(body);
-        const rng = rollScript(body.forcedRolls ?? []);
+        const rng = rngFor(body);
         let out;
         switch (phase) {
             case 'attack':  out = engageAttackRoll(attacker, reg, rng, defender); annotateRecharge({ attack: out }, body); break;
@@ -289,7 +290,7 @@ const POST = {
     // { encounter, phase: 'TURN_START'|'TURN_END'|'ROUND_END', actorKey?, customRules?, disabledRules? }
     '/api/encounter/tick': (body) => {
         const reg = registryFor(body);
-        const rng = rollScript(body.forcedRolls ?? []);
+        const rng = rngFor(body);
         const out = tickEncounter(body.encounter ?? emptyEncounter(), body.phase, reg, rng, body.actorKey ?? null);
         out.rollTrace = rng.trace;
         return out;
@@ -328,6 +329,12 @@ function ruleIds(value, field) {
         throw new Error(`\`${field}\` must be an array of rule ids (received ${typeNameOf(value)})`);
     }
     return value;
+}
+
+/** The recording rng for a request: its `forcedRolls`, over dice drawn from its
+ *  `seed` when it has one. */
+function rngFor(body) {
+    return rollScript(body.forcedRolls ?? [], body.seed != null ? seededRng(Number(body.seed)) : Math.random);
 }
 
 /** buildRegistry() over the two rule-layer body fields, type-checked first, so
