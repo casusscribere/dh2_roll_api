@@ -156,7 +156,7 @@ export function moraleDamage(base, mods = []) {
  *  its condition reads are registered like any other toggle. */
 function typedFields(typed, ship, seen) {
     if (!typed.when) return { typed };
-    const state = { circumstances: ship.circumstances ?? ship.situations ?? [], toggles: ship.toggles ?? {} };
+    const state = { circumstances: ship.circumstances ?? ship.situations ?? [], toggles: ship.toggles ?? {}, damaged: ship.damaged ?? [] };
     (function walk(c) {
         for (const x of c.all ?? c.any ?? (c.not ? [c.not] : [])) walk(x);
         if (c.toggle && !seen.some((t) => t.label === c.label)) seen.push({ label: c.label, id: c.toggle, default: !!c.default, value: evalCondition(c, state), rule: null });

@@ -170,6 +170,8 @@ export const FACT_DEFS = [
         component: (c) => ['prow', 'dorsal', 'port', 'starboard', 'keel', 'aft'].includes(c.part?.location) } },
     { name: 'category', type: 'string', summary: 'ship_build: the hull class letter — T, R, F, LC, C, BC, GC, or U (unknown). Scope: ship.', scopes: {
         ship: (c) => String(c.ship?.category ?? 'U') } },
+    { name: 'template', type: 'bool', summary: 'ship_build: the ship is a template — a design whose choices may stay open (choose-from weapons, a faction rule to pick), not one built ship. Scope: ship.', scopes: {
+        ship: (c) => !!c.ship?.template } },
     { name: 'hull_name', type: 'string', summary: 'ship_build: the ship\'s hull as it names it ("Sword-class Frigate"); "" if none. Scope: ship.', scopes: {
         ship: (c) => String(c.ship?.hull?.label ?? '') } },
     { name: 'hull_record', type: 'string', summary: 'ship_build: the hull record\'s name; "" if none. Scope: ship.', scopes: {
@@ -376,6 +378,8 @@ const FUNCTION_DEFS_RAW = [
         attacker: (c, [g]) => (c.ship?.keywords ?? []).filter((k) => normName(k.group ?? '') === normName(g)).length } },
     { name: 'toggle', params: [str('Label'), val('default')], returns: 'bool', summary: 'ship_build: a switch on the ship — its setting (ship.toggles[label]) or, when unset, the default. The switch is registered whatever its value, so the ship sheet lists it (GM 2026-12-22, Powered by Stars: on unless the GM switches it off). Any checkpoint.', scopes: {
         attacker: (c, [l, d]) => readToggle(c, l, d) } },
+    { name: 'undamaged', params: [str('Component type')], returns: 'bool', summary: 'ship_build: no component of that type (or name) on the ship is Damaged — undamaged("bridge"). In a branch that only modifies it is a stored play condition, read from the ship\'s state (state.damaged) when the entry is used; no switch.', scopes: {
+        attacker: (c, [n]) => !(c.ship?.damaged ?? []).some((d) => String(d).trim().toLowerCase() === String(n).trim().toLowerCase()) } },
     { name: 'slot', params: [{ ...str('Slots'), oneOf: SLOT_NAMES }], returns: 'bool', summary: 'ship_build: the part sits in one of these slots — slot("prow") or slot("prow,dorsal"). Names are checked when the rule is compiled: prow, dorsal, port, starboard, keel, aft, essential, supplemental.', scopes: {
         attacker: (c, [names]) => String(names).split(',').map((x) => x.trim()).includes(String(c.part?.location ?? '').toLowerCase()) } },
     { name: 'hull_at_least', params: [{ ...str('Class'), oneOf: HULL_CLASSES }], returns: 'bool', summary: 'ship_build: the hull is this class or larger, in the order transport, raider, frigate, light_cruiser, cruiser, battlecruiser, grand_cruiser (from ship.category, else ship.hull_class). True when the class is unknown, so a check never flags a hull it cannot judge.', scopes: {

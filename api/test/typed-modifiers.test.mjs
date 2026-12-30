@@ -259,3 +259,39 @@ test('examples: each keyword carries its own tests; a wrong one is reported, not
     for (const k of ['Cargo Hauler/two holds', 'Heavy Weapon/prow', 'Heavy Weapon/dorsal on a cruiser', 'Heavy Weapon/dorsal on a grand cruiser', 'Dampened Drives/both', 'Bracing/three power']) assert.deepEqual([k, by[k].ok, by[k].failures], [k, true, []]);
     assert.deepEqual(by['Bracing/wrong on purpose'].failures, ['stat("integrity"): expected 6, got 9']);
 });
+
+test('examples: a die an entry carries, and a stat the bare hull lacks', () => {
+    const res = runKeywordExamples([`${REGISTERS}
+keyword "Spike" { modify attack("damage") +1d10  modify loss("population", "depressurisation") -1d5+1
+  example "dice" { expect modify attack("damage") +1d10  expect modify loss("population", "depressurisation") -1d5+1 }
+  example "wrong die" { expect modify attack("damage") +1d5 } }
+keyword "Extra Shield" { modify stat("shields") +1  modify stat("morale") -2  example "one more" { expect stat("shields") +1 expect stat("morale") -2 } }`]);
+    assert.deepEqual(res.map((x) => [x.example, x.ok]), [['dice', true], ['wrong die', false], ['one more', true]]);
+    assert.match(res[1].failures[0], /expected the die 1d5, got 1d10/);
+});
+
+test('every ship as a receiver, squadron and crew-rating stats, and a component state as a stored condition', () => {
+    const src = `${REGISTERS}
+component "Flare" { meta { ref "x:flare" } on ship_build.MODIFIERS
+  then modify stat("detection") -30 for ships; modify test("Command") -10 for other_ships(30); modify stat("crew_rating") +10 for allies(10); modify stat("attack_craft_rating") +2 for squadrons }
+component "Station" { meta { ref "x:station" } on ship_build.MODIFIERS
+  when aboard and undamaged("bridge") then modify test("Command", "Repair") +10 for crew }`;
+    const out = shipModifiers(new Registry().addAll(compile(src)), ship('x:flare', 'x:station'), { system: 'rt1' });
+    const items = flat(out);
+    assert.deepEqual(items.map((p) => p.typed.for), [{ kind: 'ships' }, { kind: 'other_ships', range: 30 }, { kind: 'allies', range: 10 }, { kind: 'squadrons' }, { kind: 'crew' }]);
+    assert.deepEqual(items.map((p) => p.receivers), ['all ships', 'all other ships', 'allied ships', 'its squadrons', 'the crew']);
+    assert.equal(items[4].gate, 'Aboard, The Bridge is not Damaged');
+    const cond = items[4].typed.when;
+    assert.deepEqual(cond, { all: [{ is: 'aboard' }, { undamaged: 'bridge', label: 'The Bridge is not Damaged' }] });
+    assert.equal(evalCondition(cond, { aboard: true, damaged: [] }), true);
+    assert.equal(evalCondition(cond, { aboard: true, damaged: ['Bridge'] }), false);
+    assert.equal(evalCondition(cond, { aboard: true }), null);
+    assert.equal(selectModifiers(out.modifiers, { kind: 'stat', name: 'detection', receiver: 'ships' }).total, -30);
+    assert.throws(() => compile(`${REGISTERS}\ncomponent "X" { on ship_build.MODIFIERS then modify stat("crew_ratng") +10 }`), /Did you mean "crew_rating"/);
+});
+
+test('ship.template: a rule can leave a template alone', () => {
+    const r = new Registry().addAll(compile('ship "Pick one" { on ship_build.VALIDATE when not ship.template then declare finding "choice" "Pick one." }'));
+    const run = (template) => buildShip(r, { source: 'custom', template, parts: [] }, { system: 'rt1' }).findings.filter((f) => f.kind === 'choice').length;
+    assert.deepEqual([run(false), run(true)], [1, 0]);
+});

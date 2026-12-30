@@ -46,12 +46,16 @@ export function runKeywordExamples(sources) {
             const failures = [];
             for (const e of ex.expect) {
                 if (e.what === 'stat') {
-                    const got = r.nominal[e.stat] ?? 0;
+                    // a stat the bare example hull does not have (shields, morale, population): what the keyword gives it
+                    const mine = r.contributions.filter((c) => c.stat === e.stat && !c.conditional);
+                    const given = mine.some((c) => 'set' in c) ? Math.max(...mine.filter((c) => 'set' in c).map((c) => c.set)) : mine.reduce((a, c) => a + (c.delta ?? 0), 0);
+                    const got = STATS.includes(e.stat) ? (r.nominal[e.stat] ?? 0) : given;
                     if (got !== e.value) failures.push(`stat("${e.stat}"): expected ${e.value}, got ${got}`);
                 } else if (e.what === 'modify') {
                     const hit = entries.filter((p) => p.typed && sameTarget(p.typed, e.target) && (!e.receiver || (p.typed.for.kind === e.receiver.kind && (p.typed.for.name ?? null) === (e.receiver.name ?? null))));
                     if (!hit.length) failures.push(`no entry for ${describe(e.target)}`);
-                    else if (!hit.some((p) => p.delta === e.value)) failures.push(`${describe(e.target)}: expected ${e.value}, got ${hit.map((p) => p.delta).join(', ')}`);
+                    else if (e.dice) { if (!hit.some((p) => JSON.stringify(p.typed.dice ?? null) === JSON.stringify(e.dice))) failures.push(`${describe(e.target)}: expected the die ${e.dice.negative ? '-' : ''}${e.dice.count}d${e.dice.sides}${e.dice.bonus ? (e.dice.bonus > 0 ? '+' : '') + e.dice.bonus : ''}, got ${hit.map((p) => (p.typed.dice ? `${p.typed.dice.negative ? '-' : ''}${p.typed.dice.count}d${p.typed.dice.sides}` : p.delta)).join(', ')}`); }
+                    else if (!hit.some((p) => p.delta === e.value && !p.typed.dice)) failures.push(`${describe(e.target)}: expected ${e.value}, got ${hit.map((p) => p.delta).join(', ')}`);
                 } else if (e.what === 'finding') {
                     if (!r.findings.some((f) => !e.kind || f.kind === e.kind)) failures.push(`expected a finding${e.kind ? ` "${e.kind}"` : ''}, got none`);
                 } else if (e.what === 'no_finding') {

@@ -21,7 +21,8 @@
 import { DslError } from './tokenizer.mjs';
 
 /** The ship stats `stat("…")` may name (the stat line, the two crew pools, and the two budgets). */
-export const SHIP_STATS = ['speed', 'manoeuvrability', 'detection', 'armour', 'turrets', 'integrity', 'shields', 'morale', 'population', 'power', 'space'];
+export const SHIP_STATS = ['speed', 'manoeuvrability', 'detection', 'armour', 'turrets', 'integrity', 'shields', 'morale', 'population', 'power', 'space',
+    'crew_rating', 'attack_craft_rating'];   // crew_rating in points (one level = 10); attack_craft_rating is a squadron's
 /** What `attack("…")` may change on a ship weapon attack. */
 export const ATTACK_FIELDS = ['bs', 'damage', 'range', 'hits', 'crit', 'strength'];
 /** The pools `loss("…")` may name. */
@@ -52,7 +53,8 @@ export const TARGET_KINDS = {
     table: { min: 1, max: 1, args: [{ register: 'table' }] },
 };
 /** receiver kind -> its argument: none, a register, or a number (a range in void units). */
-export const RECEIVER_KINDS = { ship: null, crew: null, squadrons: null, role: { register: 'role' }, allies: { number: true }, enemies: { number: true } };
+export const RECEIVER_KINDS = { ship: null, crew: null, squadrons: null, role: { register: 'role' }, allies: { number: true }, enemies: { number: true },
+    ships: { number: true, optional: true }, other_ships: { number: true, optional: true } };   // every ship (this one too) | every other ship; no range = the whole system
 
 const DEFAULT_GROUP = { stat: 'Ship stats', test: 'Crew tests', action: 'Ship actions', attack: 'Weapon attacks', achievement: 'Achievement Points',
     loss: 'Losses', table: 'Rollable tables' };
@@ -119,7 +121,7 @@ export function checkTypedAction(a, registers, rule) {
 
 const PLAY_FACTS = new Set(['aboard']);
 const isPlayAtom = (n) => (n.type === 'Identifier' && !n.scope && PLAY_FACTS.has(n.name))
-    || (n.type === 'Call' && !n.scope && n.name === 'in')
+    || (n.type === 'Call' && !n.scope && (n.name === 'in' || n.name === 'undamaged'))
     || (n.type === 'Call' && !n.scope && n.name === 'toggle' && n.args.length === 1);
 /** 'play' (only play conditions), 'build' (none) or 'mixed'. */
 function classify(n) {
@@ -142,6 +144,7 @@ function toCondition(n, registers, where) {
     if (n.type === 'Identifier') return { is: n.name };
     const arg = n.args[0];
     if (n.args.length !== 1 || arg?.type !== 'String') throw new DslError(`${n.name}() takes one quoted name in ${where}`, where.line, where.col);
+    if (n.name === 'undamaged') return { undamaged: arg.value.trim().toLowerCase(), label: `The ${titled(arg.value.trim())} is not Damaged` };
     if (n.name === 'in') {
         checkRegistered(registers, 'circumstance', arg.value, where);
         return { in: arg.value, label: registers.get('circumstance', arg.value).label };
@@ -193,7 +196,8 @@ export function targetLabel(t, registers = null) {
         default: return String(t.kind);
     }
 }
-const RECEIVER_LABEL = { crew: 'the crew', squadrons: 'its squadrons', allies: 'allied ships', enemies: 'enemy ships' };
+const RECEIVER_LABEL = { crew: 'the crew', squadrons: 'its squadrons', allies: 'allied ships', enemies: 'enemy ships', ships: 'all ships', other_ships: 'all other ships' };
+const AURA = new Set(['allies', 'enemies', 'ships', 'other_ships']);
 const conditionAtoms = (c, out = []) => {
     if (!c) return out;
     if (c.all || c.any) (c.all ?? c.any).forEach((x) => conditionAtoms(x, out));
@@ -211,13 +215,13 @@ export function typedItem(a, { delta, min = null, registers = null }) {
     const t = a.target, inner = t.kind === 'incoming' ? t.of : t;
     const target = t.kind === 'incoming' ? { kind: 'incoming', of: plainTarget(t.of) } : plainTarget(t);
     const atoms = conditionAtoms(a.condition);
-    const gates = atoms.filter((x) => x.is || x.in).map((x) => (x.is ? titled(x.is) : x.label));
+    const gates = atoms.filter((x) => x.is || x.in || x.undamaged).map((x) => (x.is ? titled(x.is) : x.label));
     const toggles = atoms.filter((x) => x.toggle).map((x) => x.label);
     const recv = a.receiver && a.receiver.kind !== 'ship' ? a.receiver : null;
     return {
         target: a.label ?? targetLabel(t, registers), delta, set: null, text: a.text ?? null,
-        core: t.kind === 'stat' ? t.args[0] : null,
-        group: a.group ?? (t.kind === 'incoming' ? 'Against this ship' : recv && (recv.kind === 'allies' || recv.kind === 'enemies') ? 'Auras' : DEFAULT_GROUP[inner.kind]),
+        core: t.kind === 'stat' && !recv ? t.args[0] : null,   // another receiver's stat is never tallied into this ship's
+        group: a.group ?? (t.kind === 'incoming' ? 'Against this ship' : recv && AURA.has(recv.kind) ? 'Auras' : DEFAULT_GROUP[inner.kind]),
         ...(a.arc ? { arc: a.arc } : {}),
         ...(min !== null ? { min } : {}),
         ...(t.kind === 'incoming' ? { against: true } : {}),
@@ -236,7 +240,8 @@ const SECOND_ARG = { test: 'spec', attack: 'weapon', loss: 'cause' };
 // ---- play: which entries apply -------------------------------------------------------------------------------------------
 /**
  * A stored condition against the state of play -> true | false | null (null: the state does not say).
- * state = { aboard: bool, circumstances: ["warp", …], toggles: { id: bool } }; a toggle left unset reads its default.
+ * state = { aboard: bool, circumstances: ["warp", …], toggles: { id: bool }, damaged: ["bridge", …] }; a toggle left unset
+ * reads its default. `damaged` lists the component types (or names) that are Damaged, lower case.
  */
 export function evalCondition(c, state = {}) {
     if (!c) return true;
@@ -245,6 +250,7 @@ export function evalCondition(c, state = {}) {
     if (c.not) { const v = evalCondition(c.not, state); return v === null ? null : !v; }
     if (c.is) return typeof state[c.is] === 'boolean' ? state[c.is] : null;
     if (c.in) return Array.isArray(state.circumstances) ? state.circumstances.includes(c.in) : null;
+    if (c.undamaged) return Array.isArray(state.damaged) ? !state.damaged.some((d) => String(d).trim().toLowerCase() === c.undamaged) : null;
     if (c.toggle) { const v = state.toggles?.[c.toggle] ?? state.toggles?.[c.label]; return typeof v === 'boolean' ? v : !!c.default; }
     return null;
 }
@@ -257,7 +263,7 @@ const sameTarget = (have, want) => have.kind === want.kind && have.name === want
 /**
  * The typed entries that apply to one number.
  *   modifiers: a ship's modifier list (buildShip(...).modifiers) or its flat `parsed` items
- *   query: { kind, name, spec?, weapon?, cause?, incoming?: bool, arc?, receiver?: "ship" | "crew" | "squadrons" | "allies" | "enemies" | { role } }
+ *   query: { kind, name, spec?, weapon?, cause?, incoming?: bool, arc?, receiver?: "ship" | "crew" | "squadrons" | "allies" | "enemies" | "ships" | "other_ships" | { role } }
  *   state: see evalCondition; plus distance (void units) for allies / enemies
  * -> { entries, total, dice: [{count, sides, bonus}], min }   (min: the highest minimum the entries state, or null)
  * Entries whose condition the state leaves undecided are returned apart, as `undecided`, and never counted.

@@ -220,7 +220,8 @@ Other pipelines use qualified ids:
   `loss("morale"[, "cause"])`, `table("id")`, `incoming(<target>)` — checked at compile time against fixed lists and
   the top-level `register <kind> { "id" [as "Label"] [default on|off] }` declarations (kinds: skill, ship_action,
   objective, circumstance, toggle, table, weapon_type, loss_cause, role). Receivers: `for crew | role("id") |
-  squadrons | allies(n) | enemies(n)` (default: the ship). In a branch holding only `modify` / `note "…"`, the play
+  squadrons | allies(n) | enemies(n) | ships[(n)] | other_ships[(n)]` (default: the ship; `ships` = every ship, this one
+  too, `other_ships` = every other ship; no range = the whole system). `undamaged("bridge")` is a play condition too: read from the ship's state, no switch. In a branch holding only `modify` / `note "…"`, the play
   conditions `aboard`, `in("circumstance")` and `toggle("id")` are lifted out of `when` and STORED on the entry
   (`typed.when`: `{is}`, `{in}`, `{toggle}`, `{all}`, `{any}`, `{not}`), never tested at build time; they may only
   be joined to build-time facts with `and`. Each list item carries `typed: { target, for, when?, dice?, per? }`,

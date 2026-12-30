@@ -251,7 +251,7 @@ class Parser {
     // come out (run by runKeywordExamples, lib/keyword-examples.mjs; never part of a ship build).
     //   given category "GC" | hull_class "cruiser" | faction "Ork" | location "dorsal" | craftsmanship "Good" | variable 2
     //         | house_rules | in "circumstance" | toggle "id" on|off | part "<record id>" [count n] [at "prow"]
-    //   expect stat("armour") ±n | modify <target> ±n [for …] | finding ["kind"] | no finding | builtin "<record id>" [count n]
+    //   expect stat("armour") ±n | modify <target> ±n | ±NdM [for …] | finding ["kind"] | no finding | builtin "<record id>" [count n]
     parseExample(params) {
         const kw = this.expectKw('example');
         const label = this.expectString('a quoted example name');
@@ -300,7 +300,15 @@ class Parser {
                 else if (this.isKw('modify')) {
                     this.next();
                     const target = this.parseTypedTarget();
-                    const e = { what: 'modify', target, value: number(), receiver: null };
+                    const e = { what: 'modify', target, value: 0, dice: null, receiver: null };
+                    const sign = this.isOp('-') ? -1 : 1;
+                    if ((this.isOp('-') || this.isOp('+')) && this.peek(1)?.type === 'dice') this.next();
+                    if (this.peek().type === 'dice') {              // a die the entry carries (never rolled): +1d5, -1d10+2
+                        const d = this.next();
+                        let bonus = 0;
+                        if ((this.isOp('+') || this.isOp('-')) && this.peek(1)?.type === 'number') { const sg = this.next().value === '-' ? -1 : 1; bonus = sg * this.next().value; }
+                        e.dice = { count: d.count, sides: d.sides, bonus, ...(sign < 0 ? { negative: true } : {}) };
+                    } else e.value = number();
                     if (this.isKw('for')) { const a = this.parseModifyClauses({ receiver: null }); e.receiver = a.receiver; }
                     expect.push(e);
                 } else if (this.isKw('stat')) {
@@ -364,7 +372,7 @@ class Parser {
                 this.next();
                 const def = RECEIVER_KINDS[r.value];
                 a.receiver = { kind: r.value };
-                if (def) {
+                if (def && !(def.optional && !this.isPunct('('))) {
                     this.expectPunct('(');
                     if (def.number) { const n = this.peek(); if (n.type !== 'number') throw this.err('Expected a range (a number)'); a.receiver.range = this.next().value; }
                     else a.receiver.name = this.expectString('a quoted name');
