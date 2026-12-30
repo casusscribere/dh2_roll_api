@@ -6,7 +6,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveAttack, resolveEngagement, resolveFocusPower } from '../lib/engine.mjs';
+import { resolveAttack, resolveEngagement, resolveFocusPower, withEngagementSystem } from '../lib/engine.mjs';
 import { tickEncounter } from '../lib/encounter.mjs';
 import { compile } from '../lib/dsl/compiler.mjs';
 import { Registry } from '../lib/pipeline.mjs';
@@ -113,4 +113,20 @@ test('/api/engage: every phase that rolls a test honours the top-level system', 
         assert.equal((await phase(system, 'parry', 'evasion', 39)).reaction.test.dos, expected);
         assert.equal((await phase(system, 'dodge', 'onhit', 39, state)).hits[0].targetEffects.tests[0].resolved.dos, expected);
     }
+});
+
+test('a null side or null options is accepted, as an absent one is', async () => {
+    assert.deepEqual(withEngagementSystem({ attacker: { system: 'rt1' }, defender: null, options: null }),
+        { attacker: { system: 'rt1' }, defender: { system: 'rt1' }, options: { system: 'rt1' } });
+    assert.equal(withEngagementSystem({ attacker: null, defender: null }).attacker.system, 'dh2');
+
+    const attack = async (defender) => {
+        const r = await dispatch('POST', '/api/engage', { ...engagement('dodge'), defender, phase: 'attack', forcedRolls: [49] });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        return r.body;
+    };
+    const out = await attack(null);
+    assert.equal(out.test.dos, 2);
+    assert.equal(out.hits.length, 1);
+    assert.deepEqual(out, await attack(undefined));
 });

@@ -988,10 +988,10 @@ export function engageOnHit(attacker, defender, damageHits, evaded, options = {}
  * Dodge/Parry); the on-hit target tests read `options.system`.
  */
 export function withEngagementSystem({ attacker = {}, defender = {}, options = {}, system: top }) {
-    const system = top ?? options.system ?? attacker.system ?? defender.system ?? 'dh2';
+    const system = top ?? options?.system ?? attacker?.system ?? defender?.system ?? 'dh2';
     return {
-        attacker: { ...attacker, system: attacker.system ?? system },
-        defender: { ...defender, system: defender.system ?? system },
+        attacker: { ...attacker, system: attacker?.system ?? system },
+        defender: { ...defender, system: defender?.system ?? system },
         options: { ...options, system },
     };
 }
