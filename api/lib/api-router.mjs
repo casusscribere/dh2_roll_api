@@ -401,14 +401,16 @@ function validateCharacterRoute(body) {
 }
 
 /** POST /api/rules/validate has a bespoke success/error shape (DSL line/col), so
- *  it is handled directly rather than through the throw→400 path. */
+ *  it is handled directly rather than through the throw→400 path. `system`
+ *  (default dh2) is the rule system of a file whose package names none. */
 function validateRules(body) {
     try {
         // type-checked INSIDE the try so a wrong-typed `rules` takes the same
         // 400 { ok, error } path as a compile failure, minus line/col (D-6).
         const text = dslText(body?.rules, 'rules') ?? '';
         const effects = compile(text);
-        compileTables(text); compileActions(text);                // their load-time checks too
+        compileTables(text);                                      // their load-time checks too
+        compileActions(text, { fallback: body?.system });
         return {
             status: 200,
             body: {

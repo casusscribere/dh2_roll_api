@@ -473,7 +473,7 @@ async function encTick(phase) {
   const custom = activeDslPlusItems();
   if (custom.trim()) body.customRules = custom;
   const r = await api('/api/encounter/tick', body);
-  if (r.error) { $('enc-events').style.display = 'block'; $('enc-events').innerHTML = `<span class="bad">${r.error}</span>`; return; }
+  if (r.error) { $('enc-events').style.display = 'block'; $('enc-events').innerHTML = `<span class="bad">${esc(r.error)}</span>`; return; }
   encounterSave(r.encounter);
   renderEncounter();
   const evBox = $('enc-events');
@@ -648,7 +648,7 @@ async function applyCharacter(side) {
   if (!raw) return;
   const r = await api('/api/character/validate', { character: raw });
   if (!r.ok) {
-    charStatus(`Schema errors:\n` + r.errors.map(e => `  <span class="bad">${e.path}</span> — ${e.message}`).join('\n'), false);
+    charStatus(`Schema errors:\n` + r.errors.map(e => `  <span class="bad">${esc(e.path)}</span> — ${esc(e.message)}`).join('\n'), false);
     return;
   }
   const c = r.character;
@@ -694,7 +694,7 @@ async function applyCharacter(side) {
     for (const [cat, list] of [['talents', activeEntries(c.talents)], ['traits', activeEntries(c.traits)], ['conditions', c.conditions], ['circumstances', c.circumstances]])
       unmatched.push(...setRulePanel('d', cat, list));
   }
-  const warn = (r.warnings ?? []).map(w => `${w.path} — ${w.message}`);
+  const warn = (r.warnings ?? []).map(w => `${esc(w.path)} — ${esc(w.message)}`);
   charStatus(`<span class="ok">Loaded "${c.name}"</span> → ${side === 'a' ? 'attacker' : 'defender'}` +
     (unmatched.length ? `\n<span class="dim">no matching rule toggle for: ${unmatched.join(', ')} (not in the active rule set)</span>` : '') +
     (warn.length ? `\n<span class="dim">warnings: ${warn.join('; ')}</span>` : ''));
@@ -861,7 +861,7 @@ async function doTest() {
   const custom = activeDslPlusItems();
   if (custom.trim()) body.customRules = custom;
   const r = await api('/api/test', body);
-  if (r.error) { $('t-result').innerHTML = `<span class="bad">${r.error}</span>`; return; }
+  if (r.error) { $('t-result').innerHTML = `<span class="bad">${esc(r.error)}</span>`; return; }
   const unnat = r.bonusDos ? ` <span class="dim">(incl. +${r.bonusDos} from Unnatural ${r.unnatural})</span>` : '';
   const modList = Object.entries(r.modifiers).filter(([, v]) => v).map(([k, v]) => `${sign(v)} ${k}`).join(' ');
   let out =
@@ -889,7 +889,7 @@ async function doDamage() {
   const custom = activeDslPlusItems();
   if (custom.trim()) body.customRules = custom;
   const r = await api('/api/damage', body);
-  if (r.error) { $('d-result').innerHTML = `<span class="bad">${r.error}</span>`; return; }
+  if (r.error) { $('d-result').innerHTML = `<span class="bad">${esc(r.error)}</span>`; return; }
   $('d-result').innerHTML = fmtDamage(r);
 }
 
@@ -1072,7 +1072,7 @@ function engRender() { $('a-result').innerHTML = renderEngagement(ENG); }
 
 function engControls(eng, debug) {
   if (eng.busy) return `\n\n<span class="dim">rolling ${ENG_LABEL[ENG_PHASES[eng.idx]]}…</span>`;
-  if (eng.error) return `\n\n<span class="bad">${eng.error}</span>`;
+  if (eng.error) return `\n\n<span class="bad">${esc(eng.error)}</span>`;
   const phase = ENG_PHASES[eng.idx];
   // The reroll option only appears in debug mode.
   if (eng.finished)   // done (miss or final phase) — full reroll re-rolls the to-hit too
@@ -1205,7 +1205,7 @@ function renderEngagement(eng) {
           if (ar.excessToWounds > 0) s += ` · <span class="bad">+${ar.excessToWounds} excess → wounds</span>${v ? ' <span class="dim">(ignores Toughness)</span>' : ''}`;
         }
         for (const tr of (h.targetEffects.tableRolls || [])) {
-          if (tr.error) { s += `\n    <span class="rf">⑤ ${tr.source || 'roll table'}:</span> <span class="bad">${tr.error}: ${tr.table}</span>`; continue; }
+          if (tr.error) { s += `\n    <span class="rf">⑤ ${esc(tr.source || 'roll table')}:</span> <span class="bad">${esc(tr.error)}: ${esc(tr.table)}</span>`; continue; }
           s += `\n    <span class="rf">⑤ 🎲 ${tr.table}:</span> rolled <span class="gold">${tr.roll}</span>` +
             (tr.area != null ? ` <span class="dim">(field area: <span class="gold">${tr.area}</span> m radius)</span>` : '') +
             (v ? ` — <span class="dim">${tr.text}</span>` : '');
@@ -1229,7 +1229,7 @@ async function validateRules() {
     out.innerHTML = `<span class="ok">OK</span> — ${r.count} rule${r.count !== 1 ? 's' : ''}:\n` +
       r.effects.map(e => `  <span class="gold">${e.name}</span> <span class="dim">${e.source} @ ${e.checkpoint} (p${e.priority})</span>`).join('\n');
   } else {
-    out.innerHTML = `<span class="bad">PARSE ERROR</span> ${r.line ? `<span class="dim">(line ${r.line}, col ${r.col})</span>` : ''}\n${r.message || r.error}`;
+    out.innerHTML = `<span class="bad">PARSE ERROR</span> ${r.line ? `<span class="dim">(line ${r.line}, col ${r.col})</span>` : ''}\n${esc(r.message || r.error)}`;
   }
 }
 </script>

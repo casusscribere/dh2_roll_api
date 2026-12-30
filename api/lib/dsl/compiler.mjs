@@ -296,11 +296,12 @@ export function compileSpecLists(src, base = []) {
 export function compileActions(src, { system = null, fallback = 'dh2' } = {}) {
     const program = typeof src === 'string' ? parse(src) : src;
     const line = system ?? program.package?.system ?? fallback;
-    const types = policyFor(line).actionTypes;
+    const policy = policyFor(line);
+    const types = policy.actionTypes;
     return (program.actions ?? []).map((a) => {
         if (!types.includes(a.actionType)) {
             const at = a.typeAt ?? a;
-            throw new DslError(`Expected an action type (${types.join(' | ')}) for system "${line}"`, at.line, at.col);
+            throw new DslError(`Expected an action type (${types.join(' | ')}) for system "${policy.system}"`, at.line, at.col);
         }
         const test = a.test ?? null;
         const outcomes = {

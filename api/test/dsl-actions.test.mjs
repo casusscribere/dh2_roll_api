@@ -147,6 +147,21 @@ test('`fallback` is the system of a file that names none', () => {
     throwsAt(() => compileActions(inSystem('dh2', DRILL), { fallback: 'rt1' }), /for system "dh2"$/, 2, 32);   // the package's wins
 });
 
+test('the action-type error names the policy checked, never the file\'s own system text', () => {
+    const src = inSystem('<b>odd</b>', DRILL);
+    throwsAt(() => compileActions(src), /^Expected an action type \(Half \| Full \| Reaction \| Free\) for system "dh2"$/, 2, 32);
+    throwsAt(() => compileActions(DRILL, { fallback: '<b>odd</b>' }), /^Expected an action type \(Half \| Full \| Reaction \| Free\) for system "dh2"$/, 1, 32);
+});
+
+test('/api/rules/validate checks a file without a package against the `system` it is sent', () => {
+    const validate = (body) => dispatch('POST', '/api/rules/validate', body);
+    assert.equal(validate({ rules: DRILL, system: 'rt1' }).status, 200);
+    const refused = validate({ rules: DRILL });
+    assert.equal(refused.status, 400);
+    assert.match(refused.body.message, /for system "dh2"$/);
+    assert.equal(validate({ rules: inSystem('dh2', DRILL), system: 'rt1' }).status, 400);   // the package's wins
+});
+
 test('/api/ship reads a file without a package system as rt1', () => {
     const r = dispatch('POST', '/api/ship', { dsl: [DRILL] });
     assert.equal(r.status, 200, r.body.error);
