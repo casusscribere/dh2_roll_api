@@ -208,6 +208,8 @@ export const FACT_DEFS = [
         change: (c) => String(c.change?.to ?? '') } },
     { name: 'flag', type: 'string', summary: 'ship_change: the component flag that changes ("on_fire", "depressurised", "disabled"); "" if none. Scope: change.', scopes: {
         change: (c) => String(c.change?.flag ?? '') } },
+    { name: 'gained', type: 'bool', summary: 'ship_change: the change raises a component flag (`gains`): change.flag == "on_fire" and change.gained. False when it clears one (`loses`) and for every other change. Scope: change.', scopes: {
+        change: (c) => c.change?.gained === true } },
     { name: 'arc', type: 'string', nullable: ['relation'], summary: 'The arc of this ship the other ship is in ("prow", "port", "starboard", "aft"); null when it is not known. Scope: relation.', scopes: {
         relation: (c) => c.relation?.arc ?? null } },
     { name: 'facing', type: 'string', nullable: ['relation'], summary: 'The side the other ship turns to this one ("prow", "port", "starboard", "aft"); null when it is not known. Scope: relation.', scopes: {

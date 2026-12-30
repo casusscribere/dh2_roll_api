@@ -121,6 +121,77 @@ test('a rule bound to two components runs for each, with its own component in sc
     assert.equal(applyEffect(run, 'a', loseMorale).amount, 1);
 });
 
+test('two identical components fire their rule twice', () => {
+    const two = build();
+    two.parts.push({ ...two.parts[2], uid: 'a4' });
+    const run = start({ ship: two, extra: 'component "Leak" { meta { ref "inv:plate" } on ship_change.AFTER when change.is("morale") then lose population 1 }' });
+    applyEffect(run, 'a', loseMorale);
+    assert.deepEqual(run.events.map((e) => [e.pool, e.amount, e.parent]), [['morale', 5, null], ['population', 1, 'e1'], ['population', 1, 'e1']]);
+    applyEffect(run, 'a', becomes(NAMED('Invented Plate'), 'unpowered'));
+    applyEffect(run, 'a', loseMorale);
+    assert.equal(ship(run).pools.population.cur, 97);                            // only the working one now
+});
+
+const CHAPEL = 'component "Chapel" { meta { ref "inv:chapel" } on ship_build.MODIFIERS then modify loss("morale") -2 }\n';
+const source = (name, more = {}) => ({ name, refs: ['inv:chapel'], kind: 'component', fromComponent: true, ...more });
+const chapel = (uid) => ({ uid, name: 'Invented Chapel', type: 'Chapel', refs: [] });
+const withSources = (sources, ...parts) => ({ ...build(), parts: [...build().parts, ...parts], modifierSources: sources });
+
+test('a typed modifier counts while the component it comes from works', () => {
+    for (const from of [source('Component: Invented Chapel'), source('Any title', { uid: 'c1' })]) {
+        const run = start({ extra: CHAPEL, ship: withSources([from], chapel('c1')) });
+        const lost = () => applyEffect(run, 'a', loseMorale).amount;
+        assert.equal(ship(run).derived.modifiers[0].parsed[0].uid, 'c1');
+        assert.equal(lost(), 3);
+        applyEffect(run, 'a', becomes(NAMED('Invented Chapel'), 'destroyed'));
+        assert.equal(lost(), 5);
+        applyEffect(run, 'a', becomes(NAMED('Invented Chapel'), 'intact'));
+        assert.equal(lost(), 3);
+    }
+});
+
+test('two components of one name each carry their own modifier', () => {
+    const run = start({ extra: CHAPEL, ship: withSources([source('Component: Invented Chapel'), source('Component: Invented Chapel')], chapel('c1'), chapel('c2')) });
+    assert.deepEqual(ship(run).derived.modifiers.map((m) => m.parsed[0].uid), ['c1', 'c2']);
+    assert.equal(applyEffect(run, 'a', loseMorale).amount, 1);
+    applyEffect(run, 'a', becomes(NAMED('Invented Chapel'), 'damaged'));
+    assert.equal(applyEffect(run, 'a', loseMorale).amount, 3);
+});
+
+test('a modifier of the ship itself always counts; one whose component is not aboard counts and is reported', () => {
+    const own = start({ extra: CHAPEL, ship: withSources([source('Invented Chapel', { kind: 'other', fromComponent: false })], chapel('c1')) });
+    applyEffect(own, 'a', becomes(NAMED('Invented Chapel'), 'destroyed'));
+    assert.equal(applyEffect(own, 'a', loseMorale).amount, 3);
+    assert.deepEqual(ship(own).derived.findings, []);
+
+    const lost = start({ extra: CHAPEL, ship: withSources([source('Component: Elsewhere')]) });
+    assert.equal(applyEffect(lost, 'a', loseMorale).amount, 3);
+    assert.deepEqual(ship(lost).derived.findings.map((f) => [f.kind, f.source]), [['modifier_source_unlinked', 'Component: Elsewhere']]);
+});
+
+test('a ref carried by a modifier source binds event rules: always for the ship\'s own, with its component otherwise', () => {
+    const extra = 'ship "Oath" { meta { ref "inv:chapel" phase "PLAY" } on ship_change.BEFORE when change.is("morale") then reduce change by 1 }';
+    const lost = (from) => {
+        const run = start({ extra, ship: withSources([from], chapel('c1')) });
+        const whole = applyEffect(run, 'a', loseMorale).amount;
+        applyEffect(run, 'a', becomes(NAMED('Invented Chapel'), 'destroyed'));
+        return [whole, applyEffect(run, 'a', loseMorale).amount];
+    };
+    assert.deepEqual(lost({ name: 'Special rule: Oath', refs: ['inv:chapel'], kind: 'other' }), [4, 4]);
+    assert.deepEqual(lost(source('Component: Invented Chapel')), [4, 5]);
+    assert.equal(applyEffect(start({ extra }), 'a', loseMorale).amount, 5);      // nothing aboard carries it
+});
+
+test('change.gained tells a flag raised from one cleared', () => {
+    const run = (when) => start({ extra: `ship "Seal" { on ship_change.BEFORE when change.flag == "depressurised" and ${when} then cancel change }` });
+    const both = (r) => [true, false].map((on) => applyEffect(r, 'a', flag(NAMED('Invented Plate'), 'depressurised', on)).cancelled);
+    assert.deepEqual(both(run('change.gained')), [true, false]);
+    assert.deepEqual(both(run('not change.gained')), [false, true]);
+    const state = start({ extra: 'ship "Any" { on ship_change.BEFORE when change.gained then cancel change }' });
+    assert.equal(applyEffect(state, 'a', becomes(NAMED('Invented Plate'), 'damaged')).cancelled, false);
+    assert.equal(applyEffect(state, 'a', loseMorale).cancelled, false);
+});
+
 test('a component change passes the rules before and after it', () => {
     const guard = 'ship "Guard" { on ship_change.BEFORE when change.is("component") and change.to == "damaged" then cancel change }\n';
     const held = start({ extra: guard });
@@ -131,10 +202,11 @@ test('a component change passes the rules before and after it', () => {
     const blast = start({ extra: `component "Blast" { meta { ref "inv:plate" phase "PLAY" always } on ship_change.AFTER
         when change.is("component") and change.to == "destroyed" and component.state == "destroyed" then lose population 3; component this gains on_fire }` });
     applyEffect(blast, 'a', becomes(NAMED('Invented Plate'), 'destroyed'));
-    assert.deepEqual(blast.events.map((x) => [x.kind, x.uid ?? x.pool, x.parent]), [['component', 'a3', null], ['lose', 'population', 'e1'], ['component', 'a3', 'e1']]);
+    assert.deepEqual(blast.events.map((x) => [x.kind, x.uid ?? x.pool, x.parent]), [['component', 'a3', null],
+        ['pool_capped', 'integrity', 'e1'], ['lose', 'population', 'e1'], ['component', 'a3', 'e1']]);
     assert.equal(ship(blast).components.a3.onFire, true);
     applyEffect(blast, 'a', becomes(NAMED('Invented Plate'), 'destroyed'));      // already so: nothing changed, nothing follows
-    assert.equal(blast.events.length, 4);
+    assert.equal(blast.events.length, 5);
 });
 
 test('a replacement may name the component its rule is bound to', () => {
@@ -187,12 +259,15 @@ test('a lowered maximum lowers the pool, and a repaired one does not raise it', 
     assert.equal(ship(run).pools.integrity.cur, 45);
     applyEffect(run, 'a', becomes(NAMED('Invented Plate'), 'destroyed'));
     assert.deepEqual(ship(run).pools.integrity, { cur: 40, max: 40 });
+    assert.deepEqual(run.events.slice(1), [{ id: 'e2', actor: 'a', kind: 'pool_capped', pool: 'integrity', before: 45, after: 40,
+        source: null, parent: 'e1', cancelled: false, rules: [] }]);             // seen, though no rule runs on it
     applyEffect(run, 'a', becomes(NAMED('Invented Plate'), 'intact'));
     assert.deepEqual(ship(run).pools.integrity, { cur: 40, max: 45 });
 
     applyEffect(run, 'a', { kind: 'lose', pool: 'integrity', amount: 10 });
     applyEffect(run, 'a', becomes(NAMED('Invented Plate'), 'destroyed'));
     assert.deepEqual(ship(run).pools.integrity, { cur: 30, max: 40 });           // already under the new maximum
+    assert.equal(run.events.filter((e) => e.kind === 'pool_capped').length, 1);
 });
 
 test('deriveActor reads the component states written on the actor', () => {

@@ -11,7 +11,8 @@
  *     houseRules: bool,         // ship.house_rules (DERIVED rules gate on it)
  *     // optional, for the modifier list, the checks and the totals:
  *     source, category, hull: { …, name, label, capacity: {prow: n, …} | null, capacityPrinted },
- *     modifierSources: [{ name, refs, kind: "component" | "card" | "printed" | "other", fromComponent, firstOnly, text }],
+ *     modifierSources: [{ name, refs, kind: "component" | "card" | "printed" | "other", fromComponent, firstOnly, text,
+ *                         uid }],                   // uid: the part it comes from; without one, see sourceParts
  *     extras: [{ name, kind }],                     // upgrades / histories / complications (extras_count, extras_named)
  *     loadout: [{ space, power, powerGenerated, drawsPower, option, isHull }], powerTotal, powerTotalPrinted, spaceTotal,
  *   }
@@ -164,21 +165,45 @@ function typedFields(typed, ship, seen) {
     return { typed, active: evalCondition(typed.when, state) };
 }
 
-/** The modifier list: each source's rules declare entries; a whole-text source (firstOnly) is one entry. */
+/** Does a modifier source come from a component (and not from the ship itself)? */
+export const isComponentSource = (src) => !!(src.uid || src.fromComponent || src.kind === 'component');
+/**
+ * The part each modifier source comes from: a Map of source -> part, for the sources whose part is found. A source names it
+ * by `uid`; otherwise a component's source is matched by name ("Component: <part>" or the bare name), the nth of one name
+ * with the nth part of that name.
+ */
+export function sourceParts(ship) {
+    const plain = (name) => String(name ?? '').replace(/^component:/i, '').trim().toLowerCase();
+    const out = new Map(), nth = new Map();
+    for (const src of (ship.modifierSources ?? []).filter(isComponentSource)) {
+        const key = JSON.stringify([plain(src.name), src.refs ?? [], src.text ?? null]);     // one part may bring several sources
+        const n = nth.get(key) ?? 0;
+        nth.set(key, n + 1);
+        const part = src.uid ? (ship.parts ?? []).find((p) => p.uid === src.uid)
+            : (ship.parts ?? []).filter((p) => !p.isHull && plain(p.name) === plain(src.name))[n];
+        if (part) out.set(src, part);
+    }
+    return out;
+}
+
+/** The modifier list: each source's rules declare entries; a whole-text source (firstOnly) is one entry. An item from a
+ *  component whose part has a uid carries it as `uid`. */
 export function shipModifiers(registry, ship, { index = null, system = 'rt1' } = {}) {
     const idx = (index ?? indexShipRules(registry)).modifiers;
     const policy = policyFor(system).ship;
     const list = [];
     const facts = ship.facts ?? shipFacts(registry, ship, { index, system });
     const seen = [];
+    const from = sourceParts(ship);
     for (const src of ship.modifierSources ?? []) {
         const ctx = new RollContext({ ship, system, part: src, declaredModifiers: [], facts, togglesSeen: seen });
         runEffects(idx.unbound, ctx);
         for (const ref of src.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
         const items = ctx.declaredModifiers;
+        const uid = from.get(src)?.uid;
         const entry = (text, its) => ({ text, parsed: its.map((x) => ({ stat: x.target, delta: x.delta, core: x.core, ...(x.set !== null ? { set: x.set } : {}),
                 ...Object.fromEntries(MODIFIER_META.filter((k) => x[k] !== undefined && x[k] !== null).map((k) => [k, x[k]])),
-                ...(x.note ? { note: true } : {}), ...(x.typed ? typedFields(x.typed, ship, seen) : {}) })),
+                ...(uid ? { uid } : {}), ...(x.note ? { note: true } : {}), ...(x.typed ? typedFields(x.typed, ship, seen) : {}) })),
             source: src.name, kind: src.kind, fromComponent: !!src.fromComponent });
         if (src.firstOnly) list.push(entry(src.text ?? null, items));
         else {

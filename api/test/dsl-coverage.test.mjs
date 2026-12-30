@@ -1277,7 +1277,7 @@ test('vocabulary: the derived doc lists mirror the definitions exactly', () => {
     assert.deepEqual(FLAG_DOCS.map((f) => f.name), Object.keys(FLAG_DEFS));
     assert.deepEqual(FACT_DOCS.map((d) => d.name), FACT_DEFS.filter((d) => d.scopes.attacker).map((d) => d.name));
     assert.deepEqual(FUNCTION_DOCS.map((d) => d.name), FUNCTION_DEFS.filter((d) => d.scopes.attacker).map((d) => d.name));
-    assert.deepEqual(SCOPED_ONLY_DOCS.map((d) => d.name).sort(), ['amount', 'arc', 'armour', 'capacity_printed', 'category', 'cause', 'depressurised', 'disabled', 'facing', 'faction', 'fire_aboard', 'first_only', 'flag', 'has_capacity', 'has_hull', 'has_variable', 'house_rules', 'hull_class', 'hull_name', 'hull_record', 'in_weapon_slot', 'is_hull', 'kind', 'on_fire', 'pool', 'present', 'simplified_rules', 'state', 'template', 'to', 'type', 'unnatural_toughness', 'variable', 'variant', 'working']);
+    assert.deepEqual(SCOPED_ONLY_DOCS.map((d) => d.name).sort(), ['amount', 'arc', 'armour', 'capacity_printed', 'category', 'cause', 'depressurised', 'disabled', 'facing', 'faction', 'fire_aboard', 'first_only', 'flag', 'gained', 'has_capacity', 'has_hull', 'has_variable', 'house_rules', 'hull_class', 'hull_name', 'hull_record', 'in_weapon_slot', 'is_hull', 'kind', 'on_fire', 'pool', 'present', 'simplified_rules', 'state', 'template', 'to', 'type', 'unnatural_toughness', 'variable', 'variant', 'working']);
     for (const d of SCOPED_ONLY_DOCS) {
         assert.ok(!d.scopes.includes('attacker'), `${d.name} is listed as scope-only but has an attacker getter`);
     }

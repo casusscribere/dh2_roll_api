@@ -20,7 +20,7 @@ import { d } from './dice.mjs';
 
 /** A chain holds at most this many changes, the first included. */
 export const MAX_CHAIN_DEPTH = 8;
-/** A run records at most this many events, however widely its chains branch. */
+/** A run applies no further effect once it has this many events, however widely its chains branch. */
 export const MAX_RUN_EVENTS = 200;
 
 /**

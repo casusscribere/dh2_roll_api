@@ -329,9 +329,11 @@ Other pipelines use qualified ids:
   `set change = n`, `replace change with …`); an AFTER rule raises further effects. Within one `then` list, `set change`
   acts before every `reduce change`, whatever order they are written in; to reduce first, use two rules with priorities.
   Scope `change`: `change.kind`, `change.pool`, `change.amount`, `change.cause`, `change.to` (the component's new
-  state, or the status's name), `change.flag`, and `change.is("lose" | "restore" | "component" | "status" | <pool>)`.
+  state, or the status's name), `change.flag`, `change.gained` (true when the flag is raised, false when
+  it is cleared and for any other change), and `change.is("lose" | "restore" | "component" | "status" | <pool>)`.
   Scope `component`, in a rule bound to a component (`meta { ref "…" }`): that component; the rule runs once for each
-  component of the ship that carries the ref and works (`meta { always }`: works or not).
+  component of the ship that carries the ref and works (`meta { always }`: works or not). A ref that only a source of the
+  ship's modifier list carries binds too, once: always for a source of the ship itself, with its component for a component's.
   A selector picks one component, never the hull: `random` rolls over the working ones, `named` and `of_type` take the first
   whose whole name or type matches (case-blind), `this` is the component the rule is bound to. None: a finding, no change.
   Scope `source`: the other ship, with every `ship` fact (`source.faction`). Scope `relation`: `relation.range` (void

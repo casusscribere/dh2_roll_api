@@ -7,7 +7,7 @@
  *
  * `rulesEntry` = { registry, index, … }: a compiled rule set, as api-router.mjs keeps them.
  */
-import { buildShip } from './ship-build.mjs';
+import { buildShip, isComponentSource, sourceParts } from './ship-build.mjs';
 import { effectsForPhase } from './dsl/compiler.mjs';
 import { LOSS_POOLS } from './dsl/typed-modifiers.mjs';
 import { COMPONENT_STATES, partDisabled, partState } from './dsl/vocabulary.mjs';
@@ -44,7 +44,8 @@ export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRul
 /**
  * Derive the ship again from the present state of its components. A pool's maximum is the nominal one, or the current one
  * where broken parts have lowered it; the pool comes down to a lowered maximum and never goes up. A pool whose maximum
- * the rules do not give keeps what it has.
+ * the rules do not give keeps what it has. A modifier source of a component that is not among the parts is a finding: its
+ * modifiers count whatever happens to the ship.
  */
 export function deriveActor(actor, rulesEntry, system = 'dh2') {
     for (const part of actor.build.parts ?? []) {
@@ -54,6 +55,11 @@ export function deriveActor(actor, rulesEntry, system = 'dh2') {
         else if ('state' in entry || 'disabled' in entry) part.working = true;
     }
     const { nominal, current, modifiers = [], facts, findings } = buildShip(rulesEntry.registry, actor.build, { index: rulesEntry.index, system });
+    const linked = sourceParts(actor.build);
+    for (const src of actor.build.modifierSources ?? []) {
+        if (!isComponentSource(src) || linked.has(src)) continue;
+        findings.push({ kind: 'modifier_source_unlinked', message: `${src.name}: no component of this ship has that name or uid, so its modifiers always count.`, source: src.name });
+    }
     actor.derived = { nominal, current, modifiers, facts, findings };
     for (const [name, pool] of Object.entries(actor.pools)) {
         if (typeof nominal[name] !== 'number') continue;
@@ -67,16 +73,33 @@ export function deriveActor(actor, rulesEntry, system = 'dh2') {
  * The `rules` a kernel run needs, for the ships of an encounter. The run passes its own copy of the encounter, whose
  * components may have changed since; `encounter` answers a caller that has no run.
  * A rule bound to a part (`meta { ref }`) comes once for each part that carries it and works, with that part; one marked
- * `always` comes whether the part works or not.
+ * `always` comes whether the part works or not. A ref no part carries may still be carried by a modifier source: the ship's
+ * own sources always work, a component's works while its part does. Such a rule comes once.
+ * The typed modifiers of a part that does not work are left out.
  */
 export function actorRules(rulesEntry, encounter) {
     const inPlay = effectsForPhase(rulesEntry.registry.all(), 'PLAY', { untagged: true });
     return {
         registry: rulesEntry.registry,
         index: rulesEntry.index,
-        modifiersFor: (key, now = encounter) => now.actors[key].derived.modifiers,
-        bound: (key, now = encounter) => inPlay.flatMap((e) => (!e.ref ? [e]
-            : (now.actors[key].build.parts ?? []).filter((p) => p.refs?.includes(e.ref) && (e.always || isWorking(p))).map((part) => ({ ...e, part })))),
+        modifiersFor: (key, now = encounter) => {
+            const { build, derived } = now.actors[key];
+            const broken = new Set((build.parts ?? []).filter((p) => !isWorking(p)).map((p) => p.uid));
+            return derived.modifiers.filter((m) => !m.parsed.some((x) => broken.has(x.uid)));     // the items of an entry share a source
+        },
+        bound: (key, now = encounter) => {
+            const { build } = now.actors[key];
+            const linked = sourceParts(build);
+            const reaches = (e, part) => e.always || isWorking(part);
+            return inPlay.flatMap((e) => {
+                if (!e.ref) return [e];
+                const carriers = (build.parts ?? []).filter((p) => p.refs?.includes(e.ref));
+                if (carriers.length) return carriers.filter((p) => reaches(e, p)).map((part) => ({ ...e, part }));
+                const sources = (build.modifierSources ?? []).filter((s) => s.refs?.includes(e.ref)).map((s) => linked.get(s) ?? s);
+                const part = sources.find((s) => reaches(e, s));             // a source of the ship itself has no state: it works
+                return part ? [{ ...e, part }] : [];
+            });
+        },
     };
 }
 
@@ -116,10 +139,15 @@ function changeComponent(run, actorKey, effect, opts) {
     const from = field === 'state' ? partState(part) : !!part[field];
     const to = field === 'state' ? state : !!effect.on;
     const event = recordEvent(run, actorKey, 'component', { uid: part.uid, name: part.name, ...(flag === undefined ? {} : { flag }), from, to }, opts);
-    const change = { kind: 'component', ...(flag === undefined ? { to } : { flag }) };
+    const change = { kind: 'component', ...(flag === undefined ? { to } : { flag, gained: to }) };
     const apply = () => {
         actor.components[part.uid] = { ...own(actor.components, part.uid), [field]: to };
+        const before = Object.entries(actor.pools).map(([pool, { cur }]) => [pool, cur]);
         deriveActor(actor, run.rules, run.system);
+        for (const [pool, cur] of before) {                                  // a lowered maximum: recorded, but no rule runs on it
+            const after = actor.pools[pool].cur;
+            if (after !== cur) recordEvent(run, actorKey, 'pool_capped', { pool, before: cur, after }, { source: opts.source, parent: event.id });
+        }
         return from === to ? null : { ...change };
     };
     return resolveChange(run, actorKey, event, change, { apply }, opts);
