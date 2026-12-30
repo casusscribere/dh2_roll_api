@@ -4,11 +4,15 @@
  *
  * Wired: the ship_build pipeline (RT voidships) and every d100 test (engine.mjs rollTest: degrees, modifier cap,
  * Unnatural bonus degrees) — GM 2026-12-21: "a mechanical layer that applies to all of RT or all of DH2". Each
- * line keeps its own degrees rule; a request without `system` is DH2. Righteous Fury is not on the policy yet.
+ * line keeps its own degrees rule; a request without `system` is DH2. `rt2` is the campaign's hybrid: DH2 degrees,
+ * no Unnatural bonus degrees, RT ship procedures. `actionTypes` lists the action types a line knows. Righteous Fury is not on the policy yet.
  */
 import { getDegree } from './dice.mjs';
 
-export const POLICIES = Object.freeze({
+const PERSONAL_ACTIONS = Object.freeze(['Half', 'Full', 'Reaction', 'Free']);
+const SHIP_ACTIONS = Object.freeze([...PERSONAL_ACTIONS, 'Manoeuvre', 'Shooting', 'Extended']);
+
+const LINES = {
     dh2: Object.freeze({
         system: 'dh2',
         /** DH2 p.24: DoS = 1 + tens difference. */
@@ -17,6 +21,7 @@ export const POLICIES = Object.freeze({
         /** DH2 p.139: a successful test on an Unnatural characteristic gains half its value (round up) in DoS. */
         unnaturalDos: true,
         ship: null,
+        actionTypes: PERSONAL_ACTIONS,
     }),
     rt1: Object.freeze({
         system: 'rt1',
@@ -65,6 +70,19 @@ export const POLICIES = Object.freeze({
                 },
             }),
         }),
+        actionTypes: SHIP_ACTIONS,
+    }),
+};
+
+export const POLICIES = Object.freeze({
+    ...LINES,
+    rt2: Object.freeze({
+        system: 'rt2',
+        degrees: LINES.dh2.degrees,
+        modifierCap: 60,
+        unnaturalDos: false,
+        ship: LINES.rt1.ship,
+        actionTypes: SHIP_ACTIONS,
     }),
 });
 

@@ -141,7 +141,7 @@ export const FACT_DEFS = [
         attacker: (c) => !!c.combat?.firingOffhand || hasNamed(c.configs ?? c.firingModes, 'DualWield (off-hand)') } },
     { name: 'firing_both', type: 'bool', summary: 'Firing both weapons this turn (set via combat.firingBoth).', scopes: {
         attacker: (c) => !!c.combat?.firingBoth } },
-    { name: 'system', type: 'string', summary: 'The rule system in force ("dh2", "rt1"): the policy object the request selected (POLICIES, lib/policies.mjs). Gate behaviour that differs between lines on it.', scopes: {
+    { name: 'system', type: 'string', summary: 'The rule system in force ("dh2", "rt1", "rt2"): the policy object the request selected (POLICIES, lib/policies.mjs). Gate behaviour that differs between lines on it.', scopes: {
         attacker: (c) => String(c.system ?? 'dh2') } },
     // --- ship_build pipeline (RT voidships): the part being read and the ship --
     { name: 'working', type: 'bool', summary: 'ship_build.COMPONENTS: the part is working: not Disabled (GM ruling V39, 2026-12-21 — a depressurised or burning part still works; RT Core p.223). Stat effects need NOT gate on it: the engine counts a broken part\'s contributions in the nominal line and leaves them out of the current one. Use it for effects that exist only while broken (or only while working, in both lines). Scope: component.', scopes: {

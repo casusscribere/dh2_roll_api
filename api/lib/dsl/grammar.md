@@ -35,7 +35,7 @@ pragma      = "dsl" INT ;                        (* grammar version. CURRENT: 3 
                                                     is treated as current; an explicit dsl 1/2 is
                                                     rejected (tools/migrate-dsl.mjs upgrades it) *)
 package     = "package" STRING "{" { "system" STRING | "source" STRING | "requires" STRING } "}" ;
-            (* one per file. `system` = rule system id ("dh2", "rt1", …);
+            (* one per file. `system` = rule system id ("dh2", "rt1", "rt2", …);
                `source` = source book; `requires` = package dependency (reserved
                for the Stage-5 layered registry). Compiled effects carry
                package/system/sourceBook and a stable qualifiedId "pkg/rule-id". *)
