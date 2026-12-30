@@ -34,6 +34,8 @@ import { CHECKPOINTS, runCheckpoint } from './pipeline.mjs';
 import { RollContext } from './context.mjs';
 import { rollTest } from './engine.mjs';
 import { defaultRegistry } from './rules/index.mjs';
+import { normName } from './rules/_util.mjs';
+import { nameOf } from './dsl/vocabulary.mjs';
 
 export const ENCOUNTER_SCHEMA_VERSION = 1;
 
@@ -71,8 +73,8 @@ const PHASE_TO_CHECKPOINT = {
 /**
  * Run one upkeep phase over the encounter (all actors, or one via `actorKey`).
  * Returns { encounter, events } — a NEW document (input untouched) plus a flat
- * event list for the tracker/chat: condition damage, failed tests, expiries,
- * decays, cooldown clears.
+ * event list for the tracker/chat: condition damage, cleared conditions, tests,
+ * expiries, decays, cooldown clears. A test's `on_pass` actions are not run here.
  */
 export function tickEncounter(encounter, phase, registry = defaultRegistry, rng = Math.random, actorKey = null) {
     const checkpoint = PHASE_TO_CHECKPOINT[phase];
@@ -94,7 +96,7 @@ export function tickEncounter(encounter, phase, registry = defaultRegistry, rng 
             statuses: actor.conditions, circumstances: [],
             combat: { dualWielding: false, firingOffhand: false, firingBoth: false },
             modifiers: {}, effects: [],
-            targetEffects: { tests: [], statuses: [], armour: [] },
+            targetEffects: { tests: [], statuses: [], armour: [], cleared: [] },
             declaredDamage: [],
         });
         runCheckpoint(registry, checkpoint, ctx);
@@ -103,6 +105,13 @@ export function tickEncounter(encounter, phase, registry = defaultRegistry, rng 
         for (const d of ctx.declaredDamage ?? []) {
             actor.wounds.taken += d.amount;
             events.push({ actor: key, type: 'damage', source: d.source, amount: d.amount, reason: d.reason });
+        }
+        // cleared conditions (clear_status) — before the tests, so a failed test can still apply one anew
+        for (const { status } of ctx.targetEffects.cleared) {
+            const kept = actor.conditions.filter((c) => normName(nameOf(c)) !== normName(status));
+            if (kept.length === actor.conditions.length) continue;
+            actor.conditions = kept;
+            events.push({ actor: key, type: 'cleared', source: status });
         }
         // declared tests (Toxified's Toughness test) — rolled against stored stats
         for (const t of ctx.targetEffects.tests) {

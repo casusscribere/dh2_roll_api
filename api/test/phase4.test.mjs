@@ -9,6 +9,9 @@ import assert from 'node:assert/strict';
 import { emptyEncounter, encounterActor, tickEncounter, harvestEngagement, mergeActorState } from '../lib/encounter.mjs';
 import { buildRegistry } from '../lib/rules/index.mjs';
 import { dispatch } from '../lib/api-router.mjs';
+import { Registry } from '../lib/pipeline.mjs';
+import { compile, compileActions, compileTables } from '../lib/dsl/compiler.mjs';
+import { DslError, parseRule } from '../lib/dsl/parser.mjs';
 import { riggedDice, d100, die } from './helpers.mjs';
 
 const gun = (qualities) => ({ name: 'Gun', isMelee: false, damage: '1d10', pen: 0, damageType: 'Energy', rof: { single: true, burst: 0, full: 0 }, qualities });
@@ -121,6 +124,99 @@ test('mergeActorState does not duplicate conditions the input already carries', 
     encounterActor(enc, 'k').conditions.push({ name: 'On Fire' });
     const merged = mergeActorState({ conditions: ['On Fire'] }, enc, 'k');
     assert.equal(merged.conditions.length, 1);
+});
+
+// --- clear_status and on_pass -----------------------------------------------------
+const rules = (dsl) => new Registry().addAll(compile(dsl));
+const conditionNames = (actor) => actor.conditions.map((c) => (typeof c === 'object' ? c.name : c));
+const SOOT_RULE = 'condition "Probe" { on upkeep.ROUND_END when has_condition("Probe") then clear_status "Soot" }';
+
+test('clear_status removes the condition from the actor and reports it once', () => {
+    const enc = emptyEncounter();
+    encounterActor(enc, 'a').conditions = ['Soot', 'Probe'];
+    const { encounter, events } = tickEncounter(enc, 'ROUND_END', rules(SOOT_RULE), riggedDice([]));
+    assert.deepEqual(encounter.actors.a.conditions, ['Probe']);
+    assert.deepEqual(events, [{ actor: 'a', type: 'cleared', source: 'Soot' }]);
+    assert.deepEqual(enc.actors.a.conditions, ['Soot', 'Probe']);          // input untouched
+});
+
+test('clear_status: structured conditions, any spelling, every copy; a cleared condition does not also expire', () => {
+    const enc = emptyEncounter();
+    encounterActor(enc, 'a').conditions = [{ name: 'soot', duration: 1 }, { name: 'Soot', severity: 2 }, { name: 'Sootfall' }, { name: 'Probe' }];
+    const { encounter, events } = tickEncounter(enc, 'ROUND_END', rules(SOOT_RULE), riggedDice([]));
+    assert.deepEqual(conditionNames(encounter.actors.a), ['Sootfall', 'Probe']);
+    assert.deepEqual(events, [{ actor: 'a', type: 'cleared', source: 'Soot' }]);
+});
+
+test('clear_status of a condition the actor does not carry does nothing', () => {
+    const enc = emptyEncounter();
+    encounterActor(enc, 'a').conditions = ['Probe'];
+    const { encounter, events } = tickEncounter(enc, 'ROUND_END', rules(SOOT_RULE), riggedDice([]));
+    assert.deepEqual(encounter.actors.a.conditions, ['Probe']);
+    assert.deepEqual(events, []);
+});
+
+test('require_test parses an on_pass list, alone or after a fail follow-up', () => {
+    const act = (action) => parseRule(`condition "Probe" { on upkeep.ROUND_END then ${action} }`).branches[0].actions;
+    const [held] = act('require_test "Toughness" 0 "fails" on_pass emit "Held", "ok"');
+    assert.equal(held.onPass.length, 1);
+    assert.deepEqual(held.onPass[0], { type: 'Action', action: 'emit', name: 'Held', text: 'ok' });
+    const both = act('declare test "Toughness" 0 "fails" => damage 1d10 on_pass clear_status "Soot"; emit "Held";');
+    assert.equal(both.length, 1);                                          // the list runs to the end of the clause
+    assert.equal(both[0].onFailDamage.type, 'Dice');
+    assert.deepEqual(both[0].onPass.map((a) => a.action), ['clear_status', 'emit']);
+    assert.deepEqual(act('require_test "Toughness" 0 "fails"; emit "After"').map((a) => a.onPass), [[], undefined]);
+});
+
+test('an on_pass list ends where the surrounding clause ends', () => {
+    const [a] = compileActions('action "Invented Drill" { type Half success then require_test "Command" 0 "fails" on_pass emit "Held"; failure then emit "Lost" }');
+    assert.deepEqual(a.outcomes.success[0].onPass.map((x) => x.name), ['Held']);
+    assert.deepEqual(a.outcomes.failure.map((x) => x.name), ['Lost']);
+    const [t] = compileTables('roll_table "T" { die 1d5 1-4: "Quiet" then require_test "Command" 0 "fails" on_pass emit "Held"; 5: "Sparks" }');
+    assert.deepEqual(t.rows.map((r) => r.actions.length), [1, 0]);
+});
+
+test('the declared test carries onPass, and the tick does not run it', () => {
+    const enc = emptyEncounter();
+    const actor = encounterActor(enc, 'a');
+    actor.conditions = ['Soot', 'Probe'];
+    actor.stats.characteristics.t = 45;
+    const probe = (tail) => compile(`condition "Probe" { on upkeep.TURN_END when has_condition("Probe") then require_test "Toughness" 0 "fails"${tail} }`);
+    const declared = (tail) => {
+        const ctx = { statuses: ['Probe'], targetEffects: { tests: [] } };
+        for (const e of probe(tail)) e.apply(ctx);
+        return ctx.targetEffects.tests[0];
+    };
+    assert.deepEqual(declared(' on_pass clear_status "Soot"').onPass, [{ type: 'Action', action: 'clear_status', name: 'Soot' }]);
+    assert.deepEqual(declared('').onPass, []);
+    const { encounter, events } = tickEncounter(enc, 'TURN_END', new Registry().addAll(probe(' on_pass clear_status "Soot"')), riggedDice([d100(39)]));
+    assert.deepEqual(encounter.actors.a.conditions, ['Soot', 'Probe']);
+    assert.deepEqual(events.map((e) => [e.type, e.success, e.dos]), [['test', true, 2]]);
+});
+
+test('a misspelt name inside an on_pass list is a load-time error, in a rule and outside one', () => {
+    const list = (action) => `require_test "Toughness" 0 "fails" on_pass emit "Held"; ${action}`;
+    const nested = (action) => `require_test "Toughness" 0 "fails" on_pass ${list(action)}`;
+    const sources = [
+        ['rule "Probe"', compile, (a) => `condition "Probe" { on upkeep.ROUND_END then ${a} }`],
+        ['table "T"', compileTables, (a) => `roll_table "T" { die 1d5 1-5: "Quiet" then ${a} }`],
+        ['action "X"', compileActions, (a) => `action "X" { type Half success then ${a} }`],
+    ];
+    const refuses = (fn, message) => assert.throws(fn, (e) => {
+        assert.ok(e instanceof DslError, `expected a DslError, got ${e}`);
+        assert.ok(e.rawMessage.startsWith(message), e.rawMessage);
+        assert.deepEqual([e.line, e.col], [1, 1]);
+        return true;
+    });
+    for (const [label, load, wrap] of sources) {
+        for (const within of [list, nested]) {
+            refuses(() => load(wrap(within('set extra_dcie += 1'))), `Unknown slot 'extra_dcie' in ${label} (slots: `);
+            refuses(() => load(wrap(within('flag detnoate'))), `Unknown flag 'detnoate' in ${label} (flags: `);
+            refuses(() => load(wrap(within('set extra_dice += chnace(5)'))), `Unknown function 'chnace()' in ${label}`);
+            refuses(() => load(wrap(within('note "Hush"'))), `'note' belongs in a rule at ship_build.MODIFIERS, not in ${label === 'rule "Probe"' ? 'an on_pass list in ' : ''}${label}`);
+            assert.doesNotThrow(() => load(wrap(within('set extra_dice += 1'))));
+        }
+    }
 });
 
 // --- /api/encounter/tick ----------------------------------------------------------

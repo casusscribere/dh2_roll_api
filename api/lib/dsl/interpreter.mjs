@@ -203,6 +203,8 @@ export function applyAction(action, ctx, meta = {}) {
                 onFailDamage: action.onFailDamage ? () => evalNode(action.onFailDamage, ctx) : null,
                 // a PASSED test negates the hit entirely (Spray, p.149)
                 avoidsHit: !!action.avoidsHit,
+                // actions a PASSED test runs, as data: the consumer that resolves the test runs them
+                onPass: action.onPass ?? [],
             });
             break;
         case 'declare_damage':
@@ -311,6 +313,10 @@ export function applyAction(action, ctx, meta = {}) {
                 location: action.location != null ? evalNode(action.location, ctx) : null,
                 reason: action.reason ?? null,
             });
+            break;
+        case 'clear_status':
+            // the actor loses a Condition; the consumer removes it (tickEncounter)
+            (ctx.targetEffects.cleared ??= []).push({ status: action.name });
             break;
         default:
             throw new DslError(`Unknown action '${action.action}'`, 0, 0);

@@ -676,14 +676,15 @@ class Parser {
         return meta;
     }
 
-    /** action { ";" action }. `atEnd` says whether the parser is at a word that opens the surrounding body's next clause. */
+    /** action { ";" action }. `atEnd` says whether the parser is at a word that opens the surrounding body's next clause.
+     *  An action that holds a list of its own (`on_pass`) gets the same `atEnd`, so both lists end at that word. */
     parseActionList(atEnd = () => this.atClauseKeyword()) {
-        const actions = [this.parseAction()];
+        const actions = [this.parseAction(atEnd)];
         while (this.isPunct(';')) {
             this.next();
             if (this.isPunct('}') || atEnd()) break; // trailing ';' before a new branch / end
             if (this.peek().type === 'number') break;               // … or before a roll_table's next row
-            actions.push(this.parseAction());
+            actions.push(this.parseAction(atEnd));
         }
         return actions;
     }
@@ -796,7 +797,7 @@ class Parser {
     }
 
     // --- actions -------------------------------------------------------------
-    parseAction() {
+    parseAction(atEnd) {
         const t = this.peek();
         if (t.type !== 'ident') throw this.err('Expected an action');
         const kw = t.value;
@@ -861,7 +862,7 @@ class Parser {
                 return { type: 'Action', action: 'set_flag', flag: t2.value };
             }
             case 'corrode': { this.next(); return { type: 'Action', action: 'corrode', value: this.parseExpr() }; }
-            case 'declare': { this.next(); return this.parseDeclared(); }
+            case 'declare': { this.next(); return this.parseDeclared(atEnd); }
             case 'bump_quality': {                       // bump_quality "Blast" by <expr>
                 this.next();
                 const name = this.expectString('a quality name');
@@ -883,9 +884,13 @@ class Parser {
                 }
                 return a;
             }
-            case 'require_test': { this.next(); return this.parseRequireTest(); }
+            case 'require_test': { this.next(); return this.parseRequireTest(atEnd); }
             case 'roll_on': { this.next(); return this.parseRollOn(); }
             case 'apply_status': { this.next(); return this.parseApplyStatus(); }
+            case 'clear_status': {                       // clear_status "On Fire" — the actor loses the condition
+                this.next();
+                return { type: 'Action', action: 'clear_status', name: this.expectString('a status name') };
+            }
             default:
                 throw this.err(`Unknown action '${kw}'`);
         }
@@ -895,8 +900,8 @@ class Parser {
     // Stage-3 declaration namespace — alternative surface syntax for
     // the record-producing verbs: declare test | status | table_roll |
     // armour_damage | damage | event.
-    parseDeclared() {
-                if (this.isKw('test')) { this.next(); return this.parseRequireTest(); }
+    parseDeclared(atEnd) {
+                if (this.isKw('test')) { this.next(); return this.parseRequireTest(atEnd); }
                 if (this.isKw('status')) { this.next(); return this.parseApplyStatus(); }
                 if (this.isKw('table_roll')) { this.next(); return this.parseRollOn(); }
                 if (this.isKw('armour_damage')) { this.next(); return { type: 'Action', action: 'corrode', value: this.parseExpr() }; }
@@ -1055,7 +1060,8 @@ class Parser {
     // --- declaration bodies (shared by the legacy verbs and `declare …`) ------
 
     // require_test "Char" <modifier-expr> "on-fail" [avoids_hit] [=> roll_on "T" | apply_status … | damage e]
-    parseRequireTest() {
+    //              [on_pass action {";" action}] — the list runs to the end of the clause
+    parseRequireTest(atEnd) {
         const characteristic = this.expectString('a characteristic name (e.g. "Toughness")');
         const value = this.parseExpr();                       // the test modifier
         const onFail = this.expectString('the on-fail consequence text');
@@ -1082,7 +1088,9 @@ class Parser {
                 onFailApply = { name, value, duration, location };
             } else throw this.err("Expected 'roll_on', 'apply_status' or 'damage' after =>");
         }
-        return { type: 'Action', action: 'require_test', characteristic, value, onFail, onFailRollTable, onFailApply, onFailDamage, avoidsHit };
+        let onPass = [];                                      // what a PASSED test does
+        if (this.isKw('on_pass')) { this.next(); onPass = this.parseActionList(atEnd); }
+        return { type: 'Action', action: 'require_test', characteristic, value, onFail, onFailRollTable, onFailApply, onFailDamage, avoidsHit, onPass };
     }
 
     // roll_on "Table" [+ <modifier>] [area <expr>] [row "Outcome text"]

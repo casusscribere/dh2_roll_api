@@ -52,9 +52,12 @@ const collectFromAction = (a, acc) => {
     }
 };
 
+/** An action list with every action nested in it (a `require_test`'s `on_pass` list, at any depth). */
+const withNested = (actions) => actions.flatMap((a) => [a, ...withNested(a.onPass ?? [])]);
+
 /**
  * The load-time checks on a list of branches ({ when?, actions }): every fact, function, scope, slot and flag they
- * name exists, and every call passes the arguments its vocabulary entry declares. `where` ({ label, line, col })
+ * name exists, and every call passes the arguments its vocabulary entry declares; nested lists included. `where` ({ label, line, col })
  * names the declaration in the error.
  */
 function checkBranches(branches, where) {
@@ -62,7 +65,7 @@ function checkBranches(branches, where) {
     const names = { facts: new Set(), calls: new Set(), scopedFacts: new Set(), scopedCalls: new Set(), callNodes: [] };
     for (const br of branches) {
         if (br.when) collectNames(br.when, names);
-        for (const a of br.actions) collectFromAction(a, names);
+        for (const a of withNested(br.actions)) collectFromAction(a, names);
     }
     for (const f of names.facts) {
         if (!(f in FACTS)) throw new DslError(`Unknown fact '${f}' in ${where.label}`, where.line, where.col);
@@ -107,7 +110,7 @@ function checkBranches(branches, where) {
     // Slots / flags (Stage 3): validate against the registered tables, incl. the
     // slot's allowed modes (e.g. `set jam_threshold += …` is rejected).
     for (const br of branches) {
-        for (const a of br.actions) {
+        for (const a of withNested(br.actions)) {
             if (a.action === 'set_slot') {
                 const slot = SLOT_DEFS[a.slot];
                 if (!slot) throw new DslError(`Unknown slot '${a.slot}' in ${where.label} (slots: ${Object.keys(SLOT_DEFS).join(', ')})`, where.line, where.col);
@@ -126,7 +129,7 @@ function checkBranches(branches, where) {
 /** checkBranches for action lists outside a rule (table rows, action outcomes), where `modify` and `note` have no meaning. */
 function checkLooseBranches(branches, where) {
     for (const br of branches) {
-        const typed = br.actions.find((a) => TYPED.has(a.action));
+        const typed = withNested(br.actions).find((a) => TYPED.has(a.action));
         if (typed) throw new DslError(`'${typed.action}' belongs in a rule at ship_build.MODIFIERS, not in ${where.label}`, where.line, where.col);
     }
     checkBranches(branches, where);
@@ -150,6 +153,8 @@ export function compileRule(rule, pkg = null, registers = NO_REGISTERS) {
     // in(), toggle()) are lifted out of `when` and stored on each entry; every name is checked against the registers.
     for (const br of rule.branches) {
         const typed = br.actions.filter((a) => TYPED.has(a.action));
+        const nested = br.actions.flatMap((a) => withNested(a.onPass ?? [])).find((a) => TYPED.has(a.action));
+        if (nested) throw new DslError(`'${nested.action}' belongs in a rule at ship_build.MODIFIERS, not in an on_pass list in rule "${rule.name}"`, rule.line, rule.col);
         if (!typed.length || br._typed) continue;
         if (checkpoint !== CHECKPOINTS.SHIP_MODIFIERS) throw new DslError(`'${typed[0].action}' belongs at ship_build.MODIFIERS, not '${rule.on}', in rule "${rule.name}"`, rule.line, rule.col);
         if (typed.length !== br.actions.length) throw new DslError(`A branch that uses 'modify' or 'note' may hold nothing else in rule "${rule.name}" (put other actions in their own 'then')`, rule.line, rule.col);

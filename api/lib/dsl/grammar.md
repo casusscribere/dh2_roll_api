@@ -163,7 +163,9 @@ action      = "add" "modifier" STRING "=" expr
                                                        miss's scatter direction is always rolled *)
             | "require_test" STRING expr STRING [ "avoids_hit" ]
                   [ "=>" ( "roll_on" STRING | "apply_status" STRING { "value" expr | "duration" expr | "location" expr } ) ]
-            | "apply_status" STRING { "value" expr | "duration" expr | "location" expr } [ "," STRING ] ;
+                  [ "on_pass" action_list ]         (* what a PASSED test does; see below *)
+            | "apply_status" STRING { "value" expr | "duration" expr | "location" expr } [ "," STRING ]
+            | "clear_status" STRING ;               (* the actor loses the named condition (upkeep.*) *)
 
 declaration = "test" <require_test body> | "status" <apply_status body>
             | "table_roll" <roll_on body> | "armour_damage" expr
@@ -179,7 +181,12 @@ declaration = "test" <require_test body> | "status" <apply_status body>
    roll happens ONLY on a failed test (Toxified's end-of-turn 1d10).
    `avoids_hit` (ON_HIT): a PASSED test negates the hit entirely — its wounds
    are voided and the hit is marked avoided (Spray's Agility test; any future
-   dodge-like effect). *)
+   dodge-like effect).
+   `on_pass` comes last. Its list runs to the end of the clause, so put any other
+   action before the require_test, or in its own `then`. The list is checked at load
+   like the rest of the rule; `modify` and `note` are refused in it. The declared test
+   carries it as `onPass` (default []), for the caller to run: the attack flows and
+   the upkeep tick do not run it. *)
 
 (* --- arithmetic expression (action values) --- *)
 expr        = addExpr ;
@@ -215,6 +222,9 @@ Other pipelines use qualified ids:
   Rules read the actor's conditions and `declare damage …` / `require_test … =>
   damage …`; the ENGINE owns duration decrement/expiry, `decay: N` severity
   reduction (Haywire Field), and the Recharge cooldown clear at TURN_END.
+  `clear_status "Name"` removes every condition of that name (whole name; case,
+  spaces, `-` and `_` ignored) before the declared tests are rolled, and reports a
+  `cleared` event when there was one.
 
 - **`power.MODIFIERS`**, **`power.POST_ROLL`**, **`power.PHENOMENA`**,
   **`power.PERILS`**, **`power.EFFECT`** (Phase 6) — the Focus Power flow behind
