@@ -1,0 +1,228 @@
+/**
+ * The event-and-effect kernel: one change at a time, through typed modifiers, ship_change.BEFORE, the pools and
+ * ship_change.AFTER, with its chains and their guards. Every rule and actor is invented.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { applyEffect, createRun, MAX_CHAIN_DEPTH } from '../lib/kernel.mjs';
+import { compile } from '../lib/dsl/compiler.mjs';
+import { Registry } from '../lib/pipeline.mjs';
+import { shipModifiers } from '../lib/ship-build.mjs';
+import { riggedDice, d100 } from './helpers.mjs';
+
+const before = (name, then, when = '') => `ship "${name}" { on ship_change.BEFORE ${when ? `when ${when} ` : ''}then ${then} }\n`;
+const after = (name, then, when = '') => `ship "${name}" { on ship_change.AFTER ${when ? `when ${when} ` : ''}then ${then} }\n`;
+const encounter = (pools = {}) => ({ actors: { a: {
+    pools: { integrity: { cur: 40, max: 40 }, population: { cur: 100, max: 100 }, morale: { cur: 100, max: 100 }, ...pools },
+    statuses: [], counters: {} } } });
+/** A run over one actor "a" that every rule in `dsl` reaches; its `modify` lines become the actor's modifier list. */
+const start = (dsl = '', { pools, dice = [], doc = encounter(pools) } = {}) => {
+    const registry = new Registry().addAll(compile(dsl));
+    const { modifiers } = shipModifiers(registry, { modifierSources: [{ name: 'Test source', text: 'invented' }] });
+    return createRun({ encounter: doc, rng: riggedDice(dice), system: 'rt2',
+        rules: { registry, index: null, modifiersFor: () => modifiers, bound: () => registry.all() } });
+};
+const lose = (pool, amount, cause = null) => ({ kind: 'lose', pool, amount, cause });
+const restore = (pool, amount) => ({ kind: 'restore', pool, amount });
+const cur = (run, pool) => run.encounter.actors.a.pools[pool].cur;
+/** The events as [id, pool, applied amount, parent]. */
+const trail = (run) => run.events.map((e) => [e.id, e.pool, e.amount, e.parent]);
+const STEADY = 'ship "Steady" { on ship_build.MODIFIERS then modify loss("morale") -1 min 1 }\n';
+
+test('a loss is reduced by a typed modifier but not under its minimum', () => {
+    const run = start(STEADY);
+    const one = applyEffect(run, 'a', lose('morale', 1));
+    assert.deepEqual(one, { id: 'e1', actor: 'a', kind: 'lose', pool: 'morale', requested: 1, amount: 1, before: 100, after: 99,
+        cause: null, source: null, parent: null, cancelled: false, rules: [] });
+    const three = applyEffect(run, 'a', lose('morale', 3));
+    assert.deepEqual([three.requested, three.amount, three.before, three.after], [3, 2, 99, 97]);
+    assert.deepEqual(run.events, [one, three]);
+    assert.equal(cur(run, 'morale'), 97);
+    assert.equal(applyEffect(run, 'a', lose('population', 3)).amount, 3);        // the modifier names morale only
+});
+
+test('a loss modifier does not touch a restore, and one with a cause needs that cause', () => {
+    const run = start('register loss_cause { "fire" }\nship "Damp" { on ship_build.MODIFIERS then modify loss("morale", "fire") -2 }\n',
+        { pools: { morale: { cur: 50, max: 100 } } });
+    assert.equal(applyEffect(run, 'a', lose('morale', 5, 'fire')).amount, 3);
+    assert.equal(applyEffect(run, 'a', lose('morale', 5)).amount, 5);
+    assert.equal(applyEffect(run, 'a', restore('morale', 5)).amount, 5);
+});
+
+test('reduce respects the minimum; cancel overrides it', () => {
+    const reduced = start(STEADY + before('Brace', 'reduce change by 5'));
+    const e = applyEffect(reduced, 'a', lose('morale', 4));
+    assert.deepEqual([e.requested, e.amount, e.cancelled, e.rules], [4, 1, false, ['brace']]);
+
+    const own = start(before('Brace', 'reduce change by 5 min 2'));
+    assert.equal(applyEffect(own, 'a', lose('morale', 4)).amount, 2);
+    assert.equal(applyEffect(own, 'a', lose('morale', 1)).amount, 1);            // a minimum never raises a smaller loss
+
+    const cancelled = start(STEADY + before('Ignore', 'cancel change') + after('Echo', 'lose population 1'));
+    const c = applyEffect(cancelled, 'a', lose('morale', 4));
+    assert.deepEqual([c.amount, c.cancelled, c.before, c.after, c.rules], [0, true, 100, 100, ['ignore']]);
+    assert.equal(cancelled.events.length, 1);                                    // nothing was applied: AFTER does not run
+});
+
+test('intercepts run in priority order on the amount so far; set overrides the minimum; none runs after a cancel', () => {
+    const p = (n, name, then, when = '') => `ship "${name}" { on ship_change.BEFORE priority ${n} ${when} then ${then} }\n`;
+    const order = start(p(2, 'Second', 'set change = change.amount * 2') + p(1, 'First', 'reduce change by 1'));
+    const e = applyEffect(order, 'a', lose('morale', 4));
+    assert.deepEqual([e.amount, e.rules], [6, ['first', 'second']]);
+
+    assert.equal(applyEffect(start(STEADY + before('Hush', 'set change = 0')), 'a', lose('morale', 4)).amount, 0);
+
+    const stop = start(p(1, 'First', 'cancel change') + p(2, 'Second', 'set change = 9', 'when chance(50)'));
+    assert.deepEqual(applyEffect(stop, 'a', lose('morale', 4)).rules, ['first']);   // and no die is rolled for Second
+});
+
+test('a loss clamps at zero and reports what was applied', () => {
+    const run = start('', { pools: { morale: { cur: 2, max: 100 } } });
+    const e = applyEffect(run, 'a', lose('morale', 5));
+    assert.deepEqual([e.requested, e.amount, e.before, e.after], [5, 2, 2, 0]);
+    assert.equal(cur(run, 'morale'), 0);
+});
+
+test('a restore clamps at the maximum', () => {
+    const run = start('', { pools: { integrity: { cur: 38, max: 40 } } });
+    const e = applyEffect(run, 'a', restore('integrity', 5));
+    assert.deepEqual([e.kind, e.requested, e.amount, e.before, e.after], ['restore', 5, 2, 38, 40]);
+    assert.equal(cur(run, 'integrity'), 40);
+});
+
+test('a negative or non-numeric amount applies nothing and records a finding', () => {
+    for (const amount of [-3, 'x', '3', NaN, Infinity, null, undefined]) {
+        const run = start(after('Echo', 'lose population 1'));
+        const e = applyEffect(run, 'a', lose('morale', amount));
+        assert.deepEqual([e.amount, e.before, e.after, e.rules], [0, 100, 100, []]);
+        assert.deepEqual(run.findings, [{ kind: 'bad_amount', actor: 'a', pool: 'morale', amount }]);
+        assert.equal(run.events.length, 1);
+    }
+    const byRule = start(before('Backwards', 'set change = 0 - 2'));             // an intercept may not turn a loss round
+    assert.equal(applyEffect(byRule, 'a', lose('morale', 1)).amount, 0);
+    assert.deepEqual(byRule.findings, [{ kind: 'bad_amount', actor: 'a', pool: 'morale', amount: -2 }]);
+});
+
+test('an effect the kernel cannot place is a finding; an unknown actor is an error', () => {
+    const run = start();
+    assert.equal(applyEffect(run, 'a', lose('constructor', 1)), null);
+    assert.equal(applyEffect(run, 'a', { kind: 'wobble' }), null);
+    assert.deepEqual(run.findings, [{ kind: 'no_pool', actor: 'a', pool: 'constructor' }, { kind: 'unknown_effect', actor: 'a', effect: 'wobble' }]);
+    assert.deepEqual(run.events, []);
+    assert.throws(() => applyEffect(run, 'nobody', lose('morale', 1)), /Unknown actor 'nobody'/);
+});
+
+test('an AFTER rule chains a second effect with the first as parent', () => {
+    const run = start(after('Breach', 'lose population change.amount; lose morale change.amount', 'change.is("lose") and change.is("integrity")'));
+    const first = applyEffect(run, 'a', lose('integrity', 3), { source: 'b' });
+    assert.deepEqual(trail(run), [['e1', 'integrity', 3, null], ['e2', 'population', 3, 'e1'], ['e3', 'morale', 3, 'e1']]);
+    assert.deepEqual(first.rules, ['breach']);
+    assert.deepEqual(run.events.map((e) => e.source), ['b', 'b', 'b']);
+    assert.deepEqual([cur(run, 'integrity'), cur(run, 'population'), cur(run, 'morale')], [37, 97, 97]);
+    assert.deepEqual(run.log.map((l) => l.effect), ['breach']);
+
+    const clamped = start(after('Breach', 'lose population change.amount', 'change.is("integrity")'), { pools: { integrity: { cur: 2, max: 40 } } });
+    applyEffect(clamped, 'a', lose('integrity', 9));
+    assert.equal(cur(clamped, 'population'), 98);                                // the chain follows what was applied
+    applyEffect(clamped, 'a', lose('integrity', 9));
+    assert.equal(clamped.events.length, 3);                                      // nothing left to lose, nothing chained
+});
+
+test('AFTER sees the pool before and after the change', () => {
+    const run = start(after('Unrest', 'lose population 1', 'crossed_below("morale", 70)'), { pools: { morale: { cur: 72, max: 100 } } });
+    for (const n of [1, 3, 3]) applyEffect(run, 'a', lose('morale', n));
+    assert.deepEqual(trail(run), [['e1', 'morale', 1, null], ['e2', 'morale', 3, null], ['e3', 'population', 1, 'e2'], ['e4', 'morale', 3, null]]);
+});
+
+test('a rule does not fire on a change it caused', () => {
+    const run = start(after('Dread', 'lose morale 1', 'change.is("lose") and change.is("morale")'));
+    applyEffect(run, 'a', lose('morale', 2));
+    assert.deepEqual(trail(run), [['e1', 'morale', 2, null], ['e2', 'morale', 1, 'e1']]);
+    assert.deepEqual(run.events.map((e) => e.rules), [['dread'], []]);
+    assert.deepEqual(run.findings, []);
+    assert.equal(cur(run, 'morale'), 97);
+});
+
+test('a rule that fired beside the raising rule still fires on the raised change', () => {
+    const run = start(after('Breach', 'lose population 1', 'change.is("integrity")') + after('Gloom', 'lose morale 1', 'not change.is("morale")')
+        + before('Damper', 'reduce change by 1 min 1'));
+    applyEffect(run, 'a', lose('integrity', 3));
+    assert.deepEqual(run.events.map((e) => [e.pool, e.amount, e.parent, e.rules]), [
+        ['integrity', 2, null, ['damper', 'breach', 'gloom']],
+        ['population', 1, 'e1', ['damper', 'gloom']],
+        ['morale', 1, 'e2', ['damper']],
+        ['morale', 1, 'e1', ['damper']],
+    ]);
+});
+
+test('two rules that trigger each other stop with a finding', () => {
+    const run = start(after('A', 'lose population 1', 'change.is("morale")') + after('B', 'lose morale 1', 'change.is("population")'));
+    applyEffect(run, 'a', lose('morale', 1));
+    assert.deepEqual(trail(run), [['e1', 'morale', 1, null], ['e2', 'population', 1, 'e1'], ['e3', 'morale', 1, 'e2']]);
+    assert.deepEqual(run.events.map((e) => e.rules), [['a'], ['b'], []]);
+    assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: ['a', 'b', 'a'] }]);
+    assert.deepEqual([cur(run, 'morale'), cur(run, 'population')], [98, 99]);
+});
+
+test('a guarded rule that would not have fired leaves no finding, and asking rolls no die', () => {
+    const chain = after('A', 'lose population 1', 'change.is("integrity")') + after('B', 'lose morale 1', 'change.is("population")');
+    const quiet = start(chain);
+    applyEffect(quiet, 'a', lose('integrity', 1));
+    assert.equal(quiet.events.length, 3);
+    assert.deepEqual(quiet.findings, []);
+
+    const dice = start(after('A', 'lose population 1', 'change.is("morale") and chance(50)') + after('B', 'lose morale 1', 'change.is("population")'),
+        { dice: [d100(10)] });                                                   // one die: a second would throw
+    applyEffect(dice, 'a', lose('morale', 1));
+    assert.deepEqual(dice.findings, [{ kind: 'chain_stopped', chain: ['a', 'b', 'a'] }]);
+});
+
+test('a chain of different rules stops at the maximum depth', () => {
+    assert.equal(MAX_CHAIN_DEPTH, 8);
+    const run = start(Array.from({ length: 12 }, (_, i) => after(`Step ${i}`, `lose morale 1 cause "s${i + 1}"`, `change.cause == "s${i}"`)).join(''));
+    applyEffect(run, 'a', lose('morale', 1, 's0'));
+    assert.equal(run.events.length, 8);
+    assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: Array.from({ length: 8 }, (_, i) => `step-${i}`) }]);
+    assert.equal(cur(run, 'morale'), 92);
+});
+
+test('replace applies the replacement and marks the original', () => {
+    const run = start(before('Scapegoat', 'replace change with lose population 2 cause "duty"', 'change.is("morale")')
+        + after('Echo', 'lose integrity 1', 'change.is("population")'));
+    const original = applyEffect(run, 'a', lose('morale', 5));
+    const replacement = run.events[1];
+    assert.deepEqual([original.cancelled, original.amount, original.after, original.rules], [true, 0, 100, ['scapegoat']]);
+    assert.equal(original.replacedBy, replacement.id);
+    assert.deepEqual([replacement.pool, replacement.amount, replacement.cause, replacement.parent, replacement.rules], ['population', 2, 'duty', original.id, ['echo']]);
+    assert.deepEqual(trail(run)[2], ['e3', 'integrity', 1, 'e2']);
+    assert.equal(cur(run, 'morale'), 100);
+});
+
+test('no rule that fired on the original fires again on its replacement', () => {
+    const run = start('ship "Trim" { on ship_change.BEFORE priority 1 then reduce change by 1 }\n'
+        + 'ship "Swap" { on ship_change.BEFORE priority 2 then replace change with lose morale change.amount }\n');
+    applyEffect(run, 'a', lose('morale', 5));
+    assert.deepEqual(run.events.map((e) => [e.amount, e.rules]), [[0, ['trim', 'swap']], [4, []]]);
+    assert.deepEqual(run.findings, []);
+});
+
+test('an effect a BEFORE rule raises is applied, even when the rule cancels the change', () => {
+    const run = start(before('Trade', 'cancel change; lose population 1', 'change.is("morale")'));
+    applyEffect(run, 'a', lose('morale', 5));
+    assert.deepEqual(trail(run), [['e1', 'morale', 0, null], ['e2', 'population', 1, 'e1']]);
+});
+
+test('what a rule reports reaches the run', () => {
+    const run = start(before('Hold', 'cancel change; emit "Hold", "Nobody moves."'));
+    applyEffect(run, 'a', lose('morale', 5));
+    assert.deepEqual(run.log.at(-1), { checkpoint: 'ship_change.BEFORE', actor: 'a', report: 'Hold', text: 'Nobody moves.' });
+});
+
+test('the input encounter is not mutated', () => {
+    const doc = encounter();
+    const copy = structuredClone(doc);
+    const run = start(after('Breach', 'lose morale 1', 'change.is("integrity")'), { doc });
+    applyEffect(run, 'a', lose('integrity', 3));
+    assert.deepEqual(doc, copy);
+    assert.deepEqual([cur(run, 'integrity'), cur(run, 'morale')], [37, 99]);
+});
