@@ -292,9 +292,18 @@ authoritative, always-current list lives in `lib/dsl/docs.mjs`, served at
   `has_circumstance`, `circumstance_severity`, `configuration`, `is_power`,
   `is_action`, `is_reaction`, `action_subtype`, `quality_level`, `trait_level`,
   `condition_severity`, `condition_duration`, `condition_location`, `tens`,
-  `is_natural`, `ceil`, `floor`, `half`
+  `is_natural`, `chance`, `ceil`, `floor`, `half`
   (dsl 3 removed the prefixed aliases `target_*`/`opposing_*` and the
   `has_status`/`firing_mode` aliases — use the scoped/canonical forms)
+
+**`chance(n)` rolls a die.** It rolls a d100 with the engine RNG and is true when
+the roll is `n` or less; the die shows in the roll trace with the label `chance`.
+Every evaluation rolls again, and `and` / `or` skip the roll when their left side
+already decides:
+
+```
+mechanic "Odds" { on MODIFIERS when is_melee and chance(25) then add modifier "lucky" = 5 }
+```
 
 **Call arity is enforced at compile time.** Every function declares its
 parameters in `lib/dsl/vocabulary.mjs` (`FUNCTION_DEFS[].params`); the compiler

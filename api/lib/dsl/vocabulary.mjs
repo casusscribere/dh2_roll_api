@@ -14,6 +14,7 @@
  * names (target_sb, opposing_has_quality, …) are declared as ALIASES onto
  * (scope, base) pairs and remain valid.
  */
+import { d } from '../dice.mjs';
 import { hasQuality, qualityLevel, normName } from '../rules/_util.mjs';
 import { actionType, isReaction, isAction, actionHasSubtype } from '../actions.mjs';
 
@@ -326,6 +327,8 @@ const FUNCTION_DEFS_RAW = [
         attacker: (c, [n]) => Math.floor(num(n) / 10) } },
     { name: 'is_natural', params: [val('n')], returns: 'bool', summary: 'True if the d100 roll equals n exactly.', scopes: {
         attacker: (c, [n]) => (c.test?.roll ?? c.roll) === n } },
+    { name: 'chance', params: [val('n')], returns: 'bool', summary: 'Rolls a d100 (label "chance" in the roll trace); true when the roll is n or less — chance(25) is a 25% chance. Every evaluation rolls a new die, and `and` / `or` skip it when the left side already decides.', scopes: {
+        attacker: (c, [n]) => d(100, c.rng, 'chance') <= num(n) } },
     // --- arithmetic helpers (Stage 3 — DH2 p.18: fractions round UP by default) ---
     { name: 'ceil', params: [val('n')], returns: 'number', summary: 'Round n up to the nearest integer.', scopes: {
         attacker: (c, [n]) => Math.ceil(Number(n) || 0) } },

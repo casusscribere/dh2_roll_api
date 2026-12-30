@@ -151,6 +151,7 @@ package "dh2.core.example" {      // optional, one per file — provenance for e
     expressions: [
         'Numbers: 10, 0, etc. Negatives via unary minus: -20.',
         'Dice literals: 1d10, 2d6 — rolled when the action runs, using the engine RNG.',
+        'Percentage chance: chance(25) rolls a d100 and is true on 25 or less, e.g. when chance(25) then ….',
         'Arithmetic: + - * / with parentheses, e.g. (sb * 2) + 1.',
         'Facts and functions may appear in expressions, e.g. quality_level("Proven", 2).',
         'Strings use double or single quotes; booleans are true / false.',

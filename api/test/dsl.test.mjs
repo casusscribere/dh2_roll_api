@@ -3,13 +3,15 @@
  *
  * Covers the text → AST half of the trait DSL: token shapes, rule structure,
  * predicate precedence/grouping, the action vocabulary, arithmetic + dice
- * expressions, and line/col error reporting. No execution here (that is the
- * compiler/interpreter step).
+ * expressions, and line/col error reporting. The chance(n) tests at the end also
+ * compile and run a rule.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { tokenize, DslError } from '../lib/dsl/tokenizer.mjs';
 import { parse, parseRule } from '../lib/dsl/parser.mjs';
+import { compile } from '../lib/dsl/compiler.mjs';
+import { rollScript } from '../lib/dice.mjs';
 
 // --- tokenizer ---------------------------------------------------------------
 test('tokenizer: classifies idents, numbers, dice, strings, ops, comments', () => {
@@ -191,4 +193,30 @@ test('parser: unterminated rule body errors', () => {
 
 test('parser: duplicate clause errors', () => {
     assert.throws(() => parseRule(`miscellaneous "x" { on MODIFIERS on POST_ROLL then flag attack_failed }`), /Duplicate 'on'/);
+});
+
+// --- chance(n) ---------------------------------------------------------------
+const ODDS = 'mechanic "Odds" { on MODIFIERS when chance(25) then add modifier "lucky" = 5 }';
+
+test('chance(n): true when the d100 rolls n or under, and the die shows in the roll trace', () => {
+    const run = (face) => {
+        const [effect] = compile(ODDS);
+        const ctx = { modifiers: {}, rng: rollScript([face]) };
+        if (effect.when(ctx)) effect.apply(ctx);
+        return ctx;
+    };
+    const hit = run(25);
+    assert.deepEqual(hit.modifiers, { lucky: 5 });
+    assert.deepEqual(hit.rng.trace, [{ index: 0, sides: 100, label: 'chance', value: 25, forced: true }]);
+    const miss = run(26);
+    assert.deepEqual(miss.modifiers, {});
+    assert.equal(miss.rng.trace.length, 1);
+});
+
+test('chance() without its number is a compile error naming the signature', () => {
+    assert.throws(() => compile(ODDS.replace('chance(25)', 'chance()')), (e) => {
+        assert.ok(e instanceof DslError);
+        assert.match(e.rawMessage, /^Function 'chance\(\)' expects 1 argument, got 0 in rule "Odds".*\(signature: chance\(n\)\)$/);
+        return true;
+    });
 });
