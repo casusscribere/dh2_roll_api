@@ -424,6 +424,9 @@ const POST_OWN_STATUS = {
  *  one by one (Express) loops over these, so it cannot miss one. */
 export const GET_ROUTES = Object.keys(GET);
 export const POST_ROUTES = [...Object.keys(POST_OWN_STATUS), ...Object.keys(POST)];
+/** The POST routes whose body carries a whole rule set (`dsl: [texts]`): an HTTP
+ *  transport allows them a larger body than the rest. */
+export const LARGE_BODY_ROUTES = Object.freeze(['/api/ship', '/api/ship/action']);
 
 /**
  * Resolve one API call. `path` is the pathname only (no query string).

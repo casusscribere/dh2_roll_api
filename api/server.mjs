@@ -10,13 +10,15 @@ import express from 'express';
 import { realpathSync } from 'fs';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { dirname, join } from 'path';
-import { dispatch, GET_ROUTES, POST_ROUTES } from './lib/api-router.mjs';
+import { dispatch, GET_ROUTES, LARGE_BODY_ROUTES, POST_ROUTES } from './lib/api-router.mjs';
 import { weaponsJson as weaponData } from './lib/rules/sources.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const app = express();
-app.use(express.json({ limit: '2mb' }));          // /api/ship carries whole rule sets (the default is 100 KB)
+// Whole rule sets travel to these routes; every other route keeps the default limit (100 KB).
+app.use([...LARGE_BODY_ROUTES], express.json({ limit: '2mb' }));
+app.use(express.json());
 // Serve the front-end (UI) from the sibling ui/ directory.
 app.use(express.static(join(__dirname, '..', 'ui')));
 

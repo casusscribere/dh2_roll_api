@@ -10,7 +10,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { app } from '../server.mjs';
-import { GET_ROUTES, POST_ROUTES } from '../lib/api-router.mjs';
+import { GET_ROUTES, LARGE_BODY_ROUTES, POST_ROUTES } from '../lib/api-router.mjs';
 
 let server, base;
 
@@ -314,6 +314,22 @@ test('POST /api/ship accepts a ~150 KB rule set (no 413)', async () => {
     const res = await postJson('/api/ship', { dsl: [`${rule}\n${' '.repeat(150 * 1024)}`] });
     assert.equal(res.status, 200);
     assert.ok((await res.json()).dslKey);
+});
+
+test('a ~150 KB body to a route that carries no rule set is refused (413)', async () => {
+    const env = app.get('env');
+    app.set('env', 'test');                       // Express prints the refusal's stack in any other env
+    try {
+        const res = await postJson('/api/attack', { padding: ' '.repeat(150 * 1024) });
+        await res.text();
+        assert.equal(res.status, 413);
+    } finally { app.set('env', env); }
+});
+
+test('LARGE_BODY_ROUTES names routes the router serves', () => {
+    assert.deepEqual(LARGE_BODY_ROUTES, ['/api/ship', '/api/ship/action']);
+    assert.ok(Object.isFrozen(LARGE_BODY_ROUTES));
+    for (const path of LARGE_BODY_ROUTES) assert.ok(POST_ROUTES.includes(path), path);
 });
 
 // --- /api/chargen/* over HTTP (the Builder page's transport) -----------------
