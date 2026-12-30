@@ -447,7 +447,7 @@ class Parser {
         return { type: 'SpecList', name, options, open, line: kw.line, col: kw.col };
     }
 
-    // roll_table "Name" { die 1d10  <lo>[-<hi>]: "text" [=> "Status", …]  … }
+    // roll_table "Name" { die 1d10  <lo>[-<hi>]: "text" [=> "Status", …] [then <action>; …]  … }
     parseTable() {
         const kw = this.expectKw('roll_table');
         const name = this.expectString('a quoted table name');
@@ -485,8 +485,10 @@ class Parser {
             statuses.push(this.expectString('a status name'));
             while (this.isPunct(',')) { this.next(); statuses.push(this.expectString('a status name')); }
         }
+        const row = { lo: lo.value, hi, text, statuses };
+        if (this.isKw('then')) { this.next(); row.actions = this.parseActionList(); }   // effects the row carries
         if (this.isPunct(';')) this.next();             // optional row separator
-        return { lo: lo.value, hi, text, statuses };
+        return row;
     }
 
     parseRule() {
@@ -609,6 +611,7 @@ class Parser {
         while (this.isPunct(';')) {
             this.next();
             if (this.isPunct('}') || this.atClauseKeyword()) break; // trailing ';' before a new branch / end
+            if (this.peek().type === 'number') break;               // … or before a roll_table's next row
             actions.push(this.parseAction());
         }
         return actions;
@@ -1011,13 +1014,15 @@ class Parser {
         return { type: 'Action', action: 'require_test', characteristic, value, onFail, onFailRollTable, onFailApply, onFailDamage, avoidsHit };
     }
 
-    // roll_on "Table" [+ <modifier>] [area <expr>]
+    // roll_on "Table" [+ <modifier>] [area <expr>] [row "Outcome text"]
     parseRollOn() {
         const table = this.expectString('a roll_table name');
         let value = null, area = null;
         if (this.isOp('+')) { this.next(); value = this.parseExpr(); }
         if (this.isKw('area')) { this.next(); area = this.parseExpr(); }
-        return { type: 'Action', action: 'roll_on', table, value, area };
+        const action = { type: 'Action', action: 'roll_on', table, value, area };
+        if (this.isKw('row')) { this.next(); action.row = this.expectString("a row's outcome text"); }
+        return action;
     }
 
     // apply_status "Name" [value e] [duration e] [location e] [, "reason"]

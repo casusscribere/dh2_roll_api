@@ -286,12 +286,14 @@ export function applyAction(action, ctx, meta = {}) {
         case 'roll_on':
             // declare a roll on a named roll_table; the engine resolves it after
             // the checkpoint (works in any flow — ON_HIT effects, ON_MISS scatter).
-            // `area` (e.g. Haywire's X-metre radius) is surfaced with the result.
+            // `area` (e.g. Haywire's X-metre radius) is surfaced with the result;
+            // `row` names the outcome outright, so no die is rolled.
             (ctx.tableRolls ??= []).push({
                 source: meta.ruleName ?? meta.penKey,
                 table: action.table,
                 modifier: action.value != null ? evalNode(action.value, ctx) : 0,
                 area: action.area != null ? evalNode(action.area, ctx) : null,
+                row: action.row ?? null,
             });
             break;
         case 'corrode':

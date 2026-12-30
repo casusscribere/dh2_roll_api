@@ -17,6 +17,7 @@ import { getCriticalDamage } from './critical-damage.mjs';
 import { CHECKPOINTS, runCheckpoint } from './pipeline.mjs';
 import { RollContext } from './context.mjs';
 import { policyFor } from './policies.mjs';
+import { resolveTable } from './tables.mjs';
 import { canonList, hasQuality } from './rules/_util.mjs';
 import {
     defaultRegistry,
@@ -644,11 +645,11 @@ function applyOnHit(hit, attacker, target, dmg, registry, rng, autoRoll, reduced
     for (const tr of (ctx.tableRolls ?? [])) {
         const tbl = registry.table(tr.table);
         if (!tbl) { tableRolls.push({ table: tr.table, error: 'unknown roll_table', source: tr.source }); continue; }
-        const res = resolveTable(tbl, rng, tr.modifier);
+        const res = resolveTable(tbl, rng, tr.modifier, { row: tr.row });
         res.source = tr.source;
         if (tr.area != null) res.area = tr.area;   // e.g. Haywire's X-metre field radius
         tableRolls.push(res);
-        for (const st of res.statuses) te.statuses.push({ source: res.table, status: st, value: null, reason: `rolled ${res.roll} on ${res.table}` });
+        for (const st of res.statuses) te.statuses.push({ source: res.table, status: st, value: null, reason: res.fixed ? `"${res.text}" on ${res.table}` : `rolled ${res.roll} on ${res.table}` });
     }
     if (target) resolveTargetTests(te.tests, target, rng, autoRoll, registry, system);
     // a failed test's linked table (Hallucinogenic) or condition (Flame → On Fire)
@@ -743,19 +744,6 @@ export function resolveAttack(input, rng = Math.random, registry = defaultRegist
 
 const CHARACTERISTIC_KEY = { toughness: 'toughness', agility: 'agility', strength: 'strength', willpower: 'willpower' };
 
-/** Roll a compiled roll_table: roll its die (+modifier), find the matching row,
- *  and return { table, roll, modifier, text, statuses }. The die roll is labelled
- *  with the table name so it appears in the debug roll trace and is forceable. */
-function resolveTable(table, rng, modifier = 0) {
-    let natural = 0;
-    for (let k = 0; k < table.die.count; k++) natural += d(table.die.sides, rng, table.name);
-    const roll = natural + modifier;
-    const max = table.die.count * table.die.sides;
-    const lookup = Math.min(max, Math.max(table.die.count, roll));   // clamp into the table's range
-    const row = table.rows.find((r) => lookup >= r.lo && lookup <= r.hi);
-    return { table: table.name, roll, modifier, text: row?.text ?? '(no matching row)', statuses: row?.statuses ?? [] };
-}
-
 /**
  * For each required target test, record the threshold (target characteristic +
  * modifier) so the report can always show what is rolled against; and, when
@@ -845,7 +833,7 @@ export function resolveParry(input, rng = Math.random, registry = defaultRegistr
     for (const tr of ctx.tableRolls) {
         const tbl = registry.table(tr.table);
         if (!tbl) { tableRolls.push({ table: tr.table, error: 'unknown roll_table', source: tr.source }); continue; }
-        const res = resolveTable(tbl, rng, tr.modifier);
+        const res = resolveTable(tbl, rng, tr.modifier, { row: tr.row });
         res.source = tr.source;
         tableRolls.push(res);
     }

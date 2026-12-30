@@ -216,9 +216,9 @@ export function programInfo(src) {
 }
 
 /** Compile one roll_table AST node into a runtime table: { name, die, rows }.
- *  Rows are sorted and validated to cover the die's range without gaps/overlaps. */
+ *  Rows are sorted; a reversed range is rejected. Each row carries `actions` (its `then` list, or []). */
 export function compileTable(table) {
-    const rows = [...table.rows].sort((a, b) => a.lo - b.lo);
+    const rows = table.rows.map((r) => ({ ...r, actions: r.actions ?? [] })).sort((a, b) => a.lo - b.lo);
     for (const r of rows) {
         if (r.hi < r.lo) throw new DslError(`Table "${table.name}" has a reversed range ${r.lo}-${r.hi}`, table.line, table.col);
     }

@@ -80,9 +80,13 @@ branch      = [ "when" predicate ] "then" action { ";" action } ;
 
 (* --- roll_table: a die + range→outcome rows, invoked by the roll_on action --- *)
 roll_table  = "roll_table" STRING "{" "die" DICE { table_row } "}" ;
-table_row   = INT [ "-" INT ] ":" STRING [ "=>" STRING { "," STRING } ] [ ";" ] ;
-            (* lo[-hi]: "outcome" [=> "Status", …]  — the optional statuses are
-               applied to the target when that row is rolled. *)
+table_row   = INT [ "-" INT ] ":" STRING [ "=>" STRING { "," STRING } ]
+              [ "then" action { ";" action } ] [ ";" ] ;
+            (* lo[-hi]: "outcome" [=> "Status", …] [then <action>; …]  — the optional
+               statuses are applied to the target when that row is rolled. `then`
+               lists effects the row carries: the compiled row and the resolved roll
+               hold them as `actions`, for the caller to run. The attack, parry and
+               power flows do not run them. *)
 
 (* --- action declaration: the Actions taxonomy, compiled once at load --- *)
 action_decl = "action" STRING "{" { "type" action_type | "attack" | "subtype" IDENT } "}" ;
@@ -133,7 +137,11 @@ action      = "add" "modifier" STRING "=" expr
             | "corrode" expr                        (* = declare armour_damage (Corrosive) *)
             | "bump_quality" STRING "by" expr       (* raise an existing quality's rating *)
             | "add_quality" STRING                  (* grant a quality this shot (Maximal → Recharge) *)
-            | "roll_on" STRING [ "+" expr ] [ "area" expr ]   (* = declare table_roll *)
+            | "roll_on" STRING [ "+" expr ] [ "area" expr ] [ "row" STRING ]
+                                                    (* = declare table_roll. `row` names the outcome
+                                                       by its text (case-insensitive): no die is
+                                                       rolled, and an unknown row is an error. A
+                                                       miss's scatter direction is always rolled *)
             | "require_test" STRING expr STRING [ "avoids_hit" ]
                   [ "=>" ( "roll_on" STRING | "apply_status" STRING { "value" expr | "duration" expr | "location" expr } ) ]
             | "apply_status" STRING { "value" expr | "duration" expr | "location" expr } [ "," STRING ] ;
