@@ -111,8 +111,8 @@ export function tickEncounter(encounter, phase, registry = defaultRegistry, rng 
                 : t.characteristic?.toLowerCase().startsWith('w') ? 'wp' : null;
             const target = charKey != null ? (actor.stats.characteristics?.[charKey] ?? 0) : 0;
             const unnatural = charKey != null ? (actor.stats.unnatural?.[charKey] ?? 0) : 0;
-            const tt = rollTest({ target, modifiers: { test: t.modifier }, label: `${t.characteristic} test (upkeep)`, unnatural }, rng);
-            const ev = { actor: key, type: 'test', source: t.source, characteristic: t.characteristic, roll: tt.roll, threshold: tt.modifiedTarget, success: tt.success };
+            const tt = rollTest({ target, modifiers: { test: t.modifier }, label: `${t.characteristic} test (upkeep)`, unnatural, system: encounter.system ?? 'dh2' }, rng);
+            const ev = { actor: key, type: 'test', source: t.source, characteristic: t.characteristic, roll: tt.roll, threshold: tt.modifiedTarget, success: tt.success, dos: tt.dos, dof: tt.dof };
             if (!tt.success) {
                 ev.outcome = t.onFail;
                 if (typeof t.onFailDamage === 'function') {

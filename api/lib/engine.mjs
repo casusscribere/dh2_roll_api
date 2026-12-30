@@ -216,7 +216,7 @@ export function resolveFocusPower(input, rng = Math.random, registry = defaultRe
             target: o.target != null ? Number(o.target) : (Number(o.characteristics?.wp) || 0),
             testName: 'Psychic Powers', modifiers: oMods, unnatural: o.unnatural ?? 0,
             talents: o.talents, traits: o.traits, conditions: o.conditions, circumstances: o.circumstances,
-            psyRating: oPr, label: 'resist (Willpower)',
+            psyRating: oPr, label: 'resist (Willpower)', system: input.system,
         }, rng, registry);
         const won = test.success && test.dos > resist.dos;
         opposed = { name: o.name ?? 'target', test: resist, won, margin: test.success ? test.dos - resist.dos : null };
@@ -623,8 +623,9 @@ function rollHitDamage(weapon, action, hitMeta, location, dos, src, rng, registr
  *  resolving Corrosive armour damage. `reduced` is a per-location accumulator of
  *  Armour Points already corroded this attack (cumulative across hits); `effArmour`
  *  is the struck location's current AP (base − already corroded), surfaced to the
- *  DSL as the `target_armour` fact. */
-function applyOnHit(hit, attacker, target, dmg, registry, rng, autoRoll, reduced = new Map(), effArmour = null) {
+ *  DSL as the `target_armour` fact; `system` picks the degrees rule for the
+ *  target tests. */
+function applyOnHit(hit, attacker, target, dmg, registry, rng, autoRoll, reduced = new Map(), effArmour = null, system = 'dh2') {
     const ctx = new RollContext({
         qualities: canonList(attacker.weapon?.qualities), target, location: hit.location, rng,
         targetArmour: effArmour ?? (Number(target?.armour) || 0),
@@ -649,7 +650,7 @@ function applyOnHit(hit, attacker, target, dmg, registry, rng, autoRoll, reduced
         tableRolls.push(res);
         for (const st of res.statuses) te.statuses.push({ source: res.table, status: st, value: null, reason: `rolled ${res.roll} on ${res.table}` });
     }
-    if (target) resolveTargetTests(te.tests, target, rng, autoRoll, registry);
+    if (target) resolveTargetTests(te.tests, target, rng, autoRoll, registry, system);
     // a failed test's linked table (Hallucinogenic) or condition (Flame → On Fire)
     for (const t of te.tests) {
         for (const st of (t.resolved?.tableRoll?.statuses ?? []))
@@ -727,7 +728,7 @@ export function resolveAttack(input, rng = Math.random, registry = defaultRegist
                 felling: hitMeta.fellingReduction || 0,
             });
         }
-        applyOnHit(hit, input, target, dmg, registry, rng, autoResolveTests, reduced, effArmour);
+        applyOnHit(hit, input, target, dmg, registry, rng, autoResolveTests, reduced, effArmour, input.system);
         // Spray: a natural 9 on any damage die jams the weapon (after this attack)
         if (dmg.sprayJam && !result.effects.some((e) => e.name === 'Jam')) {
             result.effects.push({ name: 'Jam', effect: 'Spray: a natural 9 was rolled on a damage die — the weapon jams after this attack (p.149)' });
@@ -761,7 +762,7 @@ function resolveTable(table, rng, modifier = 0) {
  * `autoRoll` is set, roll it and record the pass/fail + consequence. If a failed
  * test has a linked roll_table (Hallucinogenic), roll it and attach the result.
  */
-function resolveTargetTests(tests, target, rng, autoRoll = true, registry = null) {
+function resolveTargetTests(tests, target, rng, autoRoll = true, registry = null, system = 'dh2') {
     for (const t of tests) {
         const key = CHARACTERISTIC_KEY[String(t.characteristic).toLowerCase()];
         const charVal = key ? target?.[key] : undefined;
@@ -769,9 +770,9 @@ function resolveTargetTests(tests, target, rng, autoRoll = true, registry = null
         t.characteristicValue = charVal;
         t.threshold = charVal + t.modifier;          // what the defender rolls ≤ to pass
         if (autoRoll) {
-            const tt = rollTest({ target: charVal, modifiers: { test: t.modifier }, label: `${t.characteristic} test` }, rng);
+            const tt = rollTest({ target: charVal, modifiers: { test: t.modifier }, label: `${t.characteristic} test`, system }, rng);
             t.resolved = {
-                roll: tt.roll, modifiedTarget: tt.modifiedTarget, success: tt.success, dof: tt.dof,
+                roll: tt.roll, modifiedTarget: tt.modifiedTarget, success: tt.success, dos: tt.dos, dof: tt.dof,
                 outcome: tt.success ? 'resisted' : t.onFail,
             };
             if (!tt.success && t.onFailRollTable) {
@@ -948,7 +949,8 @@ export function engageEvasion(defender, attackDos, registry = defaultRegistry, r
     return { reaction, evaded };
 }
 
-/** Phase ④ — soak & apply: per hit, Force Field → soak → on-hit target effects. */
+/** Phase ④ — soak & apply: per hit, Force Field → soak → on-hit target effects.
+ *  `options.system` picks the degrees rule for the on-hit target tests. */
 export function engageOnHit(attacker, defender, damageHits, evaded, options = {}, registry = defaultRegistry, rng = Math.random) {
     const target = defenderTarget(defender);
     const field = defender.field;
@@ -972,7 +974,7 @@ export function engageOnHit(attacker, defender, damageHits, evaded, options = {}
         if (!hit.damage.error) {
             hit.soak = applySoak({ damage: hit.damage.total, penetration: hit.totalPenetration, armour: effArmour, toughnessBonus: target.toughnessBonus, unnaturalToughness: target.unnaturalToughness, felling: hit.fellingReduction || 0 });
         }
-        applyOnHit(hit, attacker, target, hit.damage, registry, rng, options.autoResolveTests, reduced, effArmour);
+        applyOnHit(hit, attacker, target, hit.damage, registry, rng, options.autoResolveTests, reduced, effArmour, options.system);
         return hit;
     });
     const totalWounds = hits.reduce((a, h) => a + ((h.evaded || h.fieldAbsorbed || h.avoided) ? 0 : ((h.soak?.woundsInflicted ?? 0) + (h.corrosiveWounds ?? 0))), 0);
@@ -982,7 +984,7 @@ export function engageOnHit(attacker, defender, damageHits, evaded, options = {}
 /**
  * Resolve a full engagement atomically by composing the four phases:
  * attack → damage → defender reaction → soak/apply/on-hit.
- * input = { attacker, defender, options }
+ * input = { attacker, defender, options, system? }
  */
 export function resolveEngagement(input, rng = Math.random, registry = defaultRegistry) {
     const { attacker = {}, defender = {}, options = {} } = input;
@@ -997,7 +999,7 @@ export function resolveEngagement(input, rng = Math.random, registry = defaultRe
     const evaded = Math.min(ev.evaded, attack.hits.length);
     result.defender.evaded = evaded;
 
-    const onhit = engageOnHit(attacker, defender, attack.hits, evaded, options, registry, rng);
+    const onhit = engageOnHit(attacker, defender, attack.hits, evaded, { ...options, system: input.system ?? options.system }, registry, rng);
     attack.hits = onhit.hits;
     attack.totalWounds = onhit.totalWounds;
     result.defender.fieldDown = onhit.fieldDown;
