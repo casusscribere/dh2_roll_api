@@ -133,12 +133,28 @@ test('`granted` sets the flag', () => {
 });
 
 test('action types are checked against the system\'s policy', () => {
-    throwsAt(() => compileActions(inSystem('dh2', DRILL)), /Half \| Full \| Reaction \| Free\)/, 2, 32);
-    throwsAt(() => compileActions(DRILL), /Half \| Full \| Reaction \| Free\)/, 1, 32);          // no package: dh2
-    throwsAt(() => compileActions(inSystem('rt1', 'action "X" { type Instant }')), /Free \| Manoeuvre \| Shooting \| Extended\)/, 2, 19);
+    throwsAt(() => compileActions(inSystem('dh2', DRILL)), /Half \| Full \| Reaction \| Free\) for system "dh2"$/, 2, 32);
+    throwsAt(() => compileActions(DRILL), /Half \| Full \| Reaction \| Free\) for system "dh2"$/, 1, 32);          // no package: dh2
+    throwsAt(() => compileActions(inSystem('rt1', 'action "X" { type Instant }')), /Free \| Manoeuvre \| Shooting \| Extended\) for system "rt1"$/, 2, 19);
     // an explicit system wins over the package's
     assert.equal(compileActions(inSystem('dh2', DRILL), { system: 'rt2' })[0].system, 'rt2');
     assert.equal(parse(DRILL).actions[0].actionType, 'Extended');                               // the parser takes any identifier
+});
+
+test('`fallback` is the system of a file that names none', () => {
+    assert.equal(compileActions(DRILL, { fallback: 'rt1' })[0].system, 'rt1');
+    assert.equal(compileActions(DRILL, { system: 'rt2', fallback: 'rt1' })[0].system, 'rt2');
+    throwsAt(() => compileActions(inSystem('dh2', DRILL), { fallback: 'rt1' }), /for system "dh2"$/, 2, 32);   // the package's wins
+});
+
+test('/api/ship reads a file without a package system as rt1', () => {
+    const r = dispatch('POST', '/api/ship', { dsl: [DRILL] });
+    assert.equal(r.status, 200, r.body.error);
+    assert.ok(r.body.dslKey);
+    assert.throws(() => compileActions(DRILL), DslError);
+    const dh2 = dispatch('POST', '/api/ship', { dsl: [inSystem('dh2', DRILL)] });
+    assert.equal(dh2.status, 400);
+    assert.match(dh2.body.error, /for system "dh2"/);
 });
 
 test('a malformed action body is a positioned error', () => {

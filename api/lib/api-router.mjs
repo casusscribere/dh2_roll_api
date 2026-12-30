@@ -138,7 +138,7 @@ function shipRules(body) {
         const gone = (e) => reps.some(([id, ref]) => (id === e.qualifiedId || id === e.ruleId) && (ref === null || ref === e.ref));
         registry.addAll(effects.filter((e) => !gone(e)));
         registry.addTables(programs.flatMap(compileTables));      // a later file's table replaces an earlier one of the same name
-        SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry), registers: registers.toJSON(), actions: programs.flatMap((p) => compileActions(p)) });
+        SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry), registers: registers.toJSON(), actions: programs.flatMap((p) => compileActions(p, { fallback: 'rt1' })) });
         while (SHIP_RULES.size > 4) SHIP_RULES.delete(SHIP_RULES.keys().next().value);
         return [key, SHIP_RULES.get(key)];
     }

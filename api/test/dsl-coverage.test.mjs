@@ -190,7 +190,7 @@ test('parser: action body rejects an unknown clause with position', () => {
 
 test('action `type` must be one of the four action types (checked by compileActions: the types are the system\'s)', () => {
     throwsDsl(() => compileActions('action "X" { type Instant }'), {
-        message: /^Expected an action type \(Half \| Full \| Reaction \| Free\)$/, line: 1, col: 19,
+        message: /^Expected an action type \(Half \| Full \| Reaction \| Free\) for system "dh2"$/, line: 1, col: 19,
     });
     throwsDsl(() => parse('action "X" { type "Half" }'), {
         message: /^Expected an action type/, line: 1, col: 19,

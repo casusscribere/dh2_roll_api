@@ -274,15 +274,15 @@ export function compileSpecLists(src, base = []) {
 
 /** Compile the action declarations: [{ name, type, subtypes, system, granted, page, inputs, test, outcomes }].
  *  `name`/`type`/`subtypes` are the Actions taxonomy (hooked via is_action()/action_type()), compiled once at load.
- *  The type must be one the rule system knows: `system`, else the file's package system, else dh2. */
-export function compileActions(src, { system = null } = {}) {
+ *  The type must be one the rule system knows: `system`, else the file's package system, else `fallback`. */
+export function compileActions(src, { system = null, fallback = 'dh2' } = {}) {
     const program = typeof src === 'string' ? parse(src) : src;
-    const line = system ?? program.package?.system ?? 'dh2';
+    const line = system ?? program.package?.system ?? fallback;
     const types = policyFor(line).actionTypes;
     return (program.actions ?? []).map((a) => {
         if (!types.includes(a.actionType)) {
             const at = a.typeAt ?? a;
-            throw new DslError(`Expected an action type (${types.join(' | ')})`, at.line, at.col);
+            throw new DslError(`Expected an action type (${types.join(' | ')}) for system "${line}"`, at.line, at.col);
         }
         const test = a.test ?? null;
         const outcomes = {

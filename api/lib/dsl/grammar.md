@@ -104,8 +104,9 @@ action_list = action { ";" action } ;
                subtype, read via is_attack / action_subtype("…") (e.g. Defensive's
                -10 to attacks). Hooked via is_action("…"), action_type, is_reaction().
                The compiler checks the type against the rule system (the package's
-               `system`, else dh2): dh2 has Half, Full, Reaction, Free; rt1 and rt2
-               add Manoeuvre, Shooting, Extended.
+               `system`; without one, rt1 for rules sent to /api/ship and dh2
+               elsewhere): dh2 has Half, Full, Reaction, Free; rt1 and rt2 add
+               Manoeuvre, Shooting, Extended.
                `granted`: the action must be granted before it can be used. `input`:
                what the caller supplies. `test`: the skill, its modifier, and
                optionally a stat to use and an opposing skill. `success`, `per degree`
@@ -405,7 +406,8 @@ roll_table "Hallucinogenic Effects" {
 action "Standard Attack" { type Half attack }
 action "Parry"           { type Reaction }
 
-// An action with a body (type Extended needs a package with system "rt1" or "rt2").
+// An action with a body (type Extended needs a package with system "rt1" or "rt2",
+// except in rules sent to /api/ship, where rt1 is the default).
 action "Invented Drill" {
   type Extended  input component
   test "Tech-Use" -10
