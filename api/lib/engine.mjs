@@ -940,7 +940,7 @@ export function engageEvasion(defender, attackDos, registry = defaultRegistry, r
         return { reaction: { mode: 'parry', prevented: true, note: 'Parry prevented — the attacking weapon is Flexible (cannot be Parried)' }, evaded: 0 };
     }
     const reaction = mode === 'parry'
-        ? { mode: 'parry', ...resolveParry({ characteristics: { ws: defender.characteristics?.ws ?? 0 }, weapon: defender.weapon ?? {}, against: attackerWeapon, customModifier: defender.evasion?.modifier, unnatural: defender.unnatural, talents: defender.talents, traits: defender.traits, statuses: defender.conditions ?? defender.statuses, circumstances: defender.circumstances }, rng, registry) }
+        ? { mode: 'parry', ...resolveParry({ characteristics: { ws: defender.characteristics?.ws ?? 0 }, weapon: defender.weapon ?? {}, against: attackerWeapon, customModifier: defender.evasion?.modifier, unnatural: defender.unnatural, talents: defender.talents, traits: defender.traits, statuses: defender.conditions ?? defender.statuses, circumstances: defender.circumstances, system: defender.system }, rng, registry) }
         : resolveDodge(defender, rng, registry);
     // A refused parry (Unwieldy weapon) negates nothing.
     if (reaction.prevented) return { reaction, evaded: 0 };
@@ -982,12 +982,27 @@ export function engageOnHit(attacker, defender, damageHits, evaded, options = {}
 }
 
 /**
+ * Give an engagement one rule system. `input.system` applies to every test in
+ * it; without one, a system named by the options or by either side does, else
+ * dh2. A side that names its own system keeps it for the tests it rolls (to-hit;
+ * Dodge/Parry); the on-hit target tests read `options.system`.
+ */
+export function withEngagementSystem({ attacker = {}, defender = {}, options = {}, system: top }) {
+    const system = top ?? options.system ?? attacker.system ?? defender.system ?? 'dh2';
+    return {
+        attacker: { ...attacker, system: attacker.system ?? system },
+        defender: { ...defender, system: defender.system ?? system },
+        options: { ...options, system },
+    };
+}
+
+/**
  * Resolve a full engagement atomically by composing the four phases:
  * attack → damage → defender reaction → soak/apply/on-hit.
  * input = { attacker, defender, options, system? }
  */
 export function resolveEngagement(input, rng = Math.random, registry = defaultRegistry) {
-    const { attacker = {}, defender = {}, options = {} } = input;
+    const { attacker, defender, options } = withEngagementSystem(input);
     const attack = engageAttackRoll(attacker, registry, rng, defender);
     const result = { attack, reaction: null, defender: { evaded: 0, fieldDown: false } };
     if (!attack.success || !attack.hits.length) return result;
@@ -999,7 +1014,7 @@ export function resolveEngagement(input, rng = Math.random, registry = defaultRe
     const evaded = Math.min(ev.evaded, attack.hits.length);
     result.defender.evaded = evaded;
 
-    const onhit = engageOnHit(attacker, defender, attack.hits, evaded, { ...options, system: input.system ?? options.system }, registry, rng);
+    const onhit = engageOnHit(attacker, defender, attack.hits, evaded, options, registry, rng);
     attack.hits = onhit.hits;
     attack.totalWounds = onhit.totalWounds;
     result.defender.fieldDown = onhit.fieldDown;

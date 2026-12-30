@@ -10,6 +10,7 @@ import { resolveAttack, resolveEngagement, resolveFocusPower } from '../lib/engi
 import { tickEncounter } from '../lib/encounter.mjs';
 import { compile } from '../lib/dsl/compiler.mjs';
 import { Registry } from '../lib/pipeline.mjs';
+import { dispatch } from '../lib/api-router.mjs';
 import { riggedDice, d100, die } from './helpers.mjs';
 
 test('an upkeep test counts degrees by the encounter system', () => {
@@ -62,4 +63,54 @@ test('the opposed resist of a Focus Power counts degrees by the input system', (
     assert.equal(opposed('dh2').test.dos, 2);
     assert.equal(opposed('rt1').test.dos, 0);
     assert.equal(opposed('rt1').margin, 2);   // 20 points of margin vs less than 10
+});
+
+// One system for the whole engagement: to-hit 39 vs BS 45, damage 5, then the
+// defender's reaction 39 vs 45 — 2 degrees each in dh2, 0 in rt1.
+const engagement = (mode, extra = {}) => ({
+    attacker: { characteristics: { bs: 45, ws: 45 }, weapon: { ...probeGun, isMelee: mode === 'parry' }, action: 'Standard Attack', ...extra.attacker },
+    defender: { characteristics: { ag: 45, ws: 45, t: 45 }, weapon: { name: 'Probe blade', qualities: [] }, evasion: { mode }, ...extra.defender },
+    ...('system' in extra ? { system: extra.system } : {}),
+});
+const degrees = (mode, extra) => {
+    const r = resolveEngagement(engagement(mode, extra), riggedDice([d100(39), die(5, 10), d100(39)]), new Registry());
+    return [r.attack.test.dos, r.reaction.test.dos];
+};
+
+for (const mode of ['dodge', 'parry']) {
+    test(`a top-level system reaches to-hit and ${mode}`, () => {
+        assert.deepEqual(degrees(mode, { system: 'rt1' }), [0, 0]);
+        assert.deepEqual(degrees(mode, { system: 'dh2' }), [2, 2]);
+        assert.deepEqual(degrees(mode, {}), [2, 2]);
+    });
+
+    test(`an explicit per-side system wins over the top-level one (${mode})`, () => {
+        assert.deepEqual(degrees(mode, { system: 'rt1', attacker: { system: 'dh2' } }), [2, 0]);
+        assert.deepEqual(degrees(mode, { system: 'rt1', defender: { system: 'dh2' } }), [0, 2]);
+    });
+}
+
+test('without a top-level system, one side naming its system sets it for the engagement', () => {
+    assert.deepEqual(degrees('dodge', { attacker: { system: 'rt1' } }), [0, 0]);
+    assert.deepEqual(degrees('parry', { defender: { system: 'rt1' } }), [0, 0]);
+});
+
+test('/api/engage: every phase that rolls a test honours the top-level system', async () => {
+    const dsl = 'quality "Probe" { on attack.ON_HIT when has_quality("Probe") then require_test "Toughness" 0 "fails" }';
+    const phase = async (system, mode, name, roll, state = {}) => {
+        const r = await dispatch('POST', '/api/engage', {
+            ...engagement(mode, system ? { system } : {}), phase: name, state,
+            options: { autoResolveTests: true }, customRules: dsl, forcedRolls: [roll],
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        return r.body;
+    };
+    const state = { attack: { hits: [{ hitNumber: 1, location: 'Body', damage: { total: 5 }, totalPenetration: 0 }] }, evaded: 0 };
+    for (const [system, expected] of [['rt1', 0], ['dh2', 2], [undefined, 2]]) {
+        // the built-in rules give a Standard Attack +10, so 49 vs 55 keeps the 6-point margin
+        assert.equal((await phase(system, 'dodge', 'attack', 49)).test.dos, expected);
+        assert.equal((await phase(system, 'dodge', 'evasion', 39)).reaction.test.dos, expected);
+        assert.equal((await phase(system, 'parry', 'evasion', 39)).reaction.test.dos, expected);
+        assert.equal((await phase(system, 'dodge', 'onhit', 39, state)).hits[0].targetEffects.tests[0].resolved.dos, expected);
+    }
 });

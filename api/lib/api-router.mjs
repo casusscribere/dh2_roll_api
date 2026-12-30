@@ -14,7 +14,7 @@
  */
 import {
     rollTest, resolveTest, resolveFocusPower, rollDamage, resolveAttack, resolveParry, resolveEngagement, applySoak,
-    engageAttackRoll, engageDamage, engageEvasion, engageOnHit,
+    engageAttackRoll, engageDamage, engageEvasion, engageOnHit, withEngagementSystem,
     COMBAT_ACTIONS, RANGE_BANDS, AIM_MODES, HIT_LOCATIONS,
 } from './engine.mjs';
 import { rollScript } from './dice.mjs';
@@ -261,7 +261,7 @@ const POST = {
     },
     '/api/engage': (body) => {
         const { phase, options = {}, state = {} } = body;
-        const { attacker = {}, defender = {}, options: opts } = withEncounter({ ...body, options });
+        const { attacker, defender, options: opts } = withEngagementSystem(withEncounter({ ...body, options }));
         const reg = registryFor(body);
         const rng = rollScript(body.forcedRolls ?? []);
         let out;
