@@ -319,7 +319,7 @@ test('an event rule in a keyword block compiles beside its modifiers, bound to t
 
 test('a keyword may hold several event rules, each with its own checkpoint and priority', () => {
     for (const on of KEYWORD_CHECKPOINTS) assert.equal(compile(`keyword "K" { on ${on} then lose morale 1 }`)[0].checkpoint, on);
-    const effects = compile(`keyword "K" { meta { ref "inv:k" }
+    const effects = compile(`keyword "K" {
         on ship_change.BEFORE priority 5 when change.is("morale") then lose population 1; reduce change by 1;
         on upkeep.ROUND_END then require_test "Command" 0 "panic" on_pass lose morale 1; restore morale 1
         when aboard then modify loss("morale") -1
@@ -381,4 +381,50 @@ test('every new verb, scoped fact and scoped function is in the reference', () =
     const scoped = DSL_DOCS.scopes.scopedOnly.map((f) => f.name);
     for (const def of FACT_DEFS.filter((d) => d.scopes.change)) assert.ok(scoped.includes(def.name), def.name);
     assert.ok(scoped.includes('is("Kind")'));
+});
+
+// --- verbs and names a ship's rules may use -----------------------------------------
+test('a verb with no meaning for a ship is refused where only ships are met', () => {
+    const bad = {
+        'declare damage 3': /'declare damage' has no meaning for a ship in play, in rule "X" \(at .*\): write lose integrity 3$/,
+        'declare damage 1d10, "fire"': /write lose integrity 1d10$/, 'declare damage change.amount': /write lose integrity n$/,
+        'add modifier "x" = 1': /'add modifier' .*write modify <what> \+n .*reduce change by n/, 'cancel modifier "x"': /'cancel modifier'/,
+        'set pen += 1': /'set pen' has no meaning[^:]*$/, 'set armour += 1': /'set armour' .*write modify stat\("armour"\) \+n/, 'corrode 1': /'corrode'/, 'floor_die 2': /'floor_die'/,
+        'flag detonate': /'flag detonate'/, 'multiply_hits 2': /'multiply_hits'/, 'bump_quality "Q" by 1': /'bump_quality'/, 'add_quality "Q"': /'add_quality'/,
+        'declare smoke 3': /'declare smoke'/, 'declare scatter_hit 3': /'declare scatter_hit'/, 'declare modifier "x" 1': /'declare modifier'/, 'declare builtin "x"': /'declare builtin'/,
+        'require_test "Command" 0 "panic" on_pass declare damage 1': /write lose integrity 1$/,
+    };
+    for (const [then, message] of Object.entries(bad)) for (const on of ['ship_change.BEFORE', 'ship_change.AFTER', 'upkeep.ROUND_START']) {
+        refused(() => compile(`ship "X" { on ${on} then ${then} }`), message);
+    }
+    for (const on of KEYWORD_CHECKPOINTS) refused(() => compile(`keyword "K" { on ${on} then declare damage 3 }`), /write lose integrity 3$/);
+    for (const on of ['upkeep.TURN_START', 'upkeep.TURN_END', 'upkeep.ROUND_END']) compile(`condition "X" { on ${on} then declare damage 3 }`);     // a character's too
+});
+
+test('the effects, emit, declare finding, suppress and the intercepts are what a ship\'s rule may do', () => {
+    const fine = ['lose morale 1', 'restore morale 1', 'component this gains on_fire', 'set counter "c" = 1', 'apply_status "S"', 'clear_status "S"', 'roll_on "T"',
+        'require_test "Command" 0 "panic" on_pass emit "Calm"', 'emit "x"', 'declare finding "odd" "Look"', 'suppress "Y"'];
+    for (const on of KEYWORD_CHECKPOINTS) for (const then of fine) compile(`keyword "K" { on ${on} then ${then} }`);
+    for (const then of ['cancel change', 'reduce change by 1', 'set change = 1', 'replace change with lose morale 1']) compile(`keyword "K" { on ship_change.BEFORE then ${then} }`);
+});
+
+test('an effect that only a ship in play has is refused in a rule no ship in play meets', () => {
+    for (const then of ['lose morale 1', 'restore morale 1', 'component this gains on_fire', 'set counter "c" = 1', 'require_test "T" 0 "x" on_pass lose morale 1']) {
+        for (const on of ['MODIFIERS', 'ON_HIT', 'attack.ON_MISS', 'test.POST_ROLL', 'power.EFFECT', 'ship_build.DERIVED']) {
+            refused(() => compile(`quality "X" { on ${on} then ${then} }`), /'(lose|restore|component|set counter)' changes a ship in play: .*ship_change\.\* or upkeep\.\*, not in rule "X" \(at /);
+        }
+    }
+    compile('quality "X" { on ON_HIT then apply_status "S"; roll_on "T"; require_test "Toughness" 0 "x" }');
+});
+
+test('status(), arc() and within() in an event rule are refused with what to ask instead', () => {
+    const asked = (call) => () => compile(`keyword "K" { on ship_change.AFTER when ${call} then lose morale 1 }`);
+    refused(asked('status("S")'), /Unknown function 'status\(\)'.*belongs to the condition of a `modify`; here, ask has_condition/);
+    refused(asked('arc("prow")'), /Unknown function 'arc\(\)'.*ask relation\.arc/);
+    refused(asked('within(5)'), /Unknown function 'within\(\)'.*ask relation\.range/);
+    refused(() => compile('quality "X" { on ON_HIT when within(5) then emit "x" }'), /Unknown function 'within\(\)' in rule "X"$/);
+});
+
+test('a keyword has one meta block', () => {
+    refused(() => parse('keyword "K" { meta { always } on ship_change.AFTER then lose morale 1; meta { ref "inv:k" } }'), /Keyword "K" has a second 'meta' block/);
 });

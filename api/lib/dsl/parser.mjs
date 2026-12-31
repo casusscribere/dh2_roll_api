@@ -20,7 +20,7 @@
  */
 import { tokenize, DslError } from './tokenizer.mjs';
 import { TARGET_KINDS, RECEIVER_KINDS, REGISTER_KINDS, LOSS_POOLS, COUNTER_RESETS, usesPlayConditions } from './typed-modifiers.mjs';
-import { COMPONENT_STATES } from './vocabulary.mjs';
+import { COMPONENT_STATES, EFFECT_ACTIONS } from './vocabulary.mjs';
 import { CHECKPOINTS } from '../pipeline.mjs';
 
 // Canonical rule kinds (dsl 3 — the v1 aliases status/generic/rule were removed;
@@ -50,8 +50,6 @@ const COMPONENT_FLAGS = ['on_fire', 'depressurised', 'disabled'];
 /** How `component` picks a part: bare words, and the ones that take a name. */
 const BARE_SELECTORS = ['chosen', 'this', 'struck'];
 const NAMED_SELECTORS = { named: 'name', of_type: 'type' };
-/** The actions that change a ship in play: what `replace change with` may name. */
-const EFFECT_ACTIONS = ['lose', 'restore', 'component', 'set_counter', 'apply_status', 'clear_status', 'roll_on', 'require_test'];
 const COMPARE_OPS = new Set(['==', '!=', '>=', '<=', '>', '<']);
 
 /** A token as text that reads as that token again. */
@@ -261,8 +259,10 @@ class Parser {
         };
         while (!this.isPunct('}')) {
             if (this.atEof()) throw this.err("Unterminated keyword (expected '}')");
-            if (this.isKw('meta')) this.parseClause(holder);
-            else if (this.isKw('example')) examples.push(this.parseExample(params));
+            if (this.isKw('meta')) {
+                if (holder.meta) throw this.err(`Keyword "${name}" has a second 'meta' block: write everything in one`);
+                this.parseClause(holder);
+            } else if (this.isKw('example')) examples.push(this.parseExample(params));
             else if (this.isKw('on')) eventRule();
             else {
                 let when = null;

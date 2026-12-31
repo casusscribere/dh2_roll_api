@@ -15,13 +15,20 @@ import { CHECKPOINTS } from '../pipeline.mjs';
 import { FACTS, FUNCTIONS, evalNode, applyAction, collectNames } from './interpreter.mjs';
 import { policyFor } from '../policies.mjs';
 import { Registers, checkRegistered, conditionAtoms, liftConditions, checkTypedAction, typedItem } from './typed-modifiers.mjs';
-import { SCOPED_FACTS, SCOPED_FUNCTIONS, SCOPE_NAMES, SLOT_DEFS, FLAG_DEFS, FUNCTION_ARITY, FUNCTION_DEFS } from './vocabulary.mjs';
+import { normName } from '../rules/_util.mjs';
+import {
+    SCOPED_FACTS, SCOPED_FUNCTIONS, SCOPE_NAMES, SLOT_DEFS, FLAG_DEFS, FUNCTION_ARITY, FUNCTION_DEFS,
+    INTERCEPTS, SHIP_ACTIONS, SHIP_ONLY_ACTIONS, shipInstead, verbOf,
+} from './vocabulary.mjs';
 
 const KNOWN_CHECKPOINTS = new Set(Object.values(CHECKPOINTS));
 const NO_REGISTERS = new Registers();
 const TYPED = new Set(['modify', 'note']);
-/** The verbs that act on the change in hand (rules at ship_change.BEFORE), as written. */
-const INTERCEPTS = { cancel_change: 'cancel change', reduce_change: 'reduce change', set_change: 'set change', replace_change: 'replace change' };
+/** Is a checkpoint one of a ship in play? Those of `upkeep` are a character's too, except the start of a round. */
+const isShipChange = (checkpoint) => checkpoint.startsWith('ship_change.');
+const isInPlay = (checkpoint) => isShipChange(checkpoint) || checkpoint.startsWith('upkeep.');
+/** Conditions of a `modify` that are no function of a rule in play -> what such a rule asks instead. */
+const ASK_INSTEAD = { status: 'has_condition("…")', arc: 'relation.arc == "…"', within: 'relation.range <= n' };
 
 const slug = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
@@ -62,10 +69,26 @@ const refuseIntercept = (a, label, where) => {
     throw new DslError(`'${INTERCEPTS[a.action]}' may be used only in a rule at ship_change.BEFORE, not in ${label}`, where.line, where.col);
 };
 
+/** Refuse a verb where it means nothing: one for a character in a rule that only a ship meets, and one that changes a ship
+ *  in a rule no ship in play meets. At the checkpoints both meet, the kernel reports it when it runs. */
+function checkVerbs(rule, checkpoint, actions) {
+    const inRule = `rule "${rule.name}" (at ${rule.on})`;
+    const onlyShips = isShipChange(checkpoint) || checkpoint === CHECKPOINTS.UPKEEP_ROUND_START || (rule.keyword && isInPlay(checkpoint));
+    for (const a of actions) {
+        if (onlyShips && !SHIP_ACTIONS.has(a.action)) {
+            const instead = shipInstead(a);
+            throw new DslError(`'${verbOf(a)}' has no meaning for a ship in play, in ${inRule}${instead ? `: write ${instead}` : ''}`, rule.line, rule.col);
+        }
+        if (SHIP_ONLY_ACTIONS.has(a.action) && !isInPlay(checkpoint)) {
+            throw new DslError(`'${verbOf(a)}' changes a ship in play: it may be used only in a rule at ship_change.* or upkeep.*, not in ${inRule}`, rule.line, rule.col);
+        }
+    }
+}
+
 /**
  * The load-time checks on a list of branches ({ when?, actions }): every fact, function, scope, slot and flag they
- * name exists, and every call passes the arguments its vocabulary entry declares; nested lists included. `where` ({ label, line, col })
- * names the declaration in the error.
+ * name exists, and every call passes the arguments its vocabulary entry declares; nested lists included. `where` ({ label, line, col, inPlay? })
+ * names the declaration in the error; `inPlay`: a ship in play may meet it.
  */
 function checkBranches(branches, where) {
     // Validate every referenced name across all branches.
@@ -78,7 +101,9 @@ function checkBranches(branches, where) {
         if (!(f in FACTS)) throw new DslError(`Unknown fact '${f}' in ${where.label}`, where.line, where.col);
     }
     for (const c of names.calls) {
-        if (!(c in FUNCTIONS)) throw new DslError(`Unknown function '${c}()' in ${where.label}`, where.line, where.col);
+        if (c in FUNCTIONS) continue;
+        const instead = where.inPlay && Object.hasOwn(ASK_INSTEAD, c) ? `: ${c}() belongs to the condition of a \`modify\`; here, ask ${ASK_INSTEAD[c]}` : '';
+        throw new DslError(`Unknown function '${c}()' in ${where.label}${instead}`, where.line, where.col);
     }
     // Scoped paths (Stage 2): the scope must exist AND the fact/function must be
     // available in that scope (e.g. `target.tb` yes; `target.jam_threshold` no).
@@ -142,7 +167,7 @@ function checkLooseBranches(branches, where) {
         const intercept = withNested(br.actions).find((a) => INTERCEPTS[a.action]);
         if (intercept) refuseIntercept(intercept, where.label, where);
     }
-    checkBranches(branches, where);
+    checkBranches(branches, { ...where, inPlay: true });
 }
 
 /** Does an AST roll a die when it is evaluated? The die a `modify` carries is data ({ count, sides }), no such node. */
@@ -180,6 +205,7 @@ export function compileRule(rule, pkg = null, registers = NO_REGISTERS) {
         if (late) refuseIntercept(late, `an on_pass list in rule "${rule.name}"`, rule);
         const intercept = br.actions.find((a) => INTERCEPTS[a.action]);
         if (intercept && checkpoint !== CHECKPOINTS.SHIP_CHANGE_BEFORE) refuseIntercept(intercept, `rule "${rule.name}" (at ${rule.on})`, rule);
+        checkVerbs(rule, checkpoint, withNested(br.actions).filter((a) => !TYPED.has(a.action)));
         if (!typed.length || br._typed) continue;
         if (checkpoint !== CHECKPOINTS.SHIP_MODIFIERS) throw new DslError(`'${typed[0].action}' belongs at ship_build.MODIFIERS, not '${rule.on}', in rule "${rule.name}"`, rule.line, rule.col);
         if (typed.length !== br.actions.length) throw new DslError(`A branch that uses 'modify' or 'note' may hold nothing else in rule "${rule.name}" (put other actions in their own 'then')`, rule.line, rule.col);
@@ -193,7 +219,7 @@ export function compileRule(rule, pkg = null, registers = NO_REGISTERS) {
         br._typed = true;
     }
 
-    checkBranches(rule.branches, { label: `rule "${rule.name}"`, line: rule.line, col: rule.col });
+    checkBranches(rule.branches, { label: `rule "${rule.name}"`, line: rule.line, col: rule.col, inPlay: isInPlay(checkpoint) });
 
     // `set pen += …` writes to a named penetration-modifier slot; default it to
     // the rule's display name (e.g. "Razor Sharp" → "razor sharp").
@@ -262,13 +288,22 @@ export function compileRegisters(sources) {
 /** Functions and verbs whose name is one a `register` block declares. */
 const REGISTERED_CALLS = { counter: 'counter', status: 'status' };
 const REGISTERED_VERBS = { set_counter: 'counter', apply_status: 'status', clear_status: 'status' };
+/** Conditions a ship may have that no `register status` need name. */
+const SHIP_CONDITIONS = ['Crippled', 'Fire Aboard'].map(normName);
 
 /**
- * Check the counter and status names a parsed Program uses, in its rules, tables, actions and keyword examples, against the registers of
- * its whole rule set (compileRegisters). A counter must be declared. Statuses are checked only when the set declares any:
- * DH2 Conditions are not registered. For the consumers that load a whole rule set; `compile` alone does not ask.
+ * Check the names a parsed Program uses, in its rules, tables, actions and keyword examples, against its whole rule set:
+ * the registers (compileRegisters) for counters, statuses (has_condition() too), the cause of a loss and the skill of a test;
+ * `tables`, the names of the set's roll tables, for `roll_on`. A counter must be declared. The others are checked only when
+ * the set declares any of that kind: DH2 Conditions are not registered. For the consumers that load a whole rule set;
+ * `compile` alone does not ask.
  */
-export function checkPlayNames(program, registers) {
+export function checkPlayNames(program, registers, { tables = [] } = {}) {
+    const known = new Set(tables.map((name) => name.toLowerCase()));
+    const checkTable = (name, where) => {
+        if (!name || !known.size || known.has(name.toLowerCase())) return;
+        throw new DslError(`"${name}" is not a roll_table of this rule set in ${where} (known: ${tables.slice(0, 12).join(', ')}${tables.length > 12 ? ', …' : ''})`, where.line, where.col);
+    };
     const at = (label, { line, col }) => ({ line, col, toString: () => label });
     const check = (kind, name, where) => {
         if (kind === 'counter' || registers.kinds.get(kind).size) checkRegistered(registers, kind, name, where);
@@ -282,6 +317,10 @@ export function checkPlayNames(program, registers) {
             for (const a of withNested(br.actions ?? [])) {
                 if (Object.hasOwn(REGISTERED_VERBS, a.action)) check(REGISTERED_VERBS[a.action], a.name, where);
                 if (a.onFailApply) check('status', a.onFailApply.name, where);
+                if (a.action === 'lose' && a.cause) check('loss_cause', a.cause, where);
+                if (a.action === 'require_test') check('skill', a.characteristic, where);
+                if (a.action === 'roll_on') checkTable(a.table, where);
+                checkTable(a.onFailRollTable, where);
                 for (const c of conditionAtoms(a.condition)) {           // what `compile` lifted out of a typed branch's `when`
                     if (c.counter) check('counter', c.counter, where);
                     if (c.status) check('status', c.status, where);
@@ -289,12 +328,14 @@ export function checkPlayNames(program, registers) {
             }
             for (const { name, scope, args } of names.callNodes) {
                 if (!scope && Object.hasOwn(REGISTERED_CALLS, name) && args[0]?.type === 'String') check(REGISTERED_CALLS[name], args[0].value, where);
+                if (!scope && name === 'has_condition' && args[0]?.type === 'String' && !SHIP_CONDITIONS.includes(normName(args[0].value))) check('status', args[0].value, where);
             }
         }
     };
     for (const r of program.rules) visit(r.branches, at(`rule "${r.name}"`, r));
     for (const t of program.tables ?? []) visit(t.rows, at(`table "${t.name}"`, t));
     for (const a of program.actions ?? []) {
+        for (const { skill } of [a.test, a.test?.opposed].filter(Boolean)) check('skill', skill, at(`action "${a.name}"`, a));
         visit([{ when: a.test?.modifier }, ...Object.values(a.outcomes ?? {}).map((actions) => ({ actions: actions ?? [] }))], at(`action "${a.name}"`, a));
     }
     for (const { effects, where } of exampleEffects(program)) visit([{ actions: effects }], at(where.label, where));

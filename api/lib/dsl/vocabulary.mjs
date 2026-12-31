@@ -204,7 +204,7 @@ export const FACT_DEFS = [
         change: (c) => num(c.change?.amount) } },
     { name: 'cause', type: 'string', summary: 'ship_change: the cause a loss names (`lose morale 2 cause "fire"`); "" if none. Scope: change.', scopes: {
         change: (c) => String(c.change?.cause ?? '') } },
-    { name: 'to', type: 'string', summary: 'ship_change: what the change leads to: the component\'s new state ("damaged"), or the name of the status or counter; "" if none of these. A status and a counter may share a name, so test change.kind too: change.kind == "counter" and change.to == "hits". Scope: change.', scopes: {
+    { name: 'to', type: 'string', summary: 'ship_change: what the change leads to: the component\'s new state ("damaged") or the flag it gains ("on_fire"), or the name of the status or counter; "" if none of these. A status and a counter may share a name, so test change.kind too: change.kind == "counter" and change.to == "hits". Scope: change.', scopes: {
         change: (c) => String(c.change?.to ?? '') } },
     { name: 'flag', type: 'string', summary: 'ship_change: the component flag that changes ("on_fire", "depressurised", "disabled"); "" if none. Scope: change.', scopes: {
         change: (c) => String(c.change?.flag ?? '') } },
@@ -281,7 +281,8 @@ function readToggle(c, label, dflt) {
 /** Functions. Same shape: per-scope implementations, attacker = unscoped. */
 // --- voidship component states and ship conditions (GM rulings V13, V39, V40; 2026-12-21) ---
 export const COMPONENT_STATES = ['intact', 'unpowered', 'damaged', 'destroyed'];
-/** The part's rung on the RT Core ladder (p.222); the legacy `working: false` with no state reads as damaged. */
+/** The part's rung on the RT Core ladder (p.222); anything else, no state given included, reads as intact. A legacy
+ *  `working: false` is no state: newShipActor makes such a part Disabled. */
 export function partState(p) {
     const s = String(p?.state ?? '').toLowerCase();
     return COMPONENT_STATES.includes(s) ? s : 'intact';
@@ -624,6 +625,35 @@ export const FLAG_DEFS = {
         apply: (ctx) => { ctx.keepHighest = ctx.parsed.count; ctx.tearing = true; },
     },
 };
+
+// ---------------------------------------------------------------------------
+// The verbs that mean something for a ship in play (parser, compiler and interpreter share these lists)
+// ---------------------------------------------------------------------------
+/** The actions that change a ship in play: what `replace change with` may name. */
+export const EFFECT_ACTIONS = ['lose', 'restore', 'component', 'set_counter', 'apply_status', 'clear_status', 'roll_on', 'require_test'];
+/** Those of them that mean nothing anywhere else. */
+export const SHIP_ONLY_ACTIONS = new Set(['lose', 'restore', 'component', 'set_counter']);
+/** The verbs that act on the change in hand (rules at ship_change.BEFORE), as written. */
+export const INTERCEPTS = { cancel_change: 'cancel change', reduce_change: 'reduce change', set_change: 'set change', replace_change: 'replace change' };
+/** Everything a rule may do to a ship in play. */
+export const SHIP_ACTIONS = new Set([...EFFECT_ACTIONS, ...Object.keys(INTERCEPTS), 'emit', 'declare_finding', 'suppress']);
+
+/** An action's verb as it is written in a rule. */
+export function verbOf(a) {
+    if (a.action === 'set_slot') return `set ${a.slot}`;
+    if (a.action === 'set_flag') return `flag ${a.flag}`;
+    return /^(add|set|cancel)_modifier$|^set_counter$|^declare_/.test(a.action) ? a.action.replace('_', ' ') : INTERCEPTS[a.action] ?? a.action;
+}
+/** What to write for a ship in place of an action that has no meaning for one, or null where nothing is obvious. */
+export function shipInstead(a) {
+    if (a.action === 'declare_damage') {
+        const { type, value, count, sides } = a.value ?? {};
+        return `lose integrity ${type === 'Number' ? value : type === 'Dice' ? `${count}d${sides}` : 'n'}`;
+    }
+    if (a.action === 'set_slot') return SHIP_STATS.includes(a.slot) ? `modify stat("${a.slot}") +n (at ship_build.MODIFIERS)` : null;
+    if (/^(add|set|cancel|declare)_modifier$/.test(a.action)) return 'modify <what> +n (at ship_build.MODIFIERS) or reduce change by n (at ship_change.BEFORE)';
+    return null;
+}
 
 /** Doc lists for the reference page. */
 export const SLOT_DOCS = Object.entries(SLOT_DEFS).map(([name, s]) => ({

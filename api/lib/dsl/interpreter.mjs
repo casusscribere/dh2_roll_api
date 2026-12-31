@@ -16,7 +16,7 @@ import { qualityLevel } from '../rules/_util.mjs';
 import { DslError } from './tokenizer.mjs';
 import {
     FLAT_FACTS, FLAT_FUNCTIONS, SCOPED_FACTS, SCOPED_FUNCTIONS, SCOPE_NAMES, nameOf,
-    SLOT_DEFS, FLAG_DEFS, emptyShipFacts,
+    SLOT_DEFS, FLAG_DEFS, SHIP_ACTIONS, emptyShipFacts, shipInstead, verbOf,
 } from './vocabulary.mjs';
 
 /** Read-only facts (unscoped + legacy aliases) — DERIVED from vocabulary.mjs
@@ -146,6 +146,11 @@ export function applyAction(action, ctx, meta = {}) {
     // label any dice rolled while evaluating this action's value (corrode, scatter
     // base, bonus dice) so the debug roll trace can name them.
     ctx.rollLabel = meta.ruleName ?? action.name ?? action.action;
+    if (ctx.kernel && !SHIP_ACTIONS.has(action.action)) {        // a rule written for a character: said, not run
+        const instead = shipInstead(action);
+        ctx.findings.push({ kind: 'unsupported_action', actor: ctx.actorKey, action: verbOf(action), rule: meta.ruleName ?? null, ...(instead ? { instead } : {}) });
+        return;
+    }
     if (ctx.kernel && KERNEL_VERBS.has(action.action)) { ctx.raised.push(effectRecord(action, ctx)); return; }
     switch (action.action) {
         case 'add_modifier':
