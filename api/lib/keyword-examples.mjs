@@ -90,7 +90,7 @@ function playExample(kw, ex, rules, { registry, index }, system) {
             ships: { ship: { name: kw.name, build } },
             setup: [{ set: { actor: 'ship', statuses: ex.given.statuses.map((name) => ({ name })), pools, ...(crewRating === null ? {} : { seats: { crew: { crew_rating: crewRating } } }) } }],
             steps,
-        }, { dice: facesOf(ex.given.dice) });
+        }, { dice: facesOf(ex.given.dice), rulesRan: true });
     } catch (err) { return failed(err.message); }
     // the scenario itself expects nothing: what its steps say is what the run refused or why it stopped
     const ran = [...result.setup, ...result.steps].flatMap((step) => step.failures);
@@ -105,11 +105,19 @@ function playExample(kw, ex, rules, { registry, index }, system) {
         failures: [
             ...result.failures.filter((f) => f.startsWith('unused forced die')).map((f) => `${f} (rolled: ${rolled})`),
             ...new Set(unexpected.map(({ kind, actor, ...rest }) => `finding "${kind}": ${JSON.stringify(rest).slice(0, 200)}`)),
+            ...new Set(all('undecided').map(undecidedFailure)),
             ...(checked ? [] : ['what is given in play is not checked (add: expect event, pool, status, no status, fired or not fired)']),
             ...playFailures(kw, ex, { events: all('events'), fired: new Set(all('fired')), encounter: result.steps.at(-1).encounter }),
         ],
         findings: findings.map((f) => f.kind),
     };
+}
+
+/** A typed modifier the state of play did not answer: the example ship is alone, so nothing says how far another is, or where. */
+function undecidedFailure({ typed: { target, dice }, delta, gate }) {
+    const args = [target.name, target.spec ?? target.weapon ?? target.cause].filter((arg) => arg !== undefined);
+    const value = dice ? `${dice.negative ? '-' : '+'}${diceText(dice)}` : `${delta < 0 ? '' : '+'}${delta}`;
+    return `${describe({ kind: target.kind, args })} ${value} was not decided: ${gate} (an example cannot give a distance or an arc)`;
 }
 
 /** Hold what came of the steps against what the example expects of it. The expected events must each match one, in order. */
@@ -201,4 +209,6 @@ export function runKeywordExamples(sources, { system } = {}) {
     }
     return out;
 }
+/** A die without its sign: "2d10+3". */
+const diceText = ({ count, sides, bonus }) => `${count}d${sides}${bonus ? (bonus > 0 ? '+' : '') + bonus : ''}`;
 const describe = (t) => (t.kind === 'incoming' ? `incoming(${describe(t.of)})` : `${t.kind}(${t.args.map((a) => `"${a}"`).join(', ')})`);

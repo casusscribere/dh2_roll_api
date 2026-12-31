@@ -243,12 +243,14 @@ function takeFaces(left, rollTrace) {
  * `dice`: forced dice, as a step's, for the steps that give none of their own: what one leaves goes on to the next.
  * -> { title, ok, expectations: how many were checked, noExpectations: true when there were none in the whole scenario,
  *      pathVisits: how many objects the paths led through, failures: ["steps[0]: …"], setup: [result], steps: [result] }
- *    a result = { index, ok, failures, events, fired: the qualified ids of the rules that ran, findings, undecided, unused, rollTrace, encounter? }: `encounter` on the first
- *    step that failed and on the last one run.
+ *    a result = { index, ok, failures, events, findings, undecided, unused, rollTrace, encounter?, fired? }: `encounter` on the
+ *    first step that failed and on the last one run.
+ * `rulesRan: true` (keyword examples; the route and the command do not take it, for its size has no limit): every result also
+ * has `fired`, the qualified ids of the rules that ran.
  * A step the engine refuses, or that takes the run past MAX_SCENARIO_EVENTS or MAX_PATH_VISITS, ends the run. A scenario that
  * checks nothing is not `ok`. What is no scenario, and ships or rules the engine refuses, throw.
  */
-export function runScenario(scenario, { rules = [], detail, dice = {} } = {}) {
+export function runScenario(scenario, { rules = [], detail, dice = {}, rulesRan = false } = {}) {
     if (detail !== undefined && detail !== 'full') fail(`detail: unknown value ${show(detail)} ("full", or left out)`);
     checkScenario(scenario);
     checkDice(dice, 'dice');
@@ -271,7 +273,6 @@ export function runScenario(scenario, { rules = [], detail, dice = {} } = {}) {
         const { events, findings, undecided, rollTrace } = answer;
         const unused = step.dice ? answer.unused : [];
         if (!step.dice) takeFaces(forced, rollTrace);
-        const fired = [...new Set(answer.log.flatMap((entry) => entry.rule ?? []))];
         total += events.length;
         const over = total > MAX_SCENARIO_EVENTS;
         const met = refused ? { failures: [`refused: ${body.error}`], checked: 0 } : check(step.expect ?? {}, answer, inPlay, run);
@@ -286,7 +287,8 @@ export function runScenario(scenario, { rules = [], detail, dice = {} } = {}) {
         const stops = refused || over || run.visits.spent;
         const shown = detail === 'full' || stops || n === todo.length - 1 || (failures.length > 0 && !failed);
         failed ||= failures.length > 0;
-        out[list].push({ index, ok: !failures.length, failures, events, fired, findings, undecided, unused, rollTrace, ...(shown ? { encounter } : {}) });
+        out[list].push({ index, ok: !failures.length, failures, events, findings, undecided, unused, rollTrace, ...(shown ? { encounter } : {}),
+            ...(rulesRan ? { fired: [...new Set(answer.log.flatMap((entry) => entry.rule ?? []))] } : {}) });
         if (!stops) continue;
         const left = todo.length - n - 1;
         if (left) out.failures.push(left === 1 ? '1 later step was not run' : `${left} later steps were not run`);

@@ -594,3 +594,20 @@ test('given crew_rating is the target of a test in an example', () => {
         example "failed" { ${test('crew_rating 38')}  given dice "test:Command" 39  expect status "Shaken" }`)), { passed: [], failed: [] });
     assert.throws(() => parse(STEADY('example "e" { given crew_rating "good" expect pool "morale" 1 }')), /Expected a number/);
 });
+
+test('an example in play fails when a modifier of the keyword was left undecided, and says which and why', () => {
+    const none = '(an example cannot give a distance or an arc)';
+    const one = (statement, body) => played(`keyword "Near" { ${statement}  example "e" { ${body} } }`, 'register skill { "Command" }').e;
+    const unmoved = 'given apply lose morale 3  expect event lose morale 3  expect pool "morale" 97';
+    assert.deepEqual(one('when within(5) then modify loss("morale") -1', unmoved), [`loss("morale") -1 was not decided: Within 5 void units ${none}`]);
+    assert.deepEqual(one('when arc("prow") then modify loss("morale") -1', unmoved), [`loss("morale") -1 was not decided: Prow arc ${none}`]);
+    assert.deepEqual(one('when not within(5) then modify loss("morale") 1d5', unmoved), [`loss("morale") +1d5 was not decided: not Within 5 void units ${none}`]);
+    // an expectation it fails is reported too, and a modifier left undecided in several steps is named once
+    assert.deepEqual(one('when within(5) then modify loss("morale") -1', 'given apply lose morale 3  given tick  given apply lose morale 3  expect event lose morale 2'),
+        [`loss("morale") -1 was not decided: Within 5 void units ${none}`, 'event lose morale: expected 2, got 3, 3']);
+    assert.deepEqual(one('when within(5) then modify test("Command") +10 for crew', 'given crew_rating 40  given apply require_test "Command" 0 "x" on_pass lose morale 1  given dice "test:Command" 39  expect event lose morale 1'),
+        [`test("Command") +10 was not decided: Within 5 void units ${none}`]);
+    // what the rest of the condition settles, and a loss the modifier does not touch, are decided
+    assert.deepEqual(one('when within(5) and status("Crippled") then modify loss("morale") -1', unmoved), []);
+    assert.deepEqual(one('when within(5) then modify loss("morale") -1', 'given apply lose integrity 3  expect event lose integrity 3'), []);
+});

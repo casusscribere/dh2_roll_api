@@ -350,12 +350,15 @@ Other pipelines use qualified ids:
   | `expect status "Shaken"`, `expect no status "Shaken"` | at the end |
   | `expect fired`, `expect not fired` | whether any event rule of this keyword ran; one at `upkeep` can only with a `given tick` |
 
-  The keyword is on one part, named after it: `given apply component named("<keyword>") becomes damaged` breaks it. `given pool`,
-  `status` and `crew_rating` are how the ship starts, and go before the first `given apply` or `given tick`. A parameter of the keyword cannot be used in `given apply`; write
-  the number. `stat`, `modify`, `builtin` and `no finding` still look at the ship as built, `finding` at both. An example fails when a forced die is left over, the kernel reports a finding the example does not
-  expect, the example gives no value for a parameter the keyword needs, or an expectation cannot be checked (an unknown pool or status, `fired`
-  on a keyword with no event rule that could run, `no status` when no status is registered). The effects of `given apply` are checked
-  when the rules are loaded, as a rule's are: a misspelt pool or an undeclared counter is an error there.
+  The keyword is on one part, named after it: `given apply component named("<keyword>") becomes damaged` breaks it.
+  `given pool`, `status` and `crew_rating` are how the ship starts, and go before the first `given apply` or `given tick`.
+  A parameter of the keyword cannot be used in `given apply`; write the number. `stat`, `modify`, `builtin` and
+  `no finding` still look at the ship as built, `finding` at both. An example fails when a forced die is left over, a
+  modifier of the keyword that an effect asks about waits on `within()` or `arc()` (the ship is alone, and no clause gives
+  a distance or an arc: use a scenario), the kernel reports a finding the example does not expect, the example gives no
+  value for a parameter the keyword needs, or an expectation cannot be checked (an unknown pool or status, `fired` on a
+  keyword with no event rule that could run, `no status` when no status is registered). The effects of `given apply` are
+  checked when the rules are loaded, as a rule's are: a misspelt pool or an undeclared counter is an error there.
   **`ship_build.VALIDATE`** runs the checks: rules bound by ref once per part, then
   unbound rules once — `declare finding "kind" <message> [value <expr>] [expected <expr>] [field <expr>]
   [source "citation"]` (`shipFindings`). `buildShip(…, { conditional: true })` lets a `has_circumstance("…")` branch run

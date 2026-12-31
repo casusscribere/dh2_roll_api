@@ -145,7 +145,7 @@ test('a step the engine refuses fails the scenario and ends it', () => {
 
 test('a result carries the encounter of the first failed step and of the last; detail "full" that of every step', () => {
     const carries = (out) => [...out.setup, ...out.steps].map((s) => 'encounter' in s);
-    const fields = ['index', 'ok', 'failures', 'events', 'fired', 'findings', 'undecided', 'unused', 'rollTrace'];
+    const fields = ['index', 'ok', 'failures', 'events', 'findings', 'undecided', 'unused', 'rollTrace'];
     const brief = run();
     assert.deepEqual([carries(brief), carries(run(undefined, { detail: 'full' }))], [[false, false, false, true], [true, true, true, true]]);
     assert.deepEqual(brief.steps.map((s) => Object.keys(s)), [fields, fields, [...fields, 'encounter']]);
@@ -323,6 +323,20 @@ test('POST /api/scenario/run gives what runScenario gives; it reads no file', ()
     }
 });
 
+test('the answer of the route stays small however many rules run: it does not list them', () => {
+    const upkeep = Array.from({ length: 1000 }, (_, i) => `ship "Watch ${i}" { on upkeep.ROUND_END then emit "x" }`).join('\n');
+    const long = `ship "${'L'.repeat(20000)}" { on upkeep.ROUND_END then emit "x" }`;
+    for (const [rules, name] of [[upkeep, 'Watch 999'], [long, 'L'.repeat(20000)]]) {
+        const ticks = scenario((s) => { s.rules = [rules]; s.setup = []; s.steps = Array(200).fill({ tick: true }); s.steps[199] = { tick: true, expect: { fired: [name] } }; });
+        const { status, body } = dispatch('POST', '/api/scenario/run', { scenario: ticks });
+        assert.deepEqual([status, body.ok, body.failures, body.steps.length], [200, true, [], 200]);
+        assert.ok(body.steps.every((step) => !('fired' in step)));
+        assert.ok(JSON.stringify(body).length < 100000, `${JSON.stringify(body).length} characters`);
+    }
+    const asked = dispatch('POST', '/api/scenario/run', { scenario: FIXTURE, rules: [RULES], rulesRan: true });
+    assert.deepEqual([asked.status, /unknown field 'rulesRan'/.test(asked.body.error)], [400, true]);
+});
+
 // --- the command -------------------------------------------------------------------
 const cli = (...args) => {
     const r = spawnSync(process.execPath, [join(REPO, 'tools/run-scenarios.mjs'), ...args], { encoding: 'utf8' });
@@ -397,11 +411,12 @@ test('the command takes several rule files, and refuses a call that would run no
     } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('dice given for the whole run go from step to step, and a result names the rules that ran', () => {
-    const s = (dice, ...effects) => runScenario(scenario((x) => { x.steps = effects.map((e) => ({ apply: 'a', effects: [e], expect: { round: 1 } })); }), { rules: [RULES], dice });
+test('dice given for the whole run go from step to step, and a result names the rules that ran only when asked to', () => {
+    const s = (dice, ...effects) => runScenario(scenario((x) => { x.steps = effects.map((e) => ({ apply: 'a', effects: [e], expect: { round: 1 } })); }), { rules: [RULES], dice, rulesRan: true });
     const out = s({ apply: [2, 3] }, 'lose integrity 1d5', 'lose integrity 1d5');
     assert.deepEqual([out.ok, out.steps.map((r) => r.events[0].amount)], [true, [2, 3]]);
     assert.ok(out.steps[0].fired.some((id) => /breach/.test(id)));
+    assert.ok([...run().setup, ...run().steps].every((r) => !('fired' in r)));
     assert.deepEqual(s({ apply: [2, 3, 4] }, 'lose integrity 1d5', 'lose integrity 1d5').failures, ['unused forced die: apply']);
     assert.throws(() => s({ apply: 0 }, 'lose integrity 1d5'), /^Error: dice\.apply must be a whole number/);
 });
