@@ -1400,6 +1400,8 @@
   var factsOf = (c) => c.facts ?? c.ship?.facts ?? null;
   var CLASS_WORDS = { t: "transport", r: "raider", f: "frigate", lc: "light_cruiser", c: "cruiser", bc: "battlecruiser", gc: "grand_cruiser" };
   var SLOT_NAMES = ["prow", "dorsal", "port", "starboard", "keel", "aft", "essential", "supplemental"];
+  var slotsOf = (at) => [...new Set(String(at ?? "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean))];
+  var MAX_BUILTIN_SLOTS = SLOT_NAMES.length;
   var HULL_CLASSES = ["transport", "raider", "frigate", "light_cruiser", "cruiser", "battlecruiser", "grand_cruiser"];
   var hullRank = (c) => {
     const a = HULL_CLASSES.indexOf(classWord(c.ship?.category ?? ""));
@@ -3331,6 +3333,8 @@
           } else if (this.isKw("at")) {
             this.next();
             a.at = this.expectString('slot locations, e.g. "port,starboard"');
+            const n = slotsOf(a.at).length;
+            if (n > MAX_BUILTIN_SLOTS) throw this.err(`declare builtin: 'at' names ${n} slots (at most ${MAX_BUILTIN_SLOTS})`);
           } else if (this.isKw("power")) {
             this.next();
             a.power = this.parseExpr();
@@ -3801,7 +3805,7 @@
           facts.builtIns.push({
             ref: action.ref,
             count: num2(action.count) ?? 1,
-            at: action.at ? String(action.at).split(",").map((x) => x.trim().toLowerCase()).filter(Boolean) : [],
+            at: slotsOf(action.at),
             power: num2(action.power),
             space: num2(action.space) ?? 0,
             locked: !!action.locked,
@@ -20526,8 +20530,8 @@ talent "Strong Minded" tier 2 {
     const disabled = (p) => p.working === false || !!p.disabled || ["unpowered", "damaged", "destroyed"].includes(String(p.state ?? "").toLowerCase());
     for (const b of facts.builtIns) {
       if (isSpent(work)) return out;
-      const mine = byRecord.get(b.ref) ?? [];
-      if (work) work.n += 1 + mine.length;
+      const mine = byRecord.get(b.ref) ?? [], at = b.at ?? [];
+      if (work) work.n += 1 + mine.length + at.length;
       const working = mine.filter((p) => !disabled(p)).length;
       const label = brief(b.name ?? mine[0]?.name ?? b.ref, 200);
       const who = b.source ? brief(String(b.source).replace(/^Special rule: /, "")) : "Built in";
@@ -20544,17 +20548,19 @@ talent "Strong Minded" tier 2 {
           rule: b.rule ? brief(b.rule, 240) : null
         });
       }
-      if (b.at?.length) {
-        const wrong = mine.filter((p) => !b.at.includes(String(p.location ?? "").toLowerCase()));
-        const listed = (none) => [
-          ...wrong.slice(0, MAX_LISTED).map((p) => brief(p.location || none)),
-          ...wrong.length > MAX_LISTED ? [`and ${wrong.length - MAX_LISTED} more`] : []
-        ].join(", ");
+      if (at.length) {
+        const slots = new Set(at);
+        const wrong = mine.filter((p) => !slots.has(String(p.location ?? "").toLowerCase()));
+        const listed = (list, separator) => [
+          ...list.slice(0, MAX_LISTED).map((x) => brief(x)),
+          ...list.length > MAX_LISTED ? [`and ${list.length - MAX_LISTED} more`] : []
+        ].join(separator);
+        const places = (none) => listed(wrong.map((p) => p.location || none), ", ");
         if (wrong.length) addTo({
           kind: "built_in",
-          message: `${who}: ${label} belongs in the ${b.at.join(" / ")} slot${b.at.length > 1 ? "s" : ""}; fitted at ${listed("\u2014")}.`,
-          value: listed(""),
-          expected: b.at.join(","),
+          message: `${who}: ${label} belongs in the ${listed(at, " / ")} slot${at.length > 1 ? "s" : ""}; fitted at ${places("\u2014")}.`,
+          value: places(""),
+          expected: listed(at, ","),
           field: `${label} slot`,
           source: null,
           part: null,
@@ -20777,7 +20783,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       { syntax: "require_test \u2026 [=> \u2026] on_pass <action>; <action> \u2026", at: "ON_HIT, upkeep.*", summary: "What a PASSED test does. It comes last, and its list runs to the end of the clause. The declared test carries the list as `onPass` for the caller to run: a ship in play runs it, the attack flows and the upkeep tick do not. `modify` and `note` are refused in it." },
       { syntax: "declare smoke <radius> [duration <expr>]", at: "ON_HIT, ON_MISS", summary: "A smokescreen at the impact/scatter point (Smoke (X), p.149): radius in metres, duration in rounds (1d10+10). On a miss it lands at the scatter point without damage unless the weapon also detonates (Blast)." },
       { syntax: "declare scatter_hit <distance-expr>", at: "ON_HIT", summary: "This HIT scatters (Indirect (X), p.147): the engine rolls the Scatter Diagram direction and attaches {direction, distance} to the hit (distance clamped at 0, e.g. 1d10 \u2212 bs_bonus)." },
-      { syntax: 'declare builtin "<record id>" [count <expr>] [at "prow,port,\u2026"] [power <expr>] [space <expr>] [locked] [name "\u2026"] [text "\u2026"]', at: "ship_build.HULL", summary: "A component the hull comes with (its Space already in the hull's; power: per item). Matched on the record id, never the name. Brings an automatic check (kind built_in): that many working, in the slots named." },
+      { syntax: 'declare builtin "<record id>" [count <expr>] [at "prow,port,\u2026"] [power <expr>] [space <expr>] [locked] [name "\u2026"] [text "\u2026"]', at: "ship_build.HULL", summary: "A component the hull comes with (its Space already in the hull's; power: per item). Matched on the record id, never the name. Brings an automatic check (kind built_in): that many working, in the slots named (at most 8)." },
       { syntax: 'declare counts_as "<hull class>" [for "<component type>"] [text "\u2026"]', at: "ship_build.HULL", summary: 'The ship may use components of another hull class (all parts, or one type: Outfitted for War, "cruiser" for "Void Shields"). Read by class_granted() in the hull-class checks.' },
       { syntax: 'modify <target> [+|-]<expr | dice> [for crew | role("id") | squadrons | allies(n) | enemies(n) | ships[(n)] | other_ships[(n)]] [per degree] [min <expr>] [arc "prow"] [group "\u2026"] [label "\u2026"] [text "\u2026"]', at: "ship_build.MODIFIERS", summary: 'A TYPED entry of the ship\'s modifier list. The target says what kind of number changes, with names from fixed lists and registers: stat("armour"), test("Skill"[, "Specialisation"]), action("ship action id"), attack("bs|damage|range|hits|crit|strength"[, "weapon type"]), achievement("objective"), loss("morale|population|integrity"[, "cause"]), table("id"), and incoming(<target>) for the same number on tests made against this ship. A wrong name is a compile error. In a branch that only modifies, the play conditions in `when` \u2014 aboard, in("circumstance"), toggle("id"), undamaged("bridge"), status("Name"), below("morale", 70), counter("name") >= 2 (any comparison with a plain number), arc("prow|port|starboard|aft") and within(5) (void units to the other ship) \u2014 are not tested while the ship is built: they are stored on the entry (typed.when) and tested when a roll is made (evalCondition / selectModifiers in lib/ship-build.mjs), which lists an entry apart as undecided when the state does not hold the answer; build-time facts joined with `and` still gate the branch. A die (1d5) is carried, never rolled. A stat() entry with no condition and no receiver counts in the tally like `declare modifier \u2026 core`. The entry also carries the older display fields (group, core, gate, toggle, receivers, against, action).' },
       { syntax: 'keyword "Name" [(p [= default], \u2026)] [for hull | component | ship] { [meta {\u2026}] <statements> [on <checkpoint> [priority n] [when <predicate>] then <actions>] [example \u2026] }', at: "top level", summary: 'ONE definition of a keyword, bound to every part that carries it (meta ref; default "kw:<name-slug>"). It expands to ordinary rules, one per checkpoint: `modify` / `note` -> "<Name> (keyword modifiers)" at ship_build.MODIFIERS; a plain `modify stat("x") \xB1n` or `= n` (no play condition, receiver, arc or die) ALSO -> "<Name> (keyword stats)" at ship_build.COMPONENTS, so one statement feeds the stat line and the list; `builtin | counts_as | component_modifier | action | action_modifier \u2026` (as after `declare`) -> ship_build.HULL; `require <predicate> else "message" [kind "\u2026"] [field <expr>]` -> "<Name> (keyword check)" at ship_build.VALIDATE (a finding when it fails; `finding "kind" <message> \u2026` states a check in full, as after `declare`; slot("prow,dorsal"), hull_at_least("cruiser") and hull_at_most("frigate") check their names at compile time). `when <predicate> then a; b` gates the statements joined by ";". A parameter is a number the carrier supplies (part.params[ref] = [2] or { n: 2 }); a missing value with no default skips the rule and reports a keyword_parameter finding. `on <checkpoint> [priority n] [when <predicate>] then <actions>` is an event rule for a ship in play -> "<Name> (keyword event <n>)" at ship_change.BEFORE | ship_change.AFTER | upkeep.TURN_START | upkeep.TURN_END | upkeep.ROUND_START | upkeep.ROUND_END; it runs once for each working part that carries the keyword (meta { always }: working or not; one meta block at most), `component this` is that part, and a parameter is a value in it (reduce change by n). In the play conditions of a `modify` a parameter cannot stand for the number. `example "label" [(args)] { given category|hull_class|faction|location|craftsmanship|type "\u2026" | variable n | house_rules | in "circumstance" | toggle "id" on|off | part "<record id>" [count n] [at "slot"]   expect stat("x") n | modify <target> n [for \u2026] | finding ["kind"] | no finding | builtin "<record id>" [count n] }` is a test the definition carries: runKeywordExamples(sources) (lib/keyword-examples.mjs) builds a small ship for each and reports. An example may also be played through the ship kernel: `given pool "morale" 75 | status "Crippled" | crew_rating 40, then apply <effect> | tick in the written order, dice "label" n   expect event lose|restore [<pool>] n | pool "morale" 72 | status "Shaken" | no status "Shaken" | fired | not fired` (tick: one round passes; fired: an event rule of this keyword ran). A pool the rules give no maximum starts at 100. It fails when a forced die is left over, when the kernel reports a finding it does not expect, or when an expectation cannot be checked.' },
