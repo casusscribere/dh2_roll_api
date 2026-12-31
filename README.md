@@ -87,7 +87,7 @@ which exits 1 when one fails or checks nothing (2 when the call itself is wrong)
     { "tick": true, "expect": { "not_fired": ["Embers"], "round": 2 } } ] }          // also: source, dice
 ```
 
-- At most 200 steps, the setup included, 20,000 events, and 100,000 objects gone through to look up paths. A step that
+- At most 200 steps, the setup included, 20,000 events, and 1,000,000 objects gone through to look up paths. A step that
   is refused, or that takes the run past one of these limits, ends the run and fails it. A step reports its first 50 failures.
 - `dice`: a label with a face never rolled fails the step. The labels are in each result's `rollTrace`; a face above the
   die's range counts as its highest. Dice that are not forced fall the same way in every run.

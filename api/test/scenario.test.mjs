@@ -208,14 +208,15 @@ test('path lookups that branch without end stop the scenario at their limit', ()
     // every way of splitting a.a.a… leads on, and none to the end
     const tree = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [Array(i + 1).fill('a').join('.'), tree(n - i - 1)]));
     const branching = (paths) => run((s) => {
-        s.ships.a.build.x = tree(12);
-        const expect = Object.fromEntries(Array.from({ length: paths }, (_, i) => [`a.build.x.${Array(12).fill('a').join('.')}.q${i}`, 1]));
+        s.ships.a.build.x = tree(13);
+        const expect = Object.fromEntries(Array.from({ length: paths }, (_, i) => [`a.build.x.${Array(13).fill('a').join('.')}.q${i}`, 1]));
         s.steps = [lose({ round: 1 }), lose(expect), lose({ round: 1 })];
     });
+    assert.equal(MAX_PATH_VISITS, 1000000);
     const few = branching(2);
-    assert.ok(few.pathVisits > 2 * 2 ** 11 && few.pathVisits < MAX_PATH_VISITS, String(few.pathVisits));
+    assert.ok(few.pathVisits > 2 * 2 ** 12 && few.pathVisits < MAX_PATH_VISITS, String(few.pathVisits));
     assert.equal(few.steps.length, 3);
-    const out = branching(60);
+    const out = branching(200);
     assert.deepEqual([out.ok, out.steps.length, out.pathVisits], [false, 2, MAX_PATH_VISITS]);
     assert.equal(out.failures[0], `steps[1]: the paths of the scenario led through more than the ${MAX_PATH_VISITS} nodes they may visit`);
     assert.equal(out.failures.at(-1), '1 later step was not run');
@@ -362,6 +363,19 @@ test('the command exits 1 on any failure and names it', () => {
         assert.match(lines[3], /^FAIL {2}garbage\.json$/);
         assert.deepEqual(lines.slice(5, 8), ['NONE  nothing.json: Checks nothing', '      the scenario has no expectations: nothing was checked', 'FAIL  refused.json: Refused']);
         assert.deepEqual(lines.slice(9), ['5 scenarios, 1 passed', '']);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the command says NONE only when having no expectations is all that is wrong', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'scenarios-'));
+    try {
+        const nothing = (more) => JSON.stringify(scenario((s) => { s.title = 'T'; s.steps = [{ tick: true, ...more }]; }));
+        writeFileSync(join(dir, 'a.json'), nothing({}));
+        writeFileSync(join(dir, 'b.json'), nothing({ dice: { 'never rolled': 1 } }));
+        const r = cli(dir, '--rules', DSL);
+        assert.equal(r.code, 1);
+        assert.deepEqual(r.out.split('\n').slice(0, 5), ['NONE  a.json: T', '      the scenario has no expectations: nothing was checked',
+            'FAIL  b.json: T', '      steps[0]: unused forced die: never rolled', '      the scenario has no expectations: nothing was checked']);
     } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

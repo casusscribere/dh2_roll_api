@@ -25,7 +25,7 @@ export const MAX_SCENARIO_STEPS = 200;
 /** A run ends at the step that takes it past this many events in all. */
 export const MAX_SCENARIO_EVENTS = 20000;
 /** A run ends at the step whose paths have led through this many objects of the encounter, all steps counted. */
-export const MAX_PATH_VISITS = 100000;
+export const MAX_PATH_VISITS = 1000000;
 /** The most entries of one list of an `expect`, and the most paths; the longest path; the most failures reported for a step. */
 const MAX_EXPECTED = 200;
 const MAX_PATH = 200;

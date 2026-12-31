@@ -42,7 +42,7 @@ for (const file of files) {
     catch (err) { result = { ok: false, failures: [err.message] }; }                // no JSON, no scenario, or rules that do not load
     const { ok, title, expectations, noExpectations, failures } = result;
     if (ok) passed += 1;
-    console.log(`${ok ? 'PASS' : noExpectations ? 'NONE' : 'FAIL'}  ${file}${title ? `: ${title}` : ''}${ok ? ` (${expectations} expectation${expectations === 1 ? '' : 's'})` : ''}`);
+    console.log(`${ok ? 'PASS' : noExpectations && failures.length === 1 ? 'NONE' : 'FAIL'}  ${file}${title ? `: ${title}` : ''}${ok ? ` (${expectations} expectation${expectations === 1 ? '' : 's'})` : ''}`);
     for (const failure of failures) console.log(`      ${failure}`);
     if (detail) for (const list of ['setup', 'steps']) for (const { index, encounter } of result[list] ?? []) console.log(`      ${list}[${index}] ${JSON.stringify(encounter)}`);
 }
