@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dispatch } from '../lib/api-router.mjs';
-import { MAX_SCENARIO_STEPS, runScenario } from '../lib/scenario.mjs';
+import { MAX_SCENARIO_EVENTS, MAX_SCENARIO_STEPS, runScenario } from '../lib/scenario.mjs';
 
 const REPO = fileURLToPath(new URL('../..', import.meta.url));
 const FIXTURES = join(REPO, 'api/test/fixtures/scenarios');
@@ -28,7 +28,7 @@ const refused = (change, match) => assert.throws(() => run(change), (err) => { a
 // --- a run -------------------------------------------------------------------------
 test('the fixture scenario passes, step by step', () => {
     const given = scenario();
-    const out = runScenario(given, { rules: [RULES] });
+    const out = runScenario(given, { rules: [RULES], detail: 'full' });
     assert.deepEqual([out.title, out.ok, out.failures, out.expectations], [FIXTURE.title, true, [], 19]);
     assert.deepEqual(out.steps.map((s) => [s.index, s.ok, s.failures]), [[0, true, []], [1, true, []], [2, true, []]]);
     assert.deepEqual(out.setup.map((s) => [s.index, s.ok, s.encounter.actors.a.pools.integrity.cur]), [[0, true, 30]]);
@@ -132,11 +132,82 @@ test('a step the engine refuses fails the scenario and ends it', () => {
     const out = steps(lose({ round: 1 }), lose({ round: 1 }, { effects: ['lose hull 3'] }), lose({ round: 1 }));
     assert.deepEqual([out.ok, out.steps.length, out.steps[1].events, out.failures.length], [false, 2, [], 2]);
     assert.match(out.steps[1].failures[0], /^refused: effects\[0\] \(lose hull 3\): Unknown pool 'hull'/);
-    assert.equal(out.steps[1].encounter.actors.a.pools.integrity.cur, 26);
+    assert.equal(out.steps[1].encounter.actors.a.pools.integrity.cur, 26);       // as it was before the step
     assert.equal(out.failures[1], '1 later step was not run');
     const setup = run((s) => { s.setup = [{ set: { actor: 'nobody', pools: { morale: 1 } } }]; });
     assert.match(setup.failures[0], /^setup\[0\]: refused: Unknown actor "nobody"/);
     assert.deepEqual([setup.steps, setup.failures[1]], [[], '3 later steps were not run']);
+});
+
+test('a result carries the encounter of the last step and of failed ones; detail "full" that of every step', () => {
+    const carries = (out) => [...out.setup, ...out.steps].map((s) => 'encounter' in s);
+    const fields = ['index', 'ok', 'failures', 'events', 'findings', 'undecided', 'unused', 'rollTrace'];
+    const brief = run();
+    assert.deepEqual([carries(brief), carries(run(undefined, { detail: 'full' }))], [[false, false, false, true], [true, true, true, true]]);
+    assert.deepEqual(brief.steps.map((s) => Object.keys(s)), [fields, fields, [...fields, 'encounter']]);
+    assert.equal(brief.steps[2].encounter.round, 2);
+    const failed = run((s) => { s.steps[1].expect['a.pools.morale.cur'] = 1; s.steps[1].dice.nope = 2; });
+    assert.deepEqual([carries(failed), failed.steps[1].encounter.actors.a.pools.morale.cur, failed.steps[1].unused], [[false, false, true, true], 89, ['nope']]);
+    assert.deepEqual(carries(run((s) => { s.steps = []; })), [true]);             // the setup step is the last there is
+    for (const detail of ['brief', '', null, true]) assert.throws(() => run(undefined, { detail }), /detail: unknown value .*"full"/);
+});
+
+test('a scenario stops at the step that takes it past its event total', () => {
+    const wild = `roll_table "Swarm" { die 1d5 1-5: "More" then ${Array(9).fill('lose morale 0').join('; ')}; roll_on "Swarm"; roll_on "Swarm" }
+ship "Wild" { on upkeep.ROUND_END then roll_on "Swarm" }`;
+    const ticks = (n) => run((s) => {
+        s.rules = [wild];
+        s.ships = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`s${i}`, { build: { hull: { stats: null }, parts: [] } }]));
+        s.setup = [];
+        s.steps = Array(n).fill({ tick: true, expect: { round: 1 } });
+    });
+    const out = ticks(7);                                                         // 5000 events a tick
+    assert.deepEqual([out.ok, out.steps.length, out.steps.map((s) => s.ok)], [false, 5, [true, true, true, true, false]]);
+    assert.deepEqual(out.failures, [`steps[4]: the scenario has 25000 events, more than the ${MAX_SCENARIO_EVENTS} it may have`, '2 later steps were not run']);
+    assert.ok('encounter' in out.steps[4]);
+    assert.equal(ticks(4).ok, true);                                               // at the limit, not past it
+});
+
+test('a path takes the longest key that leads on, and works through lists', () => {
+    const out = run((s) => {
+        s.rules = ['register counter { "x", "x.y", "x.y.z" }'];
+        s.steps = [{ apply: 'a', effects: ['set counter "x" = 1', 'set counter "x.y" = 2', 'set counter "x.y.z" = 3'], expect: {
+            'a.counters.x': 1, 'a.counters.x.y': 2, 'a.counters.x.y.z': 3, 'a.build.parts.0.uid': 'p1', 'a.build.parts.length': 1 } }];
+    });
+    assert.deepEqual(out.failures, []);
+    for (const path of ['a.', '.a', 'a..name', 'a.build.parts.1', 'a.build.parts.0.', '']) assert.deepEqual(steps(lose({ [path]: 1 })).steps[0].failures, [`${path}: no such path in the encounter`]);
+});
+
+test('the size of an expectation is limited', () => {
+    const bad = (expect, match) => refused((s) => { s.steps = [lose(expect)]; }, match);
+    const at = 'scenario\\.steps\\[0\\]\\.expect';
+    bad({ ['a'.repeat(201)]: 1 }, new RegExp(`^${at}: the path "a{100}…" has 201 characters \\(at most 200\\)`));
+    bad({ [Array(21).fill('a').join('.')]: 1 }, new RegExp(`^${at}: the path "a\\.a.*" has 21 segments \\(at most 20\\)`));
+    bad(Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`p${i}`, 1])), new RegExp(`^${at} has 201 paths \\(at most 200\\)`));
+    assert.equal(steps(lose({ [Array(20).fill('a').join('.')]: 1, ['a'.repeat(200)]: 1 })).steps[0].failures.length, 2);
+    for (const [field, x] of [['events', { kind: 'lose' }], ['fired', 'Breach'], ['not_fired', 'Nerves'], ['findings', 'x']]) {
+        bad({ [field]: Array(201).fill(x) }, new RegExp(`^${at}\\.${field} has 201 entries \\(at most 200\\)`));
+    }
+});
+
+test('the failures of a step are limited in number and in length', () => {
+    const wrong = (n) => steps(lose(Object.fromEntries(Array.from({ length: n }, (_, i) => [`p${i}`, 1]))));
+    assert.equal(wrong(50).steps[0].failures.length, 50);
+    const out = wrong(53);
+    assert.deepEqual([out.steps[0].failures.length, out.steps[0].failures.at(-1), out.failures.length], [51, '… and 3 more failures', 51]);
+    assert.equal(wrong(51).steps[0].failures.at(-1), '… and 1 more failure');
+
+    const long = 'N'.repeat(5000);
+    const many = run((s) => {
+        s.rules = [Array.from({ length: 30 }, (_, i) => `ship "Extra ${i}" { on ship_change.AFTER when change.is("status") then lose morale 1 }`).join('\n')];
+        s.steps = [lose({ fired: [long], findings: [long], events: [{ kind: long }], 'a.name': long, 'a.build': 1 }, { dice: { [long]: 1 } })];
+    });
+    const [event, fired, finding, name, build, die] = many.steps[0].failures;
+    const cut = `${'N'.repeat(100)}…`;
+    assert.match(fired, new RegExp(`^fired: no rule in play is named "${cut}" \\(known: Breach, Nerves, Extra 0, .*, Extra 17 … and 13 more\\)$`));
+    assert.equal(finding, `findings: no "${cut}" (found: none)`);
+    assert.equal(die, `unused forced die: ${cut}`);
+    for (const f of [event, name, build]) assert.ok(f.length < 300 && f.includes('…'), f);
 });
 
 test('a source, a relation and inputs go to the engine', () => {
@@ -195,10 +266,11 @@ test('POST /api/scenario/run gives what runScenario gives; it reads no file', ()
     const { status, body } = post({ scenario: scenario((s) => { s.rules = [RULES]; }) });
     assert.deepEqual([status, body.ok, body.title, body.steps.length], [200, true, FIXTURE.title, 3]);
     assert.equal(post({ scenario: FIXTURE, rules: [RULES] }).body.ok, true);
+    assert.ok(!('encounter' in body.steps[0]) && 'encounter' in post({ scenario: FIXTURE, rules: [RULES], detail: 'full' }).body.steps[0]);
     const failed = post({ scenario: FIXTURE });                                    // no rules: a failed scenario, not a failed request
     assert.deepEqual([failed.status, failed.body.ok], [200, false]);
     assert.equal(post({ scenario: FIXTURE, rules: [join(FIXTURES, 'invented.dsl')] }).status, 400);      // a path is no rule text
-    for (const [bad, match] of [[{}, /scenario must be an object/], [{ scenario: FIXTURE, rulesFile: 'x' }, /unknown field 'rulesFile'/], [{ scenario: FIXTURE, rules: 'x' }, /rules must be an array/],
+    for (const [bad, match] of [[{}, /scenario must be an object/], [{ scenario: FIXTURE, rulesFile: 'x' }, /unknown field 'rulesFile'/], [{ scenario: FIXTURE, rules: 'x' }, /rules must be an array/], [{ scenario: FIXTURE, detail: 'all' }, /detail: unknown value "all"/],
         [{ scenario: { ...FIXTURE, steps: 3 } }, /scenario\.steps must be an array/]]) {
         const res = post(bad);
         assert.equal(res.status, 400);
@@ -217,6 +289,15 @@ test('the command exits 0 on the fixtures', () => {
     const r = cli(FIXTURES, '--rules', DSL);
     assert.deepEqual([r.code, r.err], [0, '']);
     assert.match(r.out, /^PASS {2}chain-and-threshold\.json: Lost integrity .* \(19 expectations\)\n1 scenario, 1 passed\n$/);
+});
+
+test('the command prints the encounter after every step with --full', () => {
+    const r = cli(FIXTURES, '--full', '--rules', DSL);
+    const lines = r.out.split('\n');
+    assert.deepEqual([r.code, lines.length], [0, 7]);
+    assert.deepEqual(lines.slice(1, 5).map((l) => l.trim().split(' ')[0]), ['setup[0]', 'steps[0]', 'steps[1]', 'steps[2]']);
+    assert.equal(JSON.parse(lines[3].slice(lines[3].indexOf('{'))).actors.a.pools.morale.cur, 89);
+    assert.equal(cli(FIXTURES, '--rules', DSL, '--full').out, r.out);
 });
 
 test('the command exits 1 on any failure and names it', () => {

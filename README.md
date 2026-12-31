@@ -62,7 +62,7 @@ Open http://localhost:3210 for the UI. It has six pages: **Home** (navigation + 
 | POST | `/api/encounter/apply` | `{encounter, actor, source?, relation?:{distance?, arc?}, effects:["lose morale 3 cause \"fire\"" \| {kind, …}], inputs?:{component?, seatTarget?}, dsl?, forcedRolls?, seed?}` | effects applied to a ship through the kernel, with all they lead to: `{encounter, events, findings, undecided, log, rollTrace, unused}` (`source`: the ship they come from; `relation`: the way to it, over the one the document declares and for this request only; `unused`: forced dice that were never rolled; dice in an effect sent as text are labelled `apply`). At most 200 effects; an encounter holds at most 50 ships. A bad effect or an unknown name is a 400 and nothing is applied |
 | POST | `/api/encounter/set` | `{encounter, relations?, environment?, actor?, build?, toggles?, seats?, components?, pools?, statuses?, dsl?}` | direct edits for setting a scene up; no rule runs: `{encounter, events, generatedUids?}`. In a map, `null` removes the entry (a component: puts it right); `statuses`, `environment` and `build` replace what was there. The ship is derived again; a pool brought down by a lowered maximum is a `pool_capped` event. No encounter route reads the `derived` of the document it is sent: each works it out again |
 | POST | `/api/encounter/tick` | ship encounter: `{encounter, source?, dsl?, forcedRolls?, seed?}`; character encounter: `{encounter, phase, actorKey?, customRules?, disabledRules?, forcedRolls?, seed?}` | ship encounter: one whole round, answered as `apply` is: `upkeep.ROUND_END`, `upkeep.TURN_END`, the countdown (durations, counters that reset), `upkeep.ROUND_START`, `upkeep.TURN_START`, each step for every ship; a status applied during the tick starts to count down at the next, and one whose duration is text (`"until extinguished"`) never does. A tick stops at 5,000 events, with an `event_limit` finding of `scope: "tick"`. Character encounter: one upkeep phase, `{encounter, events, rollTrace}`. The rules of a ship encounter are found by `encounter.dslKey`; when that is no longer known, send them again as `dsl` to any of these routes |
-| POST | `/api/scenario/run` | `{scenario, rules?:["<dsl>", …]}` | a **scenario** (see *Scenarios* below): `{title, ok, expectations, failures, setup:[…], steps:[{index, ok, failures, events, findings, rollTrace, encounter}]}`. `rules` go before the scenario's own. A failed scenario is a 200 with `ok:false`; a 400 is no scenario, or ships or rules that do not load. Rules come as text only: no file is read |
+| POST | `/api/scenario/run` | `{scenario, rules?:["<dsl>", …], detail?:"full"}` | a **scenario** (see *Scenarios* below): `{title, ok, expectations, failures, setup:[…], steps:[{index, ok, failures, events, findings, undecided, unused, rollTrace, encounter?}]}`. `encounter` is on the last step and on failed ones; `detail:"full"` puts it on every step. `rules` go before the scenario's own. A failed scenario is a 200 with `ok:false`; a 400 is no scenario, or ships or rules that do not load. Rules come as text only: no file is read |
 
 ### Scenarios
 
@@ -71,11 +71,11 @@ A scenario is a script of ship-encounter steps with dice forced by label and wha
 [chain-and-threshold.json](api/test/fixtures/scenarios/chain-and-threshold.json)). Run a directory of them with
 
 ```bash
-node tools/run-scenarios.mjs <dir> [--rules <file.dsl> …]
+node tools/run-scenarios.mjs <dir> [--rules <file.dsl> …] [--full]
 ```
 
 which exits 1 when one fails or checks nothing (2 when the call itself is wrong). The `--rules` files go before the
-`rules` of each scenario, so a scenario file need hold no rule text.
+`rules` of each scenario, so a scenario file need hold no rule text. `--full` also prints the encounter after every step, as JSON.
 
 ```jsonc
 { "schema": "ship-scenario/1", "title": "…", "cites": ["…"], "system": "rt2", "basis": "campaign", "rules": [],
@@ -87,13 +87,15 @@ which exits 1 when one fails or checks nothing (2 when the call itself is wrong)
     { "tick": true, "expect": { "not_fired": ["Embers"], "round": 2 } } ] }          // also: source, dice
 ```
 
-- At most 200 steps, the setup included. A step that is refused ends the run and fails it.
+- At most 200 steps, the setup included, and 20,000 events. A step that is refused, or that takes the run past the event
+  limit, ends the run and fails it. A step reports its first 50 failures.
 - `dice`: a label with a face never rolled fails the step. The labels are in each result's `rollTrace`; a face above the
   die's range counts as its highest. Dice that are not forced fall the same way in every run.
 - `events`: each must match an event, in order, by the fields it gives. `findings`: kinds, each of which must be there.
 - `fired`, `not_fired`: a rule's name, its id or `package/rule-id`; a name no `ship_change` or `upkeep` rule has fails.
 - Any other key is a path into the encounter, from a ship's key or a field of the document (`round`, `a.statuses.length`),
   and its value is compared whole. A path that is not there fails. An empty list is refused: it would check nothing.
+- One `expect` holds at most 200 entries in each list and 200 paths, each of at most 200 characters and 20 segments.
 
 ### POST /api/attack
 

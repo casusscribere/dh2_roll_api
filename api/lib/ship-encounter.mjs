@@ -49,7 +49,7 @@ export function listAt(x, what) {
     if (!Array.isArray(x)) fail(`${what} must be an array (received ${show(x)?.slice(0, 80)})`);
     return x;
 }
-function atMost(n, most, what) { if (n > most) fail(`${what} has ${n} entries (at most ${most})`); }
+export function atMost(n, most, what) { if (n > most) fail(`${what} has ${n} entries (at most ${most})`); }
 /** An object with no field outside `fields`. */
 export function only(x, fields, what) {
     const extra = Object.keys(objectAt(x, what)).find((k) => !fields.includes(k));
