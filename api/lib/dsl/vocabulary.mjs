@@ -291,7 +291,7 @@ export function partDisabled(p) {
     return !!p?.disabled || ['unpowered', 'damaged', 'destroyed'].includes(partState(p));
 }
 /** Whole-ship conditions: those set on the ship (Crippled, …) plus Fire Aboard while any part burns (V40). */
-function shipConditions(ship) {
+export function shipConditions(ship) {
     const out = [...(ship?.conditions ?? [])].map(String);
     if (!out.includes('Fire Aboard') && (ship?.parts ?? []).some((p) => p.onFire)) out.push('Fire Aboard');
     return out;

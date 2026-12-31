@@ -286,7 +286,8 @@ Other pipelines use qualified ids:
   objective, circumstance, toggle, table, weapon_type, loss_cause, role, and for ships in play counter and status; a
   counter may add `reset round | never`, default never). `/api/ship` and `/api/rules/validate` refuse a counter name
   (`set counter`, `counter()`) that is not declared, and, once any status is declared, a status name that is not
-  (`apply_status`, `clear_status`, a table row's `=> "Status"`). Receivers: `for crew | role("id") |
+  (`apply_status`, `clear_status`, a table row's `=> "Status"`). The name in a typed modifier's `status("…")` condition is
+  always checked, also when no status is declared. Receivers: `for crew | role("id") |
   squadrons | allies(n) | enemies(n) | ships[(n)] | other_ships[(n)]` (default: the ship; `ships` = every ship, this one
   too, `other_ships` = every other ship; no range = the whole system). `undamaged("bridge")` is a play condition too: read from the ship's state, no switch. In a branch holding only `modify` / `note "…"`, the play
   conditions `aboard`, `in("circumstance")` and `toggle("id")` are lifted out of `when` and STORED on the entry
@@ -295,7 +296,7 @@ Other pipelines use qualified ids:
 
   | condition | stored as | true when |
   |---|---|---|
-  | `status("Crippled")` | `{ status: "Crippled" }` | the ship has that status (`register status`) |
+  | `status("Crippled")` | `{ status: "Crippled" }` | the ship has that status or condition, as `has_condition` finds it (`register status`) |
   | `below("morale", 70)` | `{ below: "morale", n: 70 }` | the pool's current value is 70 or less |
   | `counter("hits") >= 2` (any comparison, the counter on the left) | `{ counter: "hits", op: ">=", n: 2 }` | the counter compares so (`register counter`; 0 when unset) |
   | `arc("prow")` (prow, port, starboard, aft) | `{ arc: "prow" }` | the other ship is in that arc of this one |

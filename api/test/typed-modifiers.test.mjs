@@ -325,6 +325,25 @@ test('conditions on play are stored in the form a consumer reads, and are never 
     }
 });
 
+test('a negated condition is listed as such, whatever its form', () => {
+    for (const [when, gate, toggle] of [
+        ['not status("Crippled")', 'not Crippled'],
+        ['not below("morale", 70)', 'not Morale 70 or less'],
+        ['not counter("hits") >= 2', 'not Hits taken >= 2'],
+        ['not arc("prow")', 'not Prow arc'],
+        ['not within(5)', 'not Within 5 void units'],
+        ['not in("warp")', 'not In the warp'],
+        ['not aboard', 'not Aboard'],
+        ['not undamaged("bridge")', 'not The Bridge is not Damaged'],
+        ['not toggle("lit")', undefined, 'not Running lights'],
+        ['not (status("Crippled") or within(5)) and aboard', 'not Crippled, not Within 5 void units, Aboard'],
+        ['not not status("Crippled")', 'Crippled'],
+    ]) {
+        const [p] = flat(limp(when));
+        assert.deepEqual([p.gate, p.toggle], [gate, toggle], when);
+    }
+});
+
 test('each condition on play follows the state, and is undecided when the state does not answer', () => {
     const ship = (cur) => ({ pools: { morale: { cur, max: 100 } } });
     for (const [when, on, off, unknown] of [

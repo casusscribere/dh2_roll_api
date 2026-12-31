@@ -16,7 +16,7 @@ import { CHECKPOINTS, runCheckpoint } from './pipeline.mjs';
 import { RollContext } from './context.mjs';
 import { selectModifiers } from './dsl/typed-modifiers.mjs';
 import { moraleDamage } from './ship-build.mjs';
-import { partState } from './dsl/vocabulary.mjs';
+import { partState, shipConditions } from './dsl/vocabulary.mjs';
 import { applyAction } from './dsl/interpreter.mjs';
 import { normName } from './rules/_util.mjs';
 import { resolveTable } from './tables.mjs';
@@ -81,18 +81,22 @@ const circumstancesNow = (encounter, { build }) =>
 /**
  * The state of play the stored conditions of an actor's typed modifiers are read against (selectModifiers, evalCondition).
  * `damaged` and `toggles` are those of `shipNow`; `damaged` is left out for an actor with no build, so that a question about
- * its parts stays undecided. `distance` and `arc` come from the declared relation of the
+ * its parts stays undecided. `statuses` are those gained in play, then by name alone every other condition has_condition()
+ * finds on the ship (those its build lists, Fire Aboard). `distance` and `arc` come from the declared relation of the
  * actor to `otherKey`, null when there is none.
  */
 export function playState(encounter, actorKey, otherKey = null) {
     const actor = encounter.actors[actorKey];
     const relation = own(encounter.relations, `${actorKey}>${otherKey}`);
     const ship = shipNow(actor);
+    const gained = actor.statuses ?? [];
+    const known = new Set(gained.map((s) => normName(s.name)));
+    const listed = shipConditions(ship).filter((name) => !known.has(normName(name))).map((name) => ({ name }));
     return {
         aboard: true, circumstances: circumstancesNow(encounter, actor), toggles: ship?.toggles ?? actor.toggles ?? {},
         ...(ship ? { damaged: ship.damaged } : {}),
         distance: relation?.range ?? null, arc: relation?.arc ?? null,
-        statuses: actor.statuses, pools: actor.pools, counters: actor.counters,
+        statuses: [...gained, ...listed], pools: actor.pools, counters: actor.counters,
     };
 }
 

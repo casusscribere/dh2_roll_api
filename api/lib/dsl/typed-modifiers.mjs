@@ -241,16 +241,16 @@ export function targetLabel(t, registers = null) {
 }
 const RECEIVER_LABEL = { crew: 'the crew', squadrons: 'its squadrons', allies: 'allied ships', enemies: 'enemy ships', ships: 'all ships', other_ships: 'all other ships' };
 const AURA = new Set(['allies', 'enemies', 'ships', 'other_ships']);
-/** The single conditions of a stored condition, in order. */
-export const conditionAtoms = (c, out = []) => {
-    if (!c) return out;
-    if (c.all || c.any) (c.all ?? c.any).forEach((x) => conditionAtoms(x, out));
-    else if (c.not) conditionAtoms(c.not, out);
-    else out.push(c);
-    return out;
+/** The single conditions of a stored condition, in order, each with whether it is negated. */
+const signedAtoms = (c, negated = false) => {
+    if (!c) return [];
+    if (c.all || c.any) return (c.all ?? c.any).flatMap((x) => signedAtoms(x, negated));
+    return c.not ? signedAtoms(c.not, !negated) : [{ atom: c, negated }];
 };
+/** The single conditions of a stored condition, in order. */
+export const conditionAtoms = (c) => signedAtoms(c).map((x) => x.atom);
 
-/** The printed name of a stored condition other than a toggle. */
+/** The printed name of a single stored condition. */
 function gateLabel(x, registers) {
     const lab = (kind, id) => registers?.get(kind, id)?.label ?? id;
     if (x.is) return titled(x.is);
@@ -270,9 +270,10 @@ function gateLabel(x, registers) {
 export function typedItem(a, { delta, min = null, registers = null }) {
     const t = a.target, inner = t.kind === 'incoming' ? t.of : t;
     const target = t.kind === 'incoming' ? { kind: 'incoming', of: plainTarget(t.of) } : plainTarget(t);
-    const atoms = conditionAtoms(a.condition);
-    const gates = atoms.filter((x) => !x.toggle).map((x) => gateLabel(x, registers));
-    const toggles = atoms.filter((x) => x.toggle).map((x) => x.label);
+    const atoms = signedAtoms(a.condition);
+    const printed = (list) => list.map(({ atom, negated }) => `${negated ? 'not ' : ''}${gateLabel(atom, registers)}`);
+    const gates = printed(atoms.filter((x) => !x.atom.toggle));
+    const toggles = printed(atoms.filter((x) => x.atom.toggle));
     const recv = a.receiver && a.receiver.kind !== 'ship' ? a.receiver : null;
     return {
         target: a.label ?? targetLabel(t, registers), delta, set: null, text: a.text ?? null,

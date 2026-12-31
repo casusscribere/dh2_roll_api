@@ -302,6 +302,24 @@ test('playState gathers what a stored condition may ask', () => {
     assert.deepEqual(playState(doc, 'a', 'c'), { ...shared, distance: null, arc: null });
 });
 
+test('status() in a typed modifier and has_condition() answer from the same conditions', () => {
+    const lost = (name, prepare = () => {}, more = {}) => {
+        const run = start({ ship: { ...build(), ...more, modifierSources: [{ name: 'Orders', refs: [], kind: 'other' }] }, extra: `register status { "${name}" }
+ship "Typed" { on ship_build.MODIFIERS when status("${name}") then modify loss("morale") -1 }
+ship "Event" { on ship_change.BEFORE when change.is("morale") and has_condition("${name}") then reduce change by 2 }` });
+        prepare(run);
+        return applyEffect(run, 'a', loseMorale).amount;
+    };
+    assert.equal(lost('Lamed'), 5);
+    assert.equal(lost('Lamed', undefined, { conditions: ['lamed'] }), 2);        // one the build lists
+    assert.equal(lost('Lamed', (run) => applyEffect(run, 'a', { kind: 'status', name: 'Lamed' })), 2);
+    assert.equal(lost('Fire Aboard', (run) => applyEffect(run, 'a', flag(NAMED('Invented Plate'), 'on_fire'))), 2);
+
+    const both = start({ ship: { ...build(), conditions: ['Lamed', 'Adrift'] } });
+    applyEffect(both, 'a', { kind: 'status', name: 'lamed', value: 2 });
+    assert.deepEqual(playState(both.encounter, 'a').statuses, [{ name: 'lamed', severity: 2, duration: null }, { name: 'Adrift' }]);
+});
+
 test('a circumstance of the encounter and one of the ship both hold in play', () => {
     const extra = 'register circumstance { "fog", "warp" }\n'
         + 'ship "Fog" { on ship_build.MODIFIERS when in("fog") then modify loss("morale") -1 }\nship "Warp" { on ship_build.MODIFIERS when in("warp") then modify loss("morale") -1 }\n'
