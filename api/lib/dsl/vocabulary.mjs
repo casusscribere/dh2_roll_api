@@ -264,6 +264,10 @@ const factsOf = (c) => c.facts ?? c.ship?.facts ?? null;
 const CLASS_WORDS = { t: 'transport', r: 'raider', f: 'frigate', lc: 'light_cruiser', c: 'cruiser', bc: 'battlecruiser', gc: 'grand_cruiser' };
 /** Slot names and hull classes a rule may name (checked at compile time by slot() / hull_at_least() / hull_at_most()). */
 export const SLOT_NAMES = ['prow', 'dorsal', 'port', 'starboard', 'keel', 'aft', 'essential', 'supplemental'];
+/** The slots a `declare builtin … at "prow,port"` names: lower case, each once. */
+export const slotsOf = (at) => [...new Set(String(at ?? '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean))];
+/** The most it may name: as many as there are. */
+export const MAX_BUILTIN_SLOTS = SLOT_NAMES.length;
 export const HULL_CLASSES = ['transport', 'raider', 'frigate', 'light_cruiser', 'cruiser', 'battlecruiser', 'grand_cruiser'];
 const hullRank = (c) => { const a = HULL_CLASSES.indexOf(classWord(c.ship?.category ?? '')); return a >= 0 ? a : HULL_CLASSES.indexOf(classWord(c.ship?.hull?.hullClass ?? '')); };
 const classWord = (x) => { const k = String(x).trim().toLowerCase().replace(/[\s-]+/g, '_'); return CLASS_WORDS[k] ?? k; };

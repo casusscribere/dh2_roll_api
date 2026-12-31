@@ -309,7 +309,7 @@ export function shipFindings(registry, ship, { index = null, system = 'rt1', fac
 const MAX_LISTED = 10;
 /** The automatic check every `declare builtin` brings (R1): the ship has that many of the record (by id), working,
  *  in the slots named. Engine mechanism: the rule declares WHAT the hull comes with; this counts. Each built-in takes one
- *  from the budget of `work`, and so does each part of its record, before it is looked at. */
+ *  from the budget of `work`, and so does each part of its record and each slot it names, before it is looked at. */
 export function builtInFindings(ship, facts, work = null) {
     const out = [], byRecord = new Map();
     if (!facts?.builtIns?.length) return out;
@@ -322,8 +322,8 @@ export function builtInFindings(ship, facts, work = null) {
     const disabled = (p) => p.working === false || !!p.disabled || ['unpowered', 'damaged', 'destroyed'].includes(String(p.state ?? '').toLowerCase());
     for (const b of facts.builtIns) {
         if (isSpent(work)) return out;
-        const mine = byRecord.get(b.ref) ?? [];
-        if (work) work.n += 1 + mine.length;
+        const mine = byRecord.get(b.ref) ?? [], at = b.at ?? [];
+        if (work) work.n += 1 + mine.length + at.length;
         const working = mine.filter((p) => !disabled(p)).length;
         const label = brief(b.name ?? mine[0]?.name ?? b.ref, 200);
         const who = b.source ? brief(String(b.source).replace(/^Special rule: /, '')) : 'Built in';
@@ -331,12 +331,14 @@ export function builtInFindings(ship, facts, work = null) {
             addTo({ kind: 'built_in', message: `${who}: the hull comes with ${b.count} × ${label}${b.power != null ? ` (${b.power} Power each)` : ''}; this ship has ${working} working.`,
                 value: working, expected: b.count, field: label, source: null, part: null, partIndex: null, rule: b.rule ? brief(b.rule, 240) : null });
         }
-        if (b.at?.length) {
-            const wrong = mine.filter((p) => !b.at.includes(String(p.location ?? '').toLowerCase()));
-            const listed = (none) => [...wrong.slice(0, MAX_LISTED).map((p) => brief(p.location || none)),
-                ...(wrong.length > MAX_LISTED ? [`and ${wrong.length - MAX_LISTED} more`] : [])].join(', ');
-            if (wrong.length) addTo({ kind: 'built_in', message: `${who}: ${label} belongs in the ${b.at.join(' / ')} slot${b.at.length > 1 ? 's' : ''}; fitted at ${listed('—')}.`,
-                value: listed(''), expected: b.at.join(','), field: `${label} slot`, source: null, part: null, partIndex: null, rule: b.rule ? brief(b.rule, 240) : null });
+        if (at.length) {
+            const slots = new Set(at);
+            const wrong = mine.filter((p) => !slots.has(String(p.location ?? '').toLowerCase()));
+            const listed = (list, separator) => [...list.slice(0, MAX_LISTED).map((x) => brief(x)),
+                ...(list.length > MAX_LISTED ? [`and ${list.length - MAX_LISTED} more`] : [])].join(separator);
+            const places = (none) => listed(wrong.map((p) => p.location || none), ', ');
+            if (wrong.length) addTo({ kind: 'built_in', message: `${who}: ${label} belongs in the ${listed(at, ' / ')} slot${at.length > 1 ? 's' : ''}; fitted at ${places('—')}.`,
+                value: places(''), expected: listed(at, ','), field: `${label} slot`, source: null, part: null, partIndex: null, rule: b.rule ? brief(b.rule, 240) : null });
         }
     }
     return out;

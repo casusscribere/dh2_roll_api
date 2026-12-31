@@ -540,8 +540,8 @@ test('each built-in declared costs work before it is looked at, with the parts i
     const { facts } = buildShip(registry, ship);
     assert.equal(facts.builtIns.length, 20);
     const told = (max) => { const work = { n: 0, max }; return [builtInFindings(ship, facts, work).length, work.n]; };
-    assert.deepEqual(told(1e6), [40, 20 * (1 + 10 + 2)]);                          // the built-in, its ten parts, its two findings
-    assert.deepEqual([told(0), told(1), told(13), told(14)], [[0, 0], [0, 11], [2, 13], [2, 24]]);
+    assert.deepEqual(told(1e6), [40, 20 * (1 + 10 + 1 + 2)]);                      // the built-in, its ten parts, its slot, its two findings
+    assert.deepEqual([told(0), told(1), told(14), told(15)], [[0, 0], [0, 12], [2, 14], [2, 26]]);
     assert.equal(builtInFindings(ship, facts).length, 40);
     const cut = buildShip(registry, ship, { work: { n: 0, max: 30 } }).findings;
     assert.deepEqual([cut.filter((f) => f.kind === 'work_limit').length, cut.filter((f) => f.kind === 'built_in').length < 10], [1, true]);
@@ -560,4 +560,21 @@ test('a check names a part by its place in the list when its index is no whole n
     const registry = new Registry().addAll(compile('component "V" { meta { ref "inv:c" } on ship_build.VALIDATE then declare finding "odd" "Look" }'));
     const at = (index) => buildShip(registry, { hull: { stats: null }, parts: [{ name: 'A', refs: [] }, { name: 'B', refs: ['inv:c'], index }] }).findings[0].partIndex;
     assert.deepEqual([undefined, null, 7, 0, 'x', 1.5, -1, { long: 'x' }].map(at), [1, 1, 7, 0, 1, 1, 1, 1]);
+});
+
+test('the slots of a built-in are at most eight, each kept once, and a finding lists only some of a longer list', () => {
+    const rule = (at) => `hull "H" { on ship_build.HULL then declare builtin "inv:x" at "${at}" }`;
+    const parts = [{ name: 'P', ref: 'inv:x', location: 'keel', working: true }];
+    const built = (at) => buildShip(new Registry().addAll(compile(rule(at))), { hull: { stats: null }, parts });
+    assert.deepEqual(built('Prow, port,prow').facts.builtIns[0].at, ['prow', 'port']);
+    const eight = Array.from({ length: 8 }, (_, i) => `s${i}`);
+    assert.equal(built([...eight, 's0'].join(',')).facts.builtIns[0].at.length, 8);
+    assert.throws(() => compile(rule([...eight, 's8'].join(','))), /names 9 slots \(at most 8\)/);
+    assert.throws(() => compile(`keyword "K" { builtin "inv:x" at "${[...eight, 's8'].join(',')}" }`), /names 9 slots/);
+    // facts a caller brings are not compiled
+    const work = { n: 0, max: 1e6 };
+    const [found] = builtInFindings({ parts }, { builtIns: [{ ref: 'inv:x', count: 1, at: Array.from({ length: 5000 }, (_, i) => `slot${i}${'x'.repeat(200)}`) }] }, work);
+    assert.equal(work.n, 1 + 1 + 5000 + 1);
+    assert.match(found.message, / and 4990 more slots; fitted at keel\.$/);
+    assert.ok(JSON.stringify(found).length < 2500);
 });

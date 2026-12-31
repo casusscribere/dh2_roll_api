@@ -20,7 +20,7 @@
  */
 import { tokenize, DslError } from './tokenizer.mjs';
 import { TARGET_KINDS, RECEIVER_KINDS, REGISTER_KINDS, LOSS_POOLS, COUNTER_RESETS, usesPlayConditions } from './typed-modifiers.mjs';
-import { COMPONENT_STATES, EFFECT_ACTIONS } from './vocabulary.mjs';
+import { COMPONENT_STATES, EFFECT_ACTIONS, MAX_BUILTIN_SLOTS, slotsOf } from './vocabulary.mjs';
 import { CHECKPOINTS } from '../pipeline.mjs';
 
 // Canonical rule kinds (dsl 3 — the v1 aliases status/generic/rule were removed;
@@ -1157,7 +1157,12 @@ class Parser {
                     const a = { type: 'Action', action: 'declare_builtin', ref, count: null, at: null, power: null, space: null, locked: false, name: null, text: null };
                     for (;;) {
                         if (this.isKw('count')) { this.next(); a.count = this.parseExpr(); }
-                        else if (this.isKw('at')) { this.next(); a.at = this.expectString('slot locations, e.g. "port,starboard"'); }
+                        else if (this.isKw('at')) {
+                            this.next();
+                            a.at = this.expectString('slot locations, e.g. "port,starboard"');
+                            const n = slotsOf(a.at).length;
+                            if (n > MAX_BUILTIN_SLOTS) throw this.err(`declare builtin: 'at' names ${n} slots (at most ${MAX_BUILTIN_SLOTS})`);
+                        }
                         else if (this.isKw('power')) { this.next(); a.power = this.parseExpr(); }
                         else if (this.isKw('space')) { this.next(); a.space = this.parseExpr(); }
                         else if (this.isKw('locked')) { this.next(); a.locked = true; }

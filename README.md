@@ -7,7 +7,7 @@ Minimalist API + HTML front-end for Dark Heresy 2e d100 tests and weapon damage 
 ```
 npm install
 npm start          # Express dev server → http://localhost:3210
-npm test           # 1405 tests (engine + pipeline + DSL + docs + rules content + character schema v3/adapters + Foundry actor mapper + phase0–5 suites + fire modes + ammo + name normalization + dependencies + campaign roster + crit table + weapon data + HTTP endpoints + prose + script coverage)
+npm test           # 1406 tests (engine + pipeline + DSL + docs + rules content + character schema v3/adapters + Foundry actor mapper + phase0–5 suites + fire modes + ammo + name normalization + dependencies + campaign roster + crit table + weapon data + HTTP endpoints + prose + script coverage)
 npm run build:static   # bundle a server-free build → ./docs (for GitHub Pages)
 npm run serve:static   # preview ./docs as Pages would → http://localhost:8080 (no API)
 npm run build:engine-lib # bundle the engine as a host-agnostic library → ./dist (vendored by rogue-trader-2e)

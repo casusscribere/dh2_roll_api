@@ -16,7 +16,7 @@ import { qualityLevel } from '../rules/_util.mjs';
 import { DslError } from './tokenizer.mjs';
 import {
     FLAT_FACTS, FLAT_FUNCTIONS, SCOPED_FACTS, SCOPED_FUNCTIONS, SCOPE_NAMES, nameOf,
-    SLOT_DEFS, FLAG_DEFS, SHIP_ACTIONS, emptyShipFacts, shipInstead, verbOf,
+    SLOT_DEFS, FLAG_DEFS, SHIP_ACTIONS, emptyShipFacts, shipInstead, slotsOf, verbOf,
 } from './vocabulary.mjs';
 
 /** Read-only facts (unscoped + legacy aliases) — DERIVED from vocabulary.mjs
@@ -314,7 +314,7 @@ export function applyAction(action, ctx, meta = {}) {
             const num = (n) => (n ? evalNode(n, ctx) : null);
             if (action.action === 'declare_builtin') {
                 facts.builtIns.push({ ref: action.ref, count: num(action.count) ?? 1,
-                    at: action.at ? String(action.at).split(',').map((x) => x.trim().toLowerCase()).filter(Boolean) : [],
+                    at: slotsOf(action.at),
                     power: num(action.power), space: num(action.space) ?? 0, locked: !!action.locked, name: action.name, text: action.text, ...src });
             } else if (action.action === 'declare_counts_as') {
                 facts.grants.push({ cls: String(action.cls).toLowerCase(), forType: action.forType, text: action.text, ...src });
