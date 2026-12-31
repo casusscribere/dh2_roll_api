@@ -21,7 +21,7 @@ import { applyAction } from './dsl/interpreter.mjs';
 import { normName } from './rules/_util.mjs';
 import { resolveTable } from './tables.mjs';
 import { rollTest } from './engine.mjs';
-import { d } from './dice.mjs';
+import { MAX_DICE, d } from './dice.mjs';
 
 /** A chain holds at most this many changes, the first included. */
 export const MAX_CHAIN_DEPTH = 8;
@@ -113,7 +113,7 @@ function rolledModifier(entry, name, rng) {
     const dice = entry.typed.dice;
     if (!dice) return entry;
     let sum = 0;
-    for (let i = 0; i < dice.count; i++) sum += d(dice.sides, rng, `modifier:${name}`);
+    for (let i = 0; i < Math.min(dice.count, MAX_DICE); i++) sum += d(dice.sides, rng, `modifier:${name}`);
     return { ...entry, delta: (dice.negative ? -sum : sum) + dice.bonus };
 }
 

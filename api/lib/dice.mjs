@@ -3,6 +3,12 @@
  * this is mechanism only (the engine layer), safe to share with every flow.
  */
 
+/** The most dice, and the most sides, one dice literal may have (`100d1000`). */
+export const MAX_DICE = 100;
+export const MAX_SIDES = 1000;
+/** The most dice one request may roll. */
+export const MAX_ROLLS = 10000;
+
 /** Roll a single dN. RNG is injectable so the engine stays deterministically
  *  testable. `sides`/`label` are passed to the rng so a tracing rng (rollScript)
  *  can record what each roll was for; Math.random and the test rng ignore them. */
@@ -51,6 +57,8 @@ function facesByLabel(forced) {
  * Returns the fraction that makes `d(sides)` yield the chosen face, so it
  * composes with the existing engine.
  *
+ * It throws rather than roll more than MAX_ROLLS dice.
+ *
  * `.unused()` lists what was supplied but forced no die: each label with a face
  * left over, or each position as `#<trace index>`.
  */
@@ -66,6 +74,7 @@ export function rollScript(forced = [], base = Math.random) {
     const trace = [];
     const fn = (sides = 100, label = '') => {
         const index = trace.length;
+        if (index >= MAX_ROLLS) throw new Error(`One request cannot roll more than ${MAX_ROLLS} dice`);
         const nth = rolled.get(label) ?? 0;
         rolled.set(label, nth + 1);
         const faces = byLabel ? byLabel.get(label) : forced;

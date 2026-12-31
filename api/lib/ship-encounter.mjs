@@ -9,6 +9,8 @@
  * directly, for setting a scene up, and derives again what depends on the edit. Whatever a request names that does not
  * exist (an actor, a pool, a component, a kind of effect, a field) is an error that names it, raised before anything changes.
  *
+ * `derived` on a ship is the engine's answer, for whoever reads the document: every call works it out again from the build.
+ *
  * `rules` in the signatures below = { dslKey, entry }: a compiled rule set and its key, as api-router.mjs keeps them.
  */
 import { CHECKPOINTS } from './pipeline.mjs';
@@ -60,26 +62,38 @@ function oneOf(x, list, what) {
     return x;
 }
 
-/** The names the rules of a set pass to a function: `named(entry, 'toggle')` for every toggle("…"). */
-function named(entry, fn) {
-    return entry.text.split('\u0000').flatMap((text) => {
+/** Functions by which a rule asks for a name its rule set need not register -> the kind of that name. */
+const ASKED_BY = { has_circumstance: 'circumstance', toggle: 'toggle' };
+/**
+ * The names a request may use, by kind, for a rule set: those it registers, with those its rules ask for by a function
+ * above. A kind the set registers nothing of is left out: any name goes. Worked out once, when the set is compiled
+ * (`entry.names`). -> { [kind]: Set }
+ */
+export function playNames(texts, registers) {
+    const names = Object.fromEntries(Object.entries(registers).map(([kind, entries]) => [kind, new Set(entries.map((e) => e.id))]));
+    for (const text of texts) {
         const tokens = tokenize(text);
-        return tokens.filter((t, i) => t.type === 'string' && tokens[i - 1]?.value === '(' && tokens[i - 2]?.value === fn).map((t) => t.value);
-    });
+        tokens.forEach((t, i) => {
+            if (t.type === 'string' && tokens[i - 1]?.value === '(') names[own(ASKED_BY, tokens[i - 2]?.value)]?.add(t.value);
+        });
+    }
+    return names;
 }
-/** A name of a kind the rule set registers: checked once it registers any. A name its rules ask for (`fn`) counts too. */
-function registeredAt(entry, kind, name, what, fn = null) {
+/** A name of a kind the rule set registers: checked once it registers any. */
+function registeredAt(entry, kind, name, what) {
     nameAt(name, what);
-    const known = (entry.registers?.[kind] ?? []).map((e) => e.id);
-    if (!known.length || known.includes(name) || (fn && named(entry, fn).includes(name))) return name;
-    return fail(`${what}: "${name}" is not a registered ${kind} (known: ${known.join(', ')})`);
+    if (!entry.names[kind] || entry.names[kind].has(name)) return name;
+    return fail(`${what}: "${name}" is not a registered ${kind} (known: ${entry.registers[kind].map((e) => e.id).join(', ')})`);
 }
 
+/** The most circumstances an environment may list. */
+const MAX_CIRCUMSTANCES = 100;
 function environmentOf(given, entry) {
     const { circumstances = [] } = only(given ?? {}, ['circumstances'], 'environment');
-    listAt(circumstances, 'environment.circumstances');
-    circumstances.forEach((c, i) => registeredAt(entry, 'circumstance', c, `environment.circumstances[${i}]`, 'has_circumstance'));
-    return { circumstances: [...circumstances] };
+    const n = listAt(circumstances, 'environment.circumstances').length;
+    if (n > MAX_CIRCUMSTANCES) fail(`environment.circumstances has ${n} entries (at most ${MAX_CIRCUMSTANCES})`);
+    circumstances.forEach((c, i) => registeredAt(entry, 'circumstance', c, `environment.circumstances[${i}]`));
+    return { circumstances: [...new Set(circumstances)] };
 }
 
 function relationOf(key, given, actors) {
@@ -117,7 +131,14 @@ function systemOf(system) {
     return system;
 }
 
-/** Refuse a document the engine cannot run, with the path of what is wrong. */
+/** Refuse a build the engine cannot derive. */
+function checkBuild(build, what) {
+    for (const field of ['parts', 'modifierSources']) if (build[field] !== undefined) listAt(build[field], `${what}.${field}`).forEach((x, i) => objectAt(x, `${what}.${field}[${i}]`));
+    const rating = build.crewRating ?? build.crew_rating;
+    if (!isBlank(rating)) numberAt(rating, `${what}.crewRating`);
+}
+
+/** Refuse a document the engine cannot run, with the path of what is wrong. `derived` is not looked at: it is never used. */
 function checkDocument(encounter, entry) {
     objectAt(encounter, 'encounter');
     if (encounter.schemaVersion !== SHIP_ENCOUNTER_VERSION || encounter.kind !== 'encounter') fail(`encounter must be a ship encounter (schemaVersion ${SHIP_ENCOUNTER_VERSION}, kind "encounter"); /api/encounter/new makes one`);
@@ -127,9 +148,9 @@ function checkDocument(encounter, entry) {
     for (const [key, actor] of Object.entries(objectAt(encounter.actors, 'encounter.actors'))) {
         const at = `encounter.actors.${key}`;
         if (objectAt(actor, at).type !== 'ship') fail(`${at}: only ships take part in this encounter (type ${show(actor.type)})`);
-        for (const field of ['build', 'derived', 'pools', 'components', 'counters', 'toggles', 'seats']) objectAt(actor[field], `${at}.${field}`);
-        for (const field of ['nominal', 'current']) objectAt(actor.derived[field], `${at}.derived.${field}`);
-        listAt(actor.derived.modifiers, `${at}.derived.modifiers`);
+        for (const field of ['build', 'pools', 'components', 'counters', 'toggles', 'seats']) objectAt(actor[field], `${at}.${field}`);
+        checkBuild(actor.build, `${at}.build`);
+        (actor.build.parts ?? []).forEach((p, i) => nameAt(p.uid, `${at}.build.parts[${i}].uid`));
         for (const pool of LOSS_POOLS) {
             for (const [field, n] of Object.entries(only(actor.pools[pool], ['cur', 'max'], `${at}.pools.${pool}`))) if (n !== null) numberAt(n, `${at}.pools.${pool}.${field}`);
         }
@@ -140,17 +161,19 @@ function checkDocument(encounter, entry) {
 }
 
 /**
- * A run over a copy of the request's encounter. Rules sent again (`dsl`) become the encounter's; when they are not those it
- * was derived under, every ship is derived again.
+ * A run over a copy of the request's encounter. Rules sent again (`dsl`) become the encounter's. Every ship is derived from
+ * its build first: what the request sent as `derived` is never used. A pool above the maximum that gives is brought down,
+ * with a `pool_capped` event.
  */
 function runOver(encounter, { dslKey, entry }, options = {}) {
     checkDocument(encounter, entry);
     const run = createRun({ ...options, encounter, rules: actorRules(entry, encounter), system: encounter.system });
     run.encounter.environment = environmentOf(run.encounter.environment, entry);
     run.encounter.relations ??= {};
-    if (run.encounter.dslKey !== dslKey) {
-        run.encounter.dslKey = dslKey;
-        for (const key of Object.keys(run.encounter.actors)) rederive(run, key, NO_EVENT);
+    run.encounter.dslKey = dslKey;
+    for (const key of Object.keys(run.encounter.actors)) {
+        run.encounter.actors[key].derived = null;
+        rederive(run, key, NO_EVENT);
     }
     return run;
 }
@@ -163,9 +186,7 @@ const resultOf = ({ encounter, events, findings, undecided, log, rng }) =>
 /** A copy of a build whose parts all have a uid: one without gets `p1`, `p2`, …, passing over those taken. -> { build, generated: { uid: part name } } */
 function withUids(given, what) {
     const build = structuredClone(objectAt(given, what));
-    for (const field of ['parts', 'modifierSources']) if (build[field] !== undefined) listAt(build[field], `${what}.${field}`).forEach((x, i) => objectAt(x, `${what}.${field}[${i}]`));
-    const rating = build.crewRating ?? build.crew_rating;
-    if (!isBlank(rating)) numberAt(rating, `${what}.crewRating`);
+    checkBuild(build, what);
     const taken = new Set((build.parts ?? []).map((p) => p.uid));
     const generated = {};
     let n = 0;
@@ -391,7 +412,7 @@ export function setShipEncounter(body, rules) {
     if (edits.some((field) => field !== 'seats' && field !== 'pools')) stale.add(body.actor);
     if (given('build')) generated = replaceBuild(run, body.actor, body.build, entry);
     if (given('toggles')) editMap(actor.toggles, body.toggles, 'toggles', (id, on) => {
-        registeredAt(entry, 'toggle', id, 'toggles', 'toggle');
+        registeredAt(entry, 'toggle', id, 'toggles');
         return typeof on === 'boolean' ? on : fail(`toggles.${id} must be true, false or null (received ${show(on)})`);
     });
     if (given('components')) for (const [uid, edit] of Object.entries(objectAt(body.components, 'components'))) {

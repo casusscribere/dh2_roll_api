@@ -46,7 +46,7 @@ import {
 import {
     emptyEncounter, encounterActor, tickEncounter, mergeActorState, harvestEngagement,
 } from './encounter.mjs';
-import { applyToShip, isShipEncounter, newShipEncounter, setShipEncounter, tickShipEncounter } from './ship-encounter.mjs';
+import { applyToShip, isShipEncounter, newShipEncounter, playNames, setShipEncounter, tickShipEncounter } from './ship-encounter.mjs';
 
 /** Built-in spec lists merged with any spec_list declarations the caller's
  *  campaign DSL carries (customRules — the D-L layer authors new weapon
@@ -112,7 +112,7 @@ const GET = {
 // --- /api/ship: an RT voidship through the ship_build pipeline -------------------------------------------------
 // The caller brings the rules (DSL packages: book, campaign, …). They are compiled once and kept by content, so later
 // calls send only the key the first one returned (`dslKey`). Ships are data; nothing here knows a voidship rule.
-// dslKey -> { text, registry, index, registers, actions }; the last few rule sets. The registry holds the set's effects
+// dslKey -> { text, registry, index, registers, names, actions }; the last few rule sets. The registry holds the set's effects
 // and roll_tables, `actions` its action declarations (look one up with findAction).
 // FNV-1a is fast but not collision-resistant (and the neutral bundle has no crypto), so an entry is reused only
 // when its rule text matches exactly, and every new rule set gets a key no other entry has: a crafted colliding rule
@@ -140,7 +140,7 @@ function shipRules(body) {
         const gone = (e) => reps.some(([id, ref]) => (id === e.qualifiedId || id === e.ruleId) && (ref === null || ref === e.ref));
         registry.addAll(effects.filter((e) => !gone(e)));
         registry.addTables(programs.flatMap(compileTables));      // a later file's table replaces an earlier one of the same name
-        SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry), registers: registers.toJSON(), actions: programs.flatMap((p) => compileActions(p, { fallback: 'rt1' })) });
+        SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry), registers: registers.toJSON(), names: playNames(body.dsl.map(String), registers.toJSON()), actions: programs.flatMap((p) => compileActions(p, { fallback: 'rt1' })) });
         while (SHIP_RULES.size > 4) SHIP_RULES.delete(SHIP_RULES.keys().next().value);
         return [key, SHIP_RULES.get(key)];
     }

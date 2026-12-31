@@ -5,6 +5,8 @@
  * nothing about rules, checkpoints or facts. See grammar.md for the token set.
  */
 
+import { MAX_DICE, MAX_SIDES } from '../dice.mjs';
+
 /** Parse/lex error carrying a source position for friendly UI reporting. */
 export class DslError extends Error {
     constructor(message, line, col) {
@@ -77,6 +79,7 @@ export function tokenize(src) {
                 advance(); // the 'd'
                 let sides = '';
                 while (i < s.length && isDigit(s[i])) { sides += s[i]; advance(); }
+                if (parseInt(intPart) > MAX_DICE || parseInt(sides) > MAX_SIDES) throw new DslError(`A dice literal has at most ${MAX_DICE} dice of at most ${MAX_SIDES} sides`, startLine, startCol);
                 tokens.push({ type: 'dice', count: parseInt(intPart), sides: parseInt(sides), line: startLine, col: startCol });
             } else {
                 tokens.push({ type: 'number', value: parseInt(intPart), line: startLine, col: startCol });

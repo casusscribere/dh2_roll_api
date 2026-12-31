@@ -269,6 +269,44 @@ ship "Dread" { on upkeep.ROUND_END then lose morale 3 }\n`;
     assert.deepEqual(amounts({ source: 'b' }), [[[2, 'b'], [3, 'b']], 0]);
 });
 
+test('the document\'s `derived` is never read: every route derives the ships from their builds', () => {
+    const encounter = fresh({ extra: 'ship "Dread" { on upkeep.ROUND_END then lose morale 3 }\n' });
+    const plant = { text: null, source: 'Planted', parsed: [{ stat: 'x', delta: 50, typed: { target: { kind: 'loss', name: 'morale' }, for: { kind: 'ship' }, dice: { count: 1e9, sides: 10, bonus: 0 } } }] };
+    const forged = structuredClone(encounter);
+    forged.actors.a.derived.modifiers.push(plant);
+    forged.actors.a.derived.current.speed = 99;
+    const bare = structuredClone(encounter);
+    for (const ship of Object.values(bare.actors)) delete ship.derived;
+    for (const [route, more] of [['apply', { actor: 'a', effects: ['lose morale 3'] }], ['set', { actor: 'a', pools: { morale: 50 } }], ['tick', {}]]) {
+        const honest = ok(route, { encounter, ...more });
+        assert.deepEqual(honest.encounter.actors.a.derived, encounter.actors.a.derived);
+        assert.deepEqual(ok(route, { encounter: forged, ...more }), honest, route);
+        assert.deepEqual(ok(route, { encounter: bare, ...more }), honest, route);
+    }
+    const over = structuredClone(encounter);
+    over.actors.a.pools.morale = { cur: 900, max: 900 };                          // nor is a maximum the build does not give
+    const out = apply(over, []);
+    assert.deepEqual([out.encounter.actors.a.pools.morale, out.events.map((e) => [e.kind, e.before, e.after])], [{ cur: 100, max: 100 }, [['pool_capped', 900, 100]]]);
+    const broken = (change) => { const doc = structuredClone(encounter); change(doc.actors.a.build); return { encounter: doc, actor: 'a', effects: [] }; };
+    refused('apply', broken((b) => { b.parts = 'x'; }), /actors\.a\.build\.parts must be an array/);
+    refused('apply', broken((b) => { delete b.parts[0].uid; }), /actors\.a\.build\.parts\[0\]\.uid must be a name/);
+});
+
+test('circumstances are kept once each, and at most 100 may be sent', () => {
+    const encounter = fresh({ extra: 'register circumstance { "fog" }\nship "Blind" { on ship_build.DERIVED when has_circumstance("murk") then set detection += 0 - 3 }\n' });
+    assert.deepEqual(set(encounter, { environment: { circumstances: ['fog', 'murk', 'fog'] } }).encounter.environment, { circumstances: ['fog', 'murk'] });
+    assert.equal(set(encounter, { environment: { circumstances: Array(100).fill('fog') } }).encounter.environment.circumstances.length, 1);
+    refused('set', { encounter, environment: { circumstances: Array(101).fill('fog') } }, /environment\.circumstances has 101 entries \(at most 100\)/);
+    refused('set', { encounter, environment: { circumstances: ['fgo'] } }, /"fgo" is not a registered circumstance/);
+});
+
+test('the dice of one effect, and of one request, have a limit', () => {
+    const encounter = fresh();
+    refused('apply', { encounter, actor: 'a', effects: ['lose morale 101d6'] }, /at most 100 dice/);
+    assert.equal(apply(encounter, ['lose morale 100d6']).rollTrace.length, 100);
+    refused('apply', { encounter, actor: 'a', effects: Array(101).fill('lose morale 100d6') }, /more than 10000 dice/);
+});
+
 // --- set -------------------------------------------------------------------------
 const set = (encounter, more) => ok('set', { encounter, ...more });
 

@@ -5,7 +5,8 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { d, rollScript, seededRng } from '../lib/dice.mjs';
+import { d, MAX_DICE, MAX_ROLLS, MAX_SIDES, rollScript, seededRng } from '../lib/dice.mjs';
+import { compile } from '../lib/dsl/compiler.mjs';
 import { dispatch } from '../lib/api-router.mjs';
 import { engageAttackRoll, resolveEngagement } from '../lib/engine.mjs';
 import { buildRegistry } from '../lib/rules/index.mjs';
@@ -144,6 +145,22 @@ test('every rolling route takes a seed, alone or beside forcedRolls', () => {
     const bad = dispatch('POST', '/api/test', { target: 40, seed: 'abc' });
     assert.equal(bad.status, 400);
     assert.match(bad.body.error, /seed/);
+});
+
+test('one request rolls at most MAX_ROLLS dice', () => {
+    const rng = rollScript();
+    for (let i = 0; i < MAX_ROLLS; i++) rng(6);
+    assert.throws(() => rng(6), /more than 10000 dice/);
+    assert.equal(rng.trace.length, MAX_ROLLS);
+    const res = dispatch('POST', '/api/damage', { formula: `${MAX_ROLLS + 1}d10` });
+    assert.equal(res.status, 400);
+    assert.match(res.body.error, /more than 10000 dice/);
+});
+
+test('a dice literal in a rule has at most 100 dice and 1000 sides', () => {
+    const rule = (dice) => `talent "T" { on DAMAGE_MODS then add modifier "x" = ${dice} }`;
+    assert.equal(compile(rule(`${MAX_DICE}d${MAX_SIDES}`)).length, 1);
+    for (const dice of ['101d6', '1d1001', '99999999999999999999d6']) assert.throws(() => compile(rule(dice)), { name: 'DslError', message: /at most 100 dice of at most 1000 sides.*line 1, col/ });
 });
 
 test('a blank seed is no seed; anything that is no number is refused', () => {

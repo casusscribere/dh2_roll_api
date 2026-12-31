@@ -8,7 +8,7 @@ import { applyEffect, createRun, MAX_CHAIN_DEPTH, MAX_RUN_EVENTS } from '../lib/
 import { compile, compileRegisters, compileTables } from '../lib/dsl/compiler.mjs';
 import { Registry } from '../lib/pipeline.mjs';
 import { shipModifiers } from '../lib/ship-build.mjs';
-import { rollScript } from '../lib/dice.mjs';
+import { MAX_DICE, rollScript } from '../lib/dice.mjs';
 import { riggedDice, d100, die } from './helpers.mjs';
 
 const before = (name, then, when = '') => `ship "${name}" { on ship_change.BEFORE ${when ? `when ${when} ` : ''}then ${then} }\n`;
@@ -271,6 +271,15 @@ test('a die-valued modifier is rolled into the loss, under its own label', () =>
     assert.equal(loss('-1d5 min 2', 5, 4), 2);                                   // the same formula, minimum included
     assert.equal(loss('+1d5+1', 3, 4), 8);
     assert.equal(loss('-1d5+1', 3, 4), 2);                                       // -3 + 1
+});
+
+test('a modifier list that did not come from the rules rolls no more than the most dice a literal may have', () => {
+    const run = start();
+    const odds = { delta: 0, typed: { target: { kind: 'loss', name: 'morale' }, for: { kind: 'ship' }, dice: { count: 1e9, sides: 5, bonus: 0 } } };
+    run.rules.modifiersFor = () => [odds];
+    run.rng = rollScript({}, () => 0);
+    assert.equal(applyEffect(run, 'a', lose('morale', 0)).amount, MAX_DICE);
+    assert.equal(run.rng.trace.length, MAX_DICE);
 });
 
 test('a modifier whose condition the state does not answer is listed, not counted', () => {

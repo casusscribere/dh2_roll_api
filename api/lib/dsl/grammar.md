@@ -226,7 +226,7 @@ factor      = "(" expr ")" | value ;
 ### Tokens
 - `IDENT` — `[A-Za-z_][A-Za-z0-9_]*`
 - `NUMBER` — non-negative integer (negatives come from unary `-`)
-- `DICE` — `INT "d" INT`, e.g. `1d10` (rolled at apply time via the injected RNG)
+- `DICE` — `INT "d" INT`, e.g. `1d10`, at most 100 dice of at most 1000 sides (rolled at apply time via the injected RNG)
 - `STRING` — `"..."` or `'...'`, with `\` escapes
 - `BOOL` — `true` | `false`
 - operators `== != >= <= += => > < = + - * /`; punctuation `{ } ( ) , ; : .`
