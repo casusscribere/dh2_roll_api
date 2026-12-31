@@ -38,9 +38,11 @@ export const MAX_RUN_EVENTS = 200;
  * Two more are optional: `registers` (Registers.toJSON(): a counter it does not list cannot be changed) and
  * `derive(run, actorKey, event)`, called when a status of an actor with a build came or went.
  * inputs = what the caller chose for this resolution ({ component: uid, seatTarget: n, … }).
+ * relation = what the caller says of the way to the source of the run's effects ({ range?, arc? }): it goes over the
+ * relation the encounter declares, for this run only.
  */
-export function createRun({ encounter, rules, rng = Math.random, system = 'dh2', inputs = {} }) {
-    return { encounter: structuredClone(encounter), events: [], log: [], findings: [], undecided: [], rng, system, rules, inputs };
+export function createRun({ encounter, rules, rng = Math.random, system = 'dh2', inputs = {}, relation = null }) {
+    return { encounter: structuredClone(encounter), events: [], log: [], findings: [], undecided: [], rng, system, rules, inputs, relation };
 }
 
 const isAmount = (n) => Number.isFinite(n) && n >= 0;
@@ -78,16 +80,22 @@ export function shipNow(actor) {
 export const circumstancesNow = (encounter, { build }) =>
     [...new Set([...(encounter.environment?.circumstances ?? []), ...(build?.circumstances ?? build?.situations ?? [])])];
 
+/** The relation of an actor to another, as declared, with what `over` gives in place of its fields; null when neither says. */
+function relationNow(encounter, actorKey, otherKey, over) {
+    const declared = own(encounter.relations, `${actorKey}>${otherKey}`);
+    return declared || over ? { ...declared, ...over } : null;
+}
+
 /**
  * The state of play the stored conditions of an actor's typed modifiers are read against (selectModifiers, evalCondition).
  * `damaged` and `toggles` are those of `shipNow`; `damaged` is left out for an actor with no build, so that a question about
  * its parts stays undecided. `statuses` are those gained in play, then by name alone every other condition has_condition()
  * finds on the ship (those its build lists, Fire Aboard). `distance` and `arc` come from the declared relation of the
- * actor to `otherKey`, null when there is none.
+ * actor to `otherKey`, with what `over` gives in place of its fields; null when neither says.
  */
-export function playState(encounter, actorKey, otherKey = null) {
+export function playState(encounter, actorKey, otherKey = null, over = null) {
     const actor = encounter.actors[actorKey];
-    const relation = own(encounter.relations, `${actorKey}>${otherKey}`);
+    const relation = relationNow(encounter, actorKey, otherKey, over);
     const ship = shipNow(actor);
     const gained = actor.statuses ?? [];
     const known = new Set(gained.map((s) => normName(s.name)));
@@ -123,7 +131,7 @@ function chainStopped(run, actorKey, effect, chain) {
 /** The actor's typed modifiers that answer a query, their dice rolled. Those the state leaves undecided go to the run.
  *  -> { entries, min, undecided } */
 function typedModifiers(run, actorKey, query, source) {
-    const { entries, min, undecided } = selectModifiers(run.rules.modifiersFor(actorKey, run.encounter), query, playState(run.encounter, actorKey, source));
+    const { entries, min, undecided } = selectModifiers(run.rules.modifiersFor(actorKey, run.encounter), query, playState(run.encounter, actorKey, source, run.relation));
     run.undecided.push(...undecided);
     return { entries: entries.map((e) => rolledModifier(e, query.name, run.rng)), min, undecided };
 }
@@ -149,6 +157,7 @@ function kernelContext(run, actorKey, { source, change = null, part = null, args
         kernel: true, raised: [], effects: [], findings: run.findings, log: run.log, rng: run.rng, system: run.system,
         actor, statuses: actor.statuses, circumstances: circumstancesNow(run.encounter, actor), change, part, params: args,
         ship: inPlay(actor), sourceShip: inPlay(sourceActor),            // the `ship` and `source` scopes
+        relation: relationNow(run.encounter, actorKey, source, run.relation),
     });
 }
 
@@ -198,17 +207,17 @@ function runRules(run, checkpoint, actorKey, event, change, { source, chain, rep
 }
 
 /** Run the rules that reach the actor at an upkeep checkpoint, all on the state as the phase found it, then apply what they
- *  raised, in order. */
-export function runUpkeep(run, checkpoint, actorKey) {
-    const { raised } = runRules(run, checkpoint, actorKey, null, null, { source: null, chain: [], replaced: [], indirect: false });
-    for (const { record, by, ...from } of raised) applyEffect(run, actorKey, record, { chain: [by], ...from });
+ *  raised, in order. `source`: the key of the actor their effects count as coming from, if any. */
+export function runUpkeep(run, checkpoint, actorKey, { source = null } = {}) {
+    const { raised } = runRules(run, checkpoint, actorKey, null, null, { source, chain: [], replaced: [], indirect: false });
+    for (const { record, by, ...from } of raised) applyEffect(run, actorKey, record, { source, chain: [by], ...from });
 }
 
 /** Run one parsed action on an actor on its own, as no rule's, and apply what it raises. `label` names the dice it rolls. */
-export function applyStatement(run, actorKey, action, label) {
-    const ctx = kernelContext(run, actorKey, { source: null });
+export function applyStatement(run, actorKey, action, label, { source = null } = {}) {
+    const ctx = kernelContext(run, actorKey, { source });
     applyAction(action, ctx, { ruleName: label });
-    for (const record of ctx.raised) applyEffect(run, actorKey, record);
+    for (const record of ctx.raised) applyEffect(run, actorKey, record, { source });
 }
 
 /** Record a new event of an effect; `fields` are those of its kind. */
@@ -371,15 +380,28 @@ function rollOnTable(run, actorKey, effect, opts) {
     return event;
 }
 
-/** `require_test`: a d100 test against the seat the caller chose, else the crew, then what its result leads to. With neither
- *  it is rolled against 0, and a finding says so. */
+/** The Crew Rating of an actor as it stands: what its build states (`crewRating`), with the modifiers that count now.
+ *  -> { rating, undecided }; `rating` is null when the build states none. */
+function crewRating(run, actorKey, source) {
+    const { build } = run.encounter.actors[actorKey];
+    const base = build?.crewRating ?? build?.crew_rating ?? null;
+    if (!Number.isFinite(base)) return { rating: base, undecided: [] };
+    const { entries, undecided } = typedModifiers(run, actorKey, { kind: 'stat', name: 'crew_rating' }, source);
+    return { rating: base + sumOf(entries), undecided };
+}
+
+/** `require_test`: a d100 test, then what its result leads to. Its target is the seat target the caller chose, else the
+ *  rating set on the crew's seat, else the ship's Crew Rating now. With none of them it is rolled against 0, and a finding
+ *  says so. */
 function takeTest(run, actorKey, effect, opts) {
     const skill = effect.characteristic, declared = effect.value ?? 0;
     if (!Number.isFinite(declared)) {
         run.findings.push({ kind: 'bad_amount', actor: actorKey, skill, amount: declared });
         return null;
     }
-    const given = run.inputs.seatTarget ?? run.encounter.actors[actorKey].seats?.crew?.crew_rating ?? null;
+    const seat = run.inputs.seatTarget ?? run.encounter.actors[actorKey].seats?.crew?.crew_rating ?? null;
+    const rated = seat === null ? crewRating(run, actorKey, opts.source) : null;
+    const given = rated ? rated.rating : seat;
     if (given === null) run.findings.push({ kind: 'no_test_target', actor: actorKey, skill });
     const target = given ?? 0;
     if (!Number.isFinite(target)) {
@@ -387,7 +409,7 @@ function takeTest(run, actorKey, effect, opts) {
         return null;
     }
     const [ship, crew] = ['ship', 'crew'].map((receiver) => typedModifiers(run, actorKey, { kind: 'test', name: skill, receiver }, opts.source));
-    const undecided = [...ship.undecided, ...crew.undecided];
+    const undecided = [...(rated?.undecided ?? []), ...ship.undecided, ...crew.undecided];
     const t = rollTest({ target, modifiers: { declared, ship: sumOf(ship.entries), crew: sumOf(crew.entries) }, system: run.system, label: `test:${skill}` }, run.rng);
     const event = recordEvent(run, actorKey, 'test', { skill, roll: t.roll, target: t.target, modifiers: t.modifiers, modifiedTarget: t.modifiedTarget,
         success: t.success, dos: t.dos, dof: t.dof, outcome: t.success ? null : effect.onFail ?? null, ...(undecided.length ? { undecided } : {}) }, opts);

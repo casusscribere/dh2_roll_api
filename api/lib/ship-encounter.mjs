@@ -12,9 +12,9 @@
  * `rules` in the signatures below = { dslKey, entry }: a compiled rule set and its key, as api-router.mjs keeps them.
  */
 import { CHECKPOINTS } from './pipeline.mjs';
-import { applyEffect, applyStatement, createRun, own, playState, recordEvent, runUpkeep } from './kernel.mjs';
+import { applyEffect, applyStatement, createRun, own, recordEvent, runUpkeep } from './kernel.mjs';
 import { FLAG_FIELDS, PART_FIELDS, actorRules, newShipActor, rederive } from './ship-actor.mjs';
-import { LOSS_POOLS, RELATION_ARCS, Registers, selectModifiers } from './dsl/typed-modifiers.mjs';
+import { LOSS_POOLS, RELATION_ARCS, Registers } from './dsl/typed-modifiers.mjs';
 import { COMPONENT_STATES } from './dsl/vocabulary.mjs';
 import { checkPlayNames, compileRule } from './dsl/compiler.mjs';
 import { parseEffect } from './dsl/parser.mjs';
@@ -93,6 +93,19 @@ function relationOf(key, given, actors) {
     return { range, arc, facing };
 }
 
+/** One seat of a ship, as the caller sets it: the crew's, or that of a registered role. */
+function seatOf(seat, holder, entry, what) {
+    if (seat !== 'crew') registeredAt(entry, 'role', seat, what);
+    return { crew_rating: numberAt(only(holder, ['crew_rating'], `${what}.${seat}`).crew_rating, `${what}.${seat}.crew_rating`) };
+}
+
+/** The actor a request gives as the source of its effects, or null. */
+function sourceOf(source, encounter) {
+    if (isBlank(source)) return null;
+    if (typeof source !== 'string' || !own(encounter.actors, source)) fail(`source: unknown actor ${show(source)} (known: ${Object.keys(encounter.actors).join(', ')})`);
+    return source;
+}
+
 /** The actor a request names. */
 function actorAt(encounter, key) {
     const actor = typeof key === 'string' ? own(encounter.actors, key) : undefined;
@@ -151,6 +164,8 @@ const resultOf = ({ encounter, events, findings, undecided, log, rng }) =>
 function withUids(given, what) {
     const build = structuredClone(objectAt(given, what));
     for (const field of ['parts', 'modifierSources']) if (build[field] !== undefined) listAt(build[field], `${what}.${field}`).forEach((x, i) => objectAt(x, `${what}.${field}[${i}]`));
+    const rating = build.crewRating ?? build.crew_rating;
+    if (!isBlank(rating)) numberAt(rating, `${what}.crewRating`);
     const taken = new Set((build.parts ?? []).map((p) => p.uid));
     const generated = {};
     let n = 0;
@@ -161,17 +176,6 @@ function withUids(given, what) {
         generated[part.uid] = part.name ?? null;
     }
     return { build, generated };
-}
-
-/** Give the crew's seat the ship's Crew Rating, when its build states one: that number with what the ship's own modifiers
- *  add to it (`modify stat("crew_rating") +5`) as it is now. The seat then keeps it until it is edited. */
-function seatCrew(encounter, key, rules) {
-    const { build, seats } = encounter.actors[key];
-    const base = build.crewRating ?? build.crew_rating;
-    if (isBlank(base)) return;
-    numberAt(base, `The crewRating of ship '${key}'`);
-    const { total } = selectModifiers(rules.modifiersFor(key, encounter), { kind: 'stat', name: 'crew_rating' }, playState(encounter, key));
-    seats.crew = { ...seats.crew, crew_rating: base + total };
 }
 
 const NEW_FIELDS = ['dsl', 'dslKey', 'system', 'basis', 'ships', 'environment', 'relations'];
@@ -187,15 +191,14 @@ export function newShipEncounter(body, { dslKey, entry }) {
     const generatedUids = {};
     for (const [key, ship] of ships) {
         if (!/^[\w-]+$/.test(key) || key === '__proto__') fail(`ships: the key '${key}' may hold only letters, digits, '_' and '-'`);
-        only(ship, ['name', 'build'], `ships.${key}`);
+        only(ship, ['name', 'build', 'seats'], `ships.${key}`);
         const { build, generated } = withUids(ship.build, `ships.${key}.build`);
         const name = isBlank(ship.name) ? key : nameAt(ship.name, `ships.${key}.name`);
         encounter.actors[key] = newShipActor(build, entry, { name, system, houseRules: basis === 'campaign', environment });
+        editMap(encounter.actors[key].seats, ship.seats ?? {}, `ships.${key}.seats`, (seat, holder) => seatOf(seat, holder, entry, `ships.${key}.seats`));
         if (Object.keys(generated).length) generatedUids[key] = generated;
     }
     for (const [key, relation] of Object.entries(objectAt(body.relations ?? {}, 'relations'))) encounter.relations[key] = relationOf(key, relation, encounter.actors);
-    const rules = actorRules(entry, encounter);
-    for (const key of Object.keys(encounter.actors)) seatCrew(encounter, key, rules);
     return { dslKey, encounter, generatedUids };
 }
 
@@ -268,13 +271,13 @@ function readEffect(given, at, entry) {
         } catch (err) { fail(`${at} (${given}): ${err.message}`); }
         if (action.action === 'roll_on') tableAt(action.table, at, entry, action.row);
         if (action.onFailRollTable) tableAt(action.onFailRollTable, at, entry);
-        return (run, key) => applyStatement(run, key, action, STATEMENT);
+        return (run, key, opts) => applyStatement(run, key, action, STATEMENT, opts);
     }
     const { kind } = objectAt(given, at);
     const how = (typeof kind === 'string' ? own(EFFECTS, kind) : null) ?? fail(`${at}: unknown kind of effect ${show(kind)} (one of: ${EFFECT_RECORDS.join(', ')})`);
     only(given, ['kind', ...how.fields], at);
     how.check(given, at, entry);
-    return (run, key) => applyEffect(run, key, structuredClone(given));
+    return (run, key, opts) => applyEffect(run, key, structuredClone(given), opts);
 }
 
 function inputsOf(given, actor) {
@@ -289,14 +292,27 @@ function partAt(actor, uid, what) {
     return parts.find((p) => p.uid === uid) ?? fail(`${what}: '${actor.name}' has no component ${show(uid)} (known: ${parts.map((p) => p.uid).join(', ')})`);
 }
 
-const APPLY_FIELDS = ['encounter', 'actor', 'effects', 'inputs', 'dsl', 'forcedRolls', 'seed'];
+/** What a request says of the way from the ship to the source of its effects, for this request only: { distance, arc }, as
+ *  the fields of a declared relation. A field left out is not said. */
+function relationGiven(given, source, actorKey) {
+    if (isBlank(given)) return null;
+    if (source === null || source === actorKey) fail('relation needs a source: another ship, whose key goes in `source`');
+    const { distance, arc } = only(given, ['distance', 'arc'], 'relation');
+    if (!isBlank(distance)) numberAt(distance, 'relation.distance', 0);
+    if (!isBlank(arc)) oneOf(arc, RELATION_ARCS, 'relation.arc');
+    return { ...(isBlank(distance) ? {} : { range: distance }), ...(isBlank(arc) ? {} : { arc }) };
+}
+
+const APPLY_FIELDS = ['encounter', 'actor', 'source', 'relation', 'effects', 'inputs', 'dsl', 'forcedRolls', 'seed'];
 /** POST /api/encounter/apply -> { encounter, events, findings, undecided, log, rollTrace, unused } */
 export function applyToShip(body, rules, rng) {
     only(body, APPLY_FIELDS, 'the request');
     const run = runOver(body.encounter, rules, { rng });
     run.inputs = inputsOf(body.inputs, actorAt(run.encounter, body.actor));
+    const source = sourceOf(body.source, run.encounter);
+    run.relation = relationGiven(body.relation, source, body.actor);
     const effects = listAt(body.effects, 'effects').map((e, i) => readEffect(e, `effects[${i}]`, rules.entry));
-    for (const apply of effects) apply(run, body.actor);
+    for (const apply of effects) apply(run, body.actor, { source });
     return resultOf(run);
 }
 
@@ -385,11 +401,7 @@ export function setShipEncounter(body, rules) {
     if (given('statuses')) actor.statuses = statusList(body.statuses, entry);
     for (const key of stale) rederive(run, key, NO_EVENT);
 
-    if (given('build') && !actor.seats.crew) seatCrew(encounter, body.actor, run.rules);
-    if (given('seats')) editMap(actor.seats, body.seats, 'seats', (seat, holder) => {
-        if (seat !== 'crew') registeredAt(entry, 'role', seat, 'seats');
-        return { crew_rating: numberAt(only(holder, ['crew_rating'], `seats.${seat}`).crew_rating, `seats.${seat}.crew_rating`) };
-    });
+    if (given('seats')) editMap(actor.seats, body.seats, 'seats', (seat, holder) => seatOf(seat, holder, entry, 'seats'));
     if (given('pools')) for (const [name, edit] of Object.entries(only(body.pools, LOSS_POOLS, 'pools'))) {
         const pool = actor.pools[name];
         const cur = numberAt(isObject(edit) ? only(edit, ['cur'], `pools.${name}`).cur : edit, `pools.${name}`, 0);
@@ -401,12 +413,14 @@ export function setShipEncounter(body, rules) {
 
 // ---- tick -----------------------------------------------------------------------------------------------------------
 /** A round passes for a ship's statuses: a duration counts down, a severity falls by its `decay`; one that reaches 0 ends the
- *  status. No rule runs on this; the ship is derived again, once, if anything changed. */
-function ageStatuses(run, key) {
+ *  status. Only those in `held` (the entries it had when the tick began) are counted: one applied during the tick, or applied
+ *  again, is a new entry. No rule runs on this; the ship is derived again, once, if anything changed. */
+function ageStatuses(run, key, held) {
     const actor = run.encounter.actors[key];
     const record = (kind, fields) => recordEvent(run, key, kind, fields, { source: null, parent: null });
     let last = null, changed = false;
     actor.statuses = actor.statuses.filter((s) => {
+        if (!held.has(s)) return true;
         if (typeof s.duration === 'number') {
             changed = true;
             s.duration -= 1;
@@ -435,17 +449,23 @@ function resetCounters(run, key) {
     }
 }
 
-const TICK_FIELDS = ['encounter', 'phase', 'dsl', 'forcedRolls', 'seed'];
-/** POST /api/encounter/tick for a ship encounter: one whole round -> the same fields as `apply`. Every ship is taken through
- *  each step before the next step begins. */
+const TICK_FIELDS = ['encounter', 'phase', 'source', 'dsl', 'forcedRolls', 'seed'];
+/** POST /api/encounter/tick for a ship encounter: one whole round, in which every ship's turn passes -> the same fields
+ *  as `apply`. The order: ROUND_END, TURN_END, the countdown (statuses, counters), the next round, ROUND_START, TURN_START.
+ *  Every ship is taken through a step, in the order of the document, before the next step begins. */
 export function tickShipEncounter(body, rules, rng) {
     only(body, TICK_FIELDS, 'the request');
     if (!isBlank(body.phase) && body.phase !== 'ROUND_END') fail(`phase ${show(body.phase)}: a ship encounter ticks a whole round (leave phase out, or send ROUND_END)`);
     const run = runOver(body.encounter, rules, { rng });
     const ships = Object.keys(run.encounter.actors);
-    for (const key of ships) runUpkeep(run, CHECKPOINTS.UPKEEP_ROUND_END, key);
-    for (const key of ships) { ageStatuses(run, key); resetCounters(run, key); }
+    const source = sourceOf(body.source, run.encounter);
+    const held = new Set(Object.values(run.encounter.actors).flatMap((actor) => actor.statuses));
+    const step = (checkpoint) => { for (const key of ships) runUpkeep(run, checkpoint, key, { source }); };
+    step(CHECKPOINTS.UPKEEP_ROUND_END);
+    step(CHECKPOINTS.UPKEEP_TURN_END);
+    for (const key of ships) { ageStatuses(run, key, held); resetCounters(run, key); }
     run.encounter.round += 1;
-    for (const key of ships) runUpkeep(run, CHECKPOINTS.UPKEEP_ROUND_START, key);
+    step(CHECKPOINTS.UPKEEP_ROUND_START);
+    step(CHECKPOINTS.UPKEEP_TURN_START);
     return resultOf(run);
 }
