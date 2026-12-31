@@ -1,5 +1,5 @@
 /**
- * This repo is public: the scenario fixtures and the ship-combat tests use invented ships and rules only. The ids below are
+ * This repo is public: the scenario fixtures and the tests use invented ships and rules only. The ids below are
  * the record ids of 20 well-known components and hulls of the private corpus (ids, no text). One of them in a fixture
  * or a test means corpus content was copied in. Text is compared as an id is written, so "Command Bridge" is found too.
  */
@@ -16,11 +16,10 @@ const CORPUS_IDS = [
 ];
 const HERE = new URL('./', import.meta.url);
 const FIXTURES = 'fixtures/scenarios/';
-/** The test files whose ships and rules are written in them. */
-const TESTS = [
-    'kernel.test.mjs', 'scenario.test.mjs', 'ship-actor.test.mjs', 'ship-effects-grammar.test.mjs', 'ship-encounter.test.mjs',
-    'system-threading.test.mjs', 'ui-escape.test.mjs',
-];
+/** The test files that are not read, each with its reason. A new test file is read without being named anywhere. */
+const EXCEPTIONS = {
+    'no-corpus-content.test.mjs': 'it holds the ids to look for',
+};
 
 const asId = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, '_');
 /** The corpus ids in a text, as whole ids. */
@@ -39,6 +38,10 @@ test('no scenario fixture holds a corpus component or hull', () => {
     for (const f of files) assert.deepEqual(idsIn(readFileSync(`${f.parentPath}/${f.name}`, 'utf8')), [], f.name);
 });
 
-test('no ship-combat test holds a corpus component or hull', () => {
-    for (const name of TESTS) assert.deepEqual(idsIn(readFileSync(new URL(name, HERE), 'utf8')), [], name);
+test('no test holds a corpus component or hull', () => {
+    const tests = readdirSync(HERE).filter((name) => name.endsWith('.test.mjs'));
+    assert.deepEqual(Object.keys(EXCEPTIONS).filter((name) => !tests.includes(name)), [], 'every exception is a file that exists');
+    const read = tests.filter((name) => !(name in EXCEPTIONS));
+    assert.ok(read.includes('kernel.test.mjs') && read.includes('typed-modifiers.test.mjs'), 'the tests were found');
+    for (const name of read) assert.deepEqual(idsIn(readFileSync(new URL(name, HERE), 'utf8')), [], name);
 });

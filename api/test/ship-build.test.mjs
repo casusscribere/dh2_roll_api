@@ -160,14 +160,14 @@ test('totals: Space and Power sums, unchosen options free, generated Power, adju
 });
 
 test('checks: per-part rules, ship rules, text built from facts; the system fact', () => {
-    const ship = { category: 'F', hull: { name: 'Sword-class Frigate', capacity: { prow: 1 } },
+    const ship = { category: 'F', hull: { name: 'Invented-class Frigate', capacity: { prow: 1 } },
         parts: [{ name: 'Lance', refs: ['rec:lance'], location: 'dorsal' }, { name: 'Macro', location: 'prow' }, { name: 'Macro 2', location: 'prow' },
             { name: 'Warp drive', role: 'Plasma Drive' }],
         extras: [{ name: 'Wolf in Sheep\'s Clothing', kind: 'past_history' }, { name: 'Haunted', kind: 'past_history' }] };
     const f = shipFindings(reg2(), ship);
     assert.deepEqual(f.map((x) => [x.kind, x.message, x.value, x.expected]), [
         ['slot', 'Lances go in the prow on small ships.', 'dorsal', 'prow'],
-        ['capacity', 'Sword-class Frigate has 1 prow weapon slot(s).', 2, 1],
+        ['capacity', 'Invented-class Frigate has 1 prow weapon slot(s).', 2, 1],
         ['essential_missing', 'No Warp Engine.', 'Warp Engine', null],
         ['complication_limit', 'Lists 2: Wolf in Sheep\'s Clothing, Haunted.', ['Wolf in Sheep\'s Clothing', 'Haunted'], null],
         ['note', 'rt1 rules', null, null]]);
