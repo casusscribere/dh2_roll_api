@@ -56,6 +56,18 @@ export function indexShipRules(registry) {
         hull: one(CHECKPOINTS.SHIP_HULL), derived: one(CHECKPOINTS.SHIP_DERIVED), base: one(CHECKPOINTS.SHIP_BASE) };
 }
 
+/** The refs of a part or a modifier source, each once. */
+const refsOf = (holder) => new Set([holder.refs ?? []].flat());
+/** Parts or modifier sources by the refs they carry: a Map of ref -> [holder, …], in their order. */
+export function byRef(holders) {
+    const out = new Map();
+    for (const holder of holders) for (const ref of refsOf(holder)) {
+        if (!out.has(ref)) out.set(ref, []);
+        out.get(ref).push(holder);
+    }
+    return out;
+}
+
 /** Every rule ref the ship carries (parts and modifier sources), each once, in order. */
 const carriedRefs = (ship) => [...new Set([...(ship.parts ?? []), ...(ship.modifierSources ?? [])].flatMap((p) => p.refs ?? []))];
 
@@ -71,16 +83,16 @@ function runCarried(one, ship, ctx) {
  * ship_build.HULL (R1, 2026-12-22): the declarations phase. Runs first: the unbound HULL rules once, then for every
  * distinct ref the ship carries the rules bound to it, once (with the first part or source carrying it as the
  * component scope). -> { builtIns, grants, componentModifiers, actions, actionModifiers, toggles }.
+ * `work`, here and below: a counter ({ n }) that goes up by the number of rules considered, for a caller with a limit.
  */
-export function shipFacts(registry, ship, { index = null, system = 'rt1' } = {}) {
+export function shipFacts(registry, ship, { index = null, system = 'rt1', work = null } = {}) {
     const idx = (index ?? indexShipRules(registry)).hull;
-    const ctx = new RollContext({ rng: noDice, ship, system, part: null, shipFactsOut: emptyShipFacts() });
+    const ctx = new RollContext({ rng: noDice, ship, system, work, part: null, shipFactsOut: emptyShipFacts() });
     runEffects(idx.unbound, ctx);
-    const holders = [...(ship.parts ?? []), ...(ship.modifierSources ?? [])];
-    for (const ref of carriedRefs(ship)) {
+    for (const [ref, [holder]] of byRef([...(ship.parts ?? []), ...(ship.modifierSources ?? [])])) {
         const effects = idx.bound.get(ref);
         if (!effects) continue;
-        ctx.part = holders.find((p) => (p.refs ?? []).includes(ref)) ?? null;
+        ctx.part = holder;
         runEffects(effects, ctx);
     }
     const facts = ctx.shipFactsOut;
@@ -111,6 +123,7 @@ export function bindParams(eff, part) {
 }
 
 function runEffects(effects, ctx) {
+    if (ctx.work) ctx.work.n += effects.length;
     for (const eff of effects) {
         ctx.params = eff.params ? bindParams(eff, ctx.part) : null;   // a keyword's parameters, from the part carrying it
         if (ctx.params === MISSING) continue;                 // reported by shipFindings (keyword_parameter)
@@ -178,15 +191,21 @@ export const isComponentSource = (src) => !!(src.uid || src.fromComponent || src
  */
 export function sourceParts(ship) {
     const plain = (name) => String(name ?? '').replace(/^component:/i, '').trim().toLowerCase();
+    const sources = (ship.modifierSources ?? []).filter(isComponentSource);
+    const byNameToo = sources.some((src) => !src.uid);
     const byUid = new Map(), byName = new Map(), out = new Map(), nth = new Map();
     for (const p of ship.parts ?? []) {
         if (p.uid && !byUid.has(p.uid)) byUid.set(p.uid, p);
-        if (p.isHull) continue;
+        if (p.isHull || !byNameToo) continue;
         const name = plain(p.name);
         if (!byName.has(name)) byName.set(name, []);
         byName.get(name).push(p);
     }
-    for (const src of (ship.modifierSources ?? []).filter(isComponentSource)) {
+    for (const src of sources) {
+        if (!byNameToo) {
+            if (byUid.has(src.uid)) out.set(src, byUid.get(src.uid));
+            continue;
+        }
         const key = JSON.stringify([plain(src.name), src.refs ?? [], src.text ?? null]);     // one part may bring several sources
         const n = nth.get(key) ?? 0;
         nth.set(key, n + 1);
@@ -198,15 +217,15 @@ export function sourceParts(ship) {
 
 /** The modifier list: each source's rules declare entries; a whole-text source (firstOnly) is one entry. An item from a
  *  component whose part has a uid carries it as `uid`. */
-export function shipModifiers(registry, ship, { index = null, system = 'rt1' } = {}) {
+export function shipModifiers(registry, ship, { index = null, system = 'rt1', work = null } = {}) {
     const idx = (index ?? indexShipRules(registry)).modifiers;
     const policy = policyFor(system).ship;
     const list = [];
-    const facts = ship.facts ?? shipFacts(registry, ship, { index, system });
+    const facts = ship.facts ?? shipFacts(registry, ship, { index, system, work });
     const seen = [];
     const from = sourceParts(ship);
     for (const src of ship.modifierSources ?? []) {
-        const ctx = new RollContext({ rng: noDice, ship, system, part: src, declaredModifiers: [], facts, togglesSeen: seen });
+        const ctx = new RollContext({ rng: noDice, ship, system, work, part: src, declaredModifiers: [], facts, togglesSeen: seen });
         runEffects(idx.unbound, ctx);
         for (const ref of src.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
         const items = ctx.declaredModifiers;
@@ -241,12 +260,12 @@ export function shipModifiers(registry, ship, { index = null, system = 'rt1' } =
 }
 
 /** The checks (ship_build.VALIDATE): bound rules per part, then the ship-level rules once -> findings. */
-export function shipFindings(registry, ship, { index = null, system = 'rt1', facts = null } = {}) {
+export function shipFindings(registry, ship, { index = null, system = 'rt1', facts = null, work = null } = {}) {
     const all = index ?? indexShipRules(registry);
     const idx = all.validate;
     const own = !ship.facts && !facts;                       // facts from this ship's own parts: check its built-ins too
-    const f = facts ?? ship.facts ?? shipFacts(registry, ship, { index: all, system });
-    const ctx = new RollContext({ rng: noDice, ship, system, part: null, findings: [], facts: f });
+    const f = facts ?? ship.facts ?? shipFacts(registry, ship, { index: all, system, work });
+    const ctx = new RollContext({ rng: noDice, ship, system, work, part: null, findings: [], facts: f });
     (ship.parts ?? []).forEach((part, i) => {
         ctx.part = { ...part, index: part.index ?? i };
         for (const ref of part.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
@@ -327,15 +346,15 @@ export function shipTotals(ship, powerAdjustments = [], facts = null) {
  * -> { base, nominal, current, contributions, log }. `index` (from indexShipRules) may be passed in to reuse it
  * across ships.
  */
-export function buildShip(registry, ship, { index = null, system = 'rt1', conditional = false } = {}) {
+export function buildShip(registry, ship, { index = null, system = 'rt1', conditional = false, work = null } = {}) {
     const idx = index ?? indexShipRules(registry);
-    const facts = ship.facts ?? shipFacts(registry, ship, { index: idx, system });
+    const facts = ship.facts ?? shipFacts(registry, ship, { index: idx, system, work });
     const seen = [...(facts.toggles ?? [])];
     const stats = ship.hull?.stats ?? null;
     const base = { shields: null, morale: null, population: null };
     for (const k of BASE_STATS) base[k] = stats && typeof stats[k] === 'number' ? stats[k] : null;
 
-    const ctx = new RollContext({ rng: noDice, ship, system, shipStats: base, shipContributions: [], shipFolded: false, part: null,
+    const ctx = new RollContext({ rng: noDice, ship, system, work, shipStats: base, shipContributions: [], shipFolded: false, part: null,
         collectConditional: conditional, facts, togglesSeen: seen });
     runCarried(idx.base, ship, ctx);                          // e.g. Morale and Crew Population start at 100
     // BASE contributions with no part are the base itself
@@ -352,7 +371,7 @@ export function buildShip(registry, ship, { index = null, system = 'rt1', condit
     ctx.collectConditional = false;
     const contributions = ctx.shipContributions;
     const derived = (line) => {
-        const d = new RollContext({ rng: noDice, ship, system, shipStats: { ...line }, shipContributions: [], shipFolded: true, part: null,
+        const d = new RollContext({ rng: noDice, ship, system, work, shipStats: { ...line }, shipContributions: [], shipFolded: true, part: null,
             shipCounted: line._counted ?? [], facts, togglesSeen: seen });
         runCarried(idx.derived, ship, d);
         return d.shipStats;
@@ -365,9 +384,9 @@ export function buildShip(registry, ship, { index = null, system = 'rt1', condit
         log: ctx.log,
     };
     const withFacts = ship.facts ? ship : { ...ship, facts };
-    if (ship.modifierSources) Object.assign(out, shipModifiers(registry, withFacts, { index: idx, system }));
+    if (ship.modifierSources) Object.assign(out, shipModifiers(registry, withFacts, { index: idx, system, work }));
     if (ship.loadout) out.totals = shipTotals(ship, out.powerAdjustments ?? [], facts);
-    out.findings = shipFindings(registry, ship, { index: idx, system, facts: ship.facts ? null : facts });
+    out.findings = shipFindings(registry, ship, { index: idx, system, work, facts: ship.facts ? null : facts });
     if (!ship.facts) out.findings.push(...builtInFindings(ship, facts));
     out.facts = facts;
     out.toggles = mergeToggles(seen, out.toggles ?? []);

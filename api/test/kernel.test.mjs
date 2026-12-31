@@ -4,7 +4,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { applyEffect, createRun, MAX_CHAIN_DEPTH, MAX_RUN_EVENTS } from '../lib/kernel.mjs';
+import { applyEffect, createRun, MAX_CHAIN_DEPTH, MAX_RUN_EVENTS, MAX_RUN_WORK, newWork } from '../lib/kernel.mjs';
 import { compile, compileRegisters, compileTables } from '../lib/dsl/compiler.mjs';
 import { Registry } from '../lib/pipeline.mjs';
 import { shipModifiers } from '../lib/ship-build.mjs';
@@ -552,4 +552,51 @@ test('avoids_hit has no meaning for a ship\'s test: a finding', () => {
     const { run, e } = demand('require_test "Command" 0 "panic" avoids_hit', { dice: [d100(20)] });
     assert.equal(e.success, true);
     assert.deepEqual(run.findings, [{ kind: 'unsupported_follow_up', actor: 'a', skill: 'Command', followUp: 'avoids_hit' }]);
+});
+
+// --- the work of a run ---------------------------------------------------------------
+/** A run of `n` rules, each bound to actor "a", with a budget of `max` units of work. */
+const limited = (n, then, max, { on = after, when = '' } = {}) => {
+    const run = start(Array.from({ length: n }, (_, i) => on(`Rule ${i}`, then, when)).join(''));
+    run.work = newWork(max);
+    return run;
+};
+
+test('a run stops when its work is used up, with one finding, however little its rules do', () => {
+    assert.equal(MAX_RUN_WORK, 1_000_000);
+    const idle = limited(40, 'lose morale 1', 100, { when: 'chance(50) and false' });
+    idle.rules.registry.all().forEach((e) => { e.when = () => false; });
+    for (let i = 0; i < 20; i++) applyEffect(idle, 'a', lose('integrity', 1));
+    assert.deepEqual(idle.findings, [{ kind: 'work_limit', limit: 100 }]);
+    assert.equal(idle.events.length, 3);                                         // 40 rules an event: the third has no room for all
+    assert.equal(cur(idle, 'integrity'), 37);
+    assert.equal(idle.work.n, 100);
+});
+
+test('what rules only say counts as work: the log and the findings are never longer than the budget', () => {
+    const talk = limited(30, 'emit "Creak"', 200);
+    for (let i = 0; i < 200; i++) applyEffect(talk, 'a', lose('integrity', 0.1));
+    assert.ok(talk.log.length > 100 && talk.log.length <= 200, `${talk.log.length} entries`);
+    assert.deepEqual(talk.findings, [{ kind: 'work_limit', limit: 200 }]);
+
+    const found = limited(30, 'declare finding "odd" "Look here"', 200);
+    for (let i = 0; i < 200; i++) applyEffect(found, 'a', lose('integrity', 0.1));
+    assert.ok(found.findings.length <= 201, `${found.findings.length} findings`);
+    assert.equal(found.findings.filter((f) => f.kind === 'work_limit').length, 1);
+});
+
+test('a change whose BEFORE rules were cut short is not applied, and its event says so', () => {
+    const run = limited(10, 'reduce change by 1', 5, { on: before });
+    const e = applyEffect(run, 'a', lose('morale', 20));
+    assert.deepEqual([e.amount, e.stopped, e.cancelled, cur(run, 'morale')], [0, true, false, 100]);
+    assert.equal(applyEffect(run, 'a', lose('morale', 20)), null);
+    assert.deepEqual(run.findings, [{ kind: 'work_limit', limit: 5 }]);
+});
+
+test('runs that share a budget of work use it up together', () => {
+    const work = newWork(100), runs = [0, 1].map(() => Object.assign(limited(20, 'emit "Creak"', 0), { work }));
+    applyEffect(runs[0], 'a', lose('integrity', 1));
+    assert.deepEqual(runs[0].findings, []);
+    applyEffect(runs[1], 'a', lose('integrity', 1));
+    assert.deepEqual(runs[1].findings, [{ kind: 'work_limit', limit: 100 }]);
 });

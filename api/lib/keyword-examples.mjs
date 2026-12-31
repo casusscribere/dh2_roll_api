@@ -80,7 +80,7 @@ function playExample(kw, ex, rules, { registry, index }, system) {
         const missing = kw.params.filter((p, i) => p.default === null && ex.args[i] === undefined).map((p) => p.name);
         return failed(`the example ship does not carry "${kw.name}": the example gives no value for ${missing.join(', ')}`);
     }
-    const { nominal } = buildShip(registry, build, { index, system: system ?? 'rt2' });
+    const { nominal } = buildShip(registry, build, { index, system });
     const pools = { ...Object.fromEntries(LOSS_POOLS.filter((pool) => typeof nominal[pool] !== 'number').map((pool) => [pool, FULL_POOL])), ...Object.fromEntries(ex.given.pools) };
     const { crewRating } = ex.given, steps = stepsOf(ex.given.play);
     let result;
@@ -97,7 +97,8 @@ function playExample(kw, ex, rules, { registry, index }, system) {
     if (ran.length || result.steps.length < steps.length) return failed(...ran);
     const all = (field) => result.steps.flatMap((step) => step[field]);
     const rolled = [...new Set(all('rollTrace').map((die) => die.label))].join(', ') || 'none';
-    const findings = all('findings');
+    // what the ship as built is found to lack is for `expect finding` alone, as in an example that is not played
+    const found = all('findings'), findings = found.filter((f) => f.from !== 'derived');
     const wanted = ex.expect.filter((e) => e.what === 'finding');
     const unexpected = findings.filter((f) => !wanted.some((e) => !e.kind || e.kind === f.kind));
     const checked = ex.expect.some((e) => PLAY_EXPECT.includes(e.what)) || (wanted.length && findings.length);
@@ -109,7 +110,7 @@ function playExample(kw, ex, rules, { registry, index }, system) {
             ...(checked ? [] : ['what is given in play is not checked (add: expect event, pool, status, no status, fired or not fired)']),
             ...playFailures(kw, ex, { events: all('events'), fired: new Set(all('fired')), encounter: result.steps.at(-1).encounter }),
         ],
-        findings: findings.map((f) => f.kind),
+        findings: found.map((f) => f.kind),
     };
 }
 
@@ -164,21 +165,21 @@ function firedFailures(wanted, kw, registry, { events, fired, ticked }) {
 /**
  * Run every example in these rule files (texts or parsed programs).
  * -> [{ keyword, ref, example, ok, failures: ["…"] }]; a keyword with no example is listed with example: null.
- * `system`: the rule system the examples in play run under (left out: that of a new encounter). Rules that do not compile throw.
+ * `system`: the rule system the examples run under, as built and in play (left out: rt2, that of a new encounter). Rules that do not compile throw.
  */
-export function runKeywordExamples(sources, { system } = {}) {
+export function runKeywordExamples(sources, { system = 'rt2' } = {}) {
     const { programs, registers } = compileRegisters(sources);
     const registry = new Registry().addAll(programs.flatMap((p) => compile(p, { registers })));
     const index = indexShipRules(registry);
     const keywords = programs.flatMap((p) => p.keywords ?? []);
-    if (keywords.some((kw) => kw.examples.some(isPlayed))) for (const p of programs) checkPlayNames(p, registers);   // as the routes the examples go to do
+    if (keywords.some((kw) => kw.examples.some(isPlayed))) for (const p of programs) checkPlayNames(p, registers, { tables: programs.flatMap((x) => x.tables).map((t) => t.name) });   // as the routes the examples go to do
     const rules = programs.map((p) => p.text);
     const out = [];
     for (const kw of keywords) {
         if (!kw.examples.length) { out.push({ keyword: kw.name, ref: kw.ref, example: null, ok: null, failures: [] }); continue; }
         for (const ex of kw.examples) {
             const ship = exampleShip(kw, ex);
-            const r = buildShip(registry, ship, { index });
+            const r = buildShip(registry, ship, { index, system });
             const entries = (r.modifiers ?? []).flatMap((m) => m.parsed);
             const { failures, findings } = isPlayed(ex) ? playExample(kw, ex, rules, { registry, index }, system) : { failures: [], findings: [] };
             for (const e of ex.expect) {

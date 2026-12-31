@@ -7,12 +7,13 @@
  *
  * `rulesEntry` = { registry, index, … }: a compiled rule set, as api-router.mjs keeps them.
  */
-import { MISSING, bindParams, buildShip, isComponentSource, sourceParts } from './ship-build.mjs';
+import { MISSING, bindParams, buildShip, byRef, isComponentSource, sourceParts } from './ship-build.mjs';
 import { effectsForPhase } from './dsl/compiler.mjs';
 import { LOSS_POOLS } from './dsl/typed-modifiers.mjs';
 import { COMPONENT_STATES, partDisabled, partState } from './dsl/vocabulary.mjs';
-import { circumstancesNow, own, recordEvent, registerEffectKind, resolveChange, shipNow } from './kernel.mjs';
+import { circumstancesNow, own, recordEvent, registerEffectKind, report, resolveChange, shipNow } from './kernel.mjs';
 import { d } from './dice.mjs';
+import { CHECKPOINTS } from './pipeline.mjs';
 export { playState } from './kernel.mjs';
 
 /** The flags an effect may name, and the field each one is on a part. */
@@ -24,7 +25,7 @@ const sameText = (a, b) => String(a ?? '').trim().toLowerCase() === String(b ?? 
 
 /** A ship in play from its build (copied, never changed). Its pools start full. A part given only as `working: false` is
  *  Disabled, so that there is something to undo. `environment`: that of the encounter it joins. */
-export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRules, environment } = {}) {
+export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRules, environment, work = null } = {}) {
     const ship = structuredClone(build);
     if (houseRules !== undefined) ship.houseRules = !!houseRules;
     const seen = new Set();
@@ -38,25 +39,26 @@ export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRul
         pools: Object.fromEntries(LOSS_POOLS.map((pool) => [pool, { cur: null, max: null }])),
         components: {}, statuses: [], counters: {}, toggles: {}, magazine: {}, squadrons: [], seats: {},
     };
-    return deriveActor(actor, rulesEntry, system, circumstancesNow({ environment }, actor));
+    return deriveActor(actor, rulesEntry, system, circumstancesNow({ environment }, actor), work);
 }
 
 /**
- * Derive the ship again from the present state of its components, its switches and its statuses. `nominal` is the ship as built, where
- * only the damage and the conditions the build itself lists count; everything else is the ship as it now stands (shipNow). A pool's maximum is the nominal one, or the current one
- * where broken parts have lowered it, and never below 0; the pool comes down to a lowered maximum and never goes up. A pool
- * the ship did not have until now starts full; one whose maximum the rules do not give keeps what it has. A modifier source of a component that is not among the parts is a finding: its
- * modifiers count whatever happens to the ship.
+ * Derive the ship again from the present state of its components, its switches and its statuses. `nominal` is the ship as
+ * built, where only the damage and the conditions the build itself lists count; everything else is the ship as it now
+ * stands (shipNow). A pool's maximum is the nominal one, or the current one where broken parts have lowered it, and never
+ * below 0; the pool comes down to a lowered maximum and never goes up. A pool the ship did not have until now starts
+ * full; one whose maximum the rules do not give keeps what it has. A modifier source of a component that is not among the
+ * parts is a finding: its modifiers count whatever happens to the ship.
  * `circumstances`: all the ship is in (circumstancesNow); left out, those its build lists.
  */
-export function deriveActor(actor, rulesEntry, system = 'dh2', circumstances = null) {
+export function deriveActor(actor, rulesEntry, system = 'dh2', circumstances = null, work = null) {
     for (const part of actor.build.parts ?? []) {
         const entry = own(actor.components, part.uid) ?? {};
         for (const field of PART_FIELDS) if (field in entry) part[field] = entry[field];
         if (partDisabled(part)) part.working = false;                        // buildShip counts a part by `working`
         else if ('state' in entry || 'disabled' in entry) part.working = true;
     }
-    const built = (ship) => buildShip(rulesEntry.registry, ship, { index: rulesEntry.index, system });
+    const built = (ship) => buildShip(rulesEntry.registry, ship, { index: rulesEntry.index, system, work });
     const now = { ...shipNow(actor), ...(circumstances ? { circumstances } : {}) };
     const { current, modifiers = [], facts, findings } = built(now);
     const { nominal } = built({ ...now, damaged: actor.build.damaged, conditions: actor.build.conditions, statuses: [] });
@@ -65,6 +67,7 @@ export function deriveActor(actor, rulesEntry, system = 'dh2', circumstances = n
         if (!isComponentSource(src) || linked.has(src)) continue;
         findings.push({ kind: 'modifier_source_unlinked', message: `${src.name}: no component of this ship has that name or uid, so its modifiers always count.`, source: src.name });
     }
+    findings.push(...missingSources(actor.build, rulesEntry.index));
     actor.derived = { nominal, current, modifiers, facts, findings };
     for (const [name, pool] of Object.entries(actor.pools)) {
         if (typeof nominal[name] !== 'number') continue;
@@ -74,12 +77,22 @@ export function deriveActor(actor, rulesEntry, system = 'dh2', circumstances = n
     return actor;
 }
 
+/** A finding for each ref a part carries whose rules change numbers (`modify`), when no modifier source carries it: those
+ *  rules run once for each source, so none of them counts. Its event rules run all the same. */
+function missingSources(build, index) {
+    const rules = index?.modifiers.bound ?? new Map(), sources = byRef(build.modifierSources ?? []);
+    return [...byRef(build.parts ?? [])].filter(([ref]) => rules.has(ref) && !sources.has(ref)).flatMap(([ref, parts]) => parts.map((part) => ({
+        kind: 'modifier_source_missing', ref, part: part.name ?? null, uid: part.uid,
+        message: `${part.name ?? part.uid}: the modifiers of ${rules.get(ref)[0].keyword ?? ref} do not count, because no modifier source of this ship carries "${ref}" (add one to modifierSources, with the uid "${part.uid}").`,
+    })));
+}
+
 /** Derive an actor of a run again after an event ({ id, source }) changed it. A pool that a lowered maximum brings down is
  *  recorded, but no rule runs on it. */
 export function rederive(run, actorKey, event) {
     const actor = run.encounter.actors[actorKey];
     const before = Object.entries(actor.pools).map(([pool, { cur }]) => [pool, cur]);
-    deriveActor(actor, run.rules, run.system, circumstancesNow(run.encounter, actor));
+    deriveActor(actor, run.rules, run.system, circumstancesNow(run.encounter, actor), run.work);
     for (const [pool, cur] of before) {
         const after = actor.pools[pool].cur;
         if (cur !== null && after !== cur) recordEvent(run, actorKey, 'pool_capped', { pool, before: cur, after }, { source: event.source, parent: event.id });
@@ -97,7 +110,13 @@ export function rederive(run, actorKey, event) {
  * The typed modifiers of a part that does not work are left out.
  */
 export function actorRules(rulesEntry, encounter) {
-    const inPlay = effectsForPhase(rulesEntry.registry.all(), 'PLAY', { untagged: true });
+    const inPlay = new Map();                                                // checkpoint -> its effects, in priority order
+    for (const checkpoint of Object.values(CHECKPOINTS)) {
+        inPlay.set(checkpoint, effectsForPhase(rulesEntry.registry.at(checkpoint), 'PLAY', { untagged: true }));
+    }
+    // build -> what carries each ref, which never changes in a run
+    const carriers = new WeakMap();
+    const carriersOf = (build) => ({ parts: byRef(build.parts ?? []), sources: byRef(build.modifierSources ?? []), linked: sourceParts(build) });
     return {
         registry: rulesEntry.registry,
         index: rulesEntry.index,
@@ -106,24 +125,28 @@ export function actorRules(rulesEntry, encounter) {
         modifiersFor: (key, now = encounter) => {
             const { build, derived } = now.actors[key];
             const broken = new Set((build.parts ?? []).filter((p) => !isWorking(p)).map((p) => p.uid));
-            return derived.modifiers.filter((m) => !m.parsed.some((x) => broken.has(x.uid)));     // the items of an entry share a source
+            // the items of an entry share a source
+            return derived.modifiers.filter((m) => !m.parsed.some((x) => broken.has(x.uid)));
         },
-        bound: (key, now = encounter) => {
+        *bound(key, now, checkpoint) {
             const { build } = now.actors[key];
-            const linked = sourceParts(build);
-            const reaches = (e, part) => e.always || isWorking(part);
-            const bind = (e, part, carrier = part) => {
-                const args = e.params ? bindParams(e, carrier) : null;
-                return args === MISSING ? [] : [{ ...e, part, args }];
-            };
-            return inPlay.flatMap((e) => {
-                if (!e.ref) return [e];
-                const carriers = (build.parts ?? []).filter((p) => p.refs?.includes(e.ref));
-                if (carriers.length) return carriers.filter((p) => reaches(e, p)).flatMap((part) => bind(e, part));
-                const partOf = (s) => linked.get(s) ?? s;                    // a source of the ship itself has no state: it works
-                const source = (build.modifierSources ?? []).find((s) => s.refs?.includes(e.ref) && reaches(e, partOf(s)));
-                return source ? bind(e, partOf(source), source) : [];
-            });
+            if (!carriers.has(build)) carriers.set(build, carriersOf(build));
+            const { parts, sources, linked } = carriers.get(build);
+            const partOf = (s) => linked.get(s) ?? s;                        // a source of the ship itself has no state: it works
+            const working = new Map();                                       // ref -> the parts that work, asked for once
+            const workingWith = (ref) => working.get(ref) ?? working.set(ref, parts.get(ref).filter(isWorking)).get(ref);
+            for (const e of inPlay.get(checkpoint) ?? []) {
+                if (!e.ref) { yield e; continue; }
+                const bind = (part, carrier = part) => {
+                    const args = e.params ? bindParams(e, carrier) : null;
+                    return args === MISSING ? [] : [{ ...e, part, args }];
+                };
+                if (parts.has(e.ref)) for (const part of e.always ? parts.get(e.ref) : workingWith(e.ref)) yield* bind(part);
+                else {
+                    const source = sources.get(e.ref)?.find((s) => e.always || isWorking(partOf(s)));
+                    if (source) yield* bind(partOf(source), source);
+                }
+            }
         },
     };
 }
@@ -153,18 +176,19 @@ function changeComponent(run, actorKey, effect, opts) {
     const { selector, state, flag } = effect;
     const field = flag === undefined ? 'state' : own(FLAG_FIELDS, flag);
     if (!field || (field === 'state' && !COMPONENT_STATES.includes(state))) {
-        run.findings.push({ kind: 'bad_component_change', actor: actorKey, ...(flag === undefined ? { state } : { flag }) });
+        report(run, { kind: 'bad_component_change', actor: actorKey, ...(flag === undefined ? { state } : { flag }) });
         return null;
     }
     const part = selectPart(run, actor, selector, opts.part);
     if (!part) {
-        run.findings.push({ kind: 'no_component', selector });
+        report(run, { kind: 'no_component', selector });
         return null;
     }
     const from = field === 'state' ? partState(part) : !!part[field];
     const to = field === 'state' ? state : !!effect.on;
     const event = recordEvent(run, actorKey, 'component', { uid: part.uid, name: part.name, ...(flag === undefined ? {} : { flag }), from, to }, opts);
-    const change = { kind: 'component', ...(flag === undefined ? { to } : { flag, gained: to }) };
+    // for a flag gained, `to` is its name too: change.to == "on_fire" reads as change.to == "damaged" does
+    const change = { kind: 'component', ...(flag === undefined ? { to } : { flag, gained: to, to: to ? flag : '' }) };
     const apply = () => {
         actor.components[part.uid] = { ...own(actor.components, part.uid), [field]: to };
         rederive(run, actorKey, event);

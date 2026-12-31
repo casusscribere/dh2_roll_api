@@ -17,7 +17,7 @@
 import { dispatch, shipRuleSet } from './api-router.mjs';       // the router imports this file too: neither calls the other while loading
 import { atMost, fail, listAt, nameAt, objectAt, only } from './ship-encounter.mjs';
 import { effectsForPhase } from './dsl/compiler.mjs';
-import { own } from './kernel.mjs';
+import { MAX_RUN_WORK, newWork, own } from './kernel.mjs';
 
 export const SCENARIO_SCHEMA = 'ship-scenario/1';
 /** The most steps of one scenario, its setup included. */
@@ -247,10 +247,11 @@ function takeFaces(left, rollTrace) {
  *    first step that failed and on the last one run.
  * `rulesRan: true` (keyword examples; the route and the command do not take it, for its size has no limit): every result also
  * has `fired`, the qualified ids of the rules that ran.
- * A step the engine refuses, or that takes the run past MAX_SCENARIO_EVENTS or MAX_PATH_VISITS, ends the run. A scenario that
+ * `maxWork`: the most work of all the steps together (kernel.mjs), lowered by tests only.
+ * A step the engine refuses, or that takes the run past MAX_SCENARIO_EVENTS, MAX_PATH_VISITS or its work, ends the run. A scenario that
  * checks nothing is not `ok`. What is no scenario, and ships or rules the engine refuses, throw.
  */
-export function runScenario(scenario, { rules = [], detail, dice = {}, rulesRan = false } = {}) {
+export function runScenario(scenario, { rules = [], detail, dice = {}, rulesRan = false, maxWork = MAX_RUN_WORK } = {}) {
     if (detail !== undefined && detail !== 'full') fail(`detail: unknown value ${show(detail)} ("full", or left out)`);
     checkScenario(scenario);
     checkDice(dice, 'dice');
@@ -261,12 +262,12 @@ export function runScenario(scenario, { rules = [], detail, dice = {}, rulesRan 
     let { encounter } = begun.body;
     const inPlay = rulesInPlay(begun.body.dslKey);
     const out = { title, ok: false, expectations: 0, noExpectations: false, pathVisits: 0, failures: [], setup: [], steps: [] };
-    const run = { visits: { n: 0, spent: false }, lists: new WeakMap() };
+    const run = { visits: { n: 0, spent: false }, lists: new WeakMap() }, work = newWork(maxWork);
     let total = 0, failed = false;
     const todo = ['setup', 'steps'].flatMap((list) => scenario[list].map((step, index) => ({ list, step, index })));
 
     for (const [n, { list, step, index }] of todo.entries()) {
-        const { status, body } = dispatch('POST', ...requestOf('set' in step ? step : { dice: forced, ...step }, encounter, n + 1));
+        const { status, body } = dispatch('POST', ...requestOf('set' in step ? step : { dice: forced, ...step }, encounter, n + 1), { work });
         const refused = status !== 200;
         const answer = { encounter, events: [], findings: [], undecided: [], log: [], rollTrace: [], unused: [], ...(refused ? {} : body) };
         ({ encounter } = answer);
@@ -275,16 +276,18 @@ export function runScenario(scenario, { rules = [], detail, dice = {}, rulesRan 
         if (!step.dice) takeFaces(forced, rollTrace);
         total += events.length;
         const over = total > MAX_SCENARIO_EVENTS;
+        const overworked = work.n >= work.max;
         const met = refused ? { failures: [`refused: ${body.error}`], checked: 0 } : check(step.expect ?? {}, answer, inPlay, run);
         const failures = firstOf([
             ...(over ? [`the scenario has ${total} events, more than the ${MAX_SCENARIO_EVENTS} it may have`] : []),
             ...(run.visits.spent ? [`the paths of the scenario led through more than the ${MAX_PATH_VISITS} nodes they may visit`] : []),
+            ...(overworked ? [`the scenario has used up the ${work.max} rules, log entries and findings its steps may take together (work_limit)`] : []),
             ...met.failures, ...unused.map((label) => `unused forced die: ${cut(label)}`),
         ]);
         out.expectations += met.checked;
         out.failures.push(...failures.map((f) => `${list}[${index}]: ${f}`));
         out.pathVisits = run.visits.n;
-        const stops = refused || over || run.visits.spent;
+        const stops = refused || over || overworked || run.visits.spent;
         const shown = detail === 'full' || stops || n === todo.length - 1 || (failures.length > 0 && !failed);
         failed ||= failures.length > 0;
         out[list].push({ index, ok: !failures.length, failures, events, findings, undecided, unused, rollTrace, ...(shown ? { encounter } : {}),

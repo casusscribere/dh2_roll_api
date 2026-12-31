@@ -417,6 +417,32 @@ test('an effect that only a ship in play has is refused in a rule no ship in pla
     compile('quality "X" { on ON_HIT then apply_status "S"; roll_on "T"; require_test "Toughness" 0 "x" }');
 });
 
+test('the names a rule uses are checked against its set, once the set declares any of the kind', () => {
+    const NAMES = 'register loss_cause { "fire" }\nregister skill { "Command" }\nregister status { "Ablaze" }\nroll_table "Mishaps" { die 1d10 1-10: "Sparks" }\n';
+    const load = (text) => { const res = dispatch('POST', '/api/ship', { dsl: [text] }); return res.status === 200 ? 'ok' : res.body.error; };
+    const rule = (then, when = '') => `ship "X" { on ship_change.AFTER ${when} then ${then} }`;
+    const cases = [
+        [rule('lose morale 5 cause "fier"'), /"fier" is not a registered loss_cause in rule "X".*known: fire/],
+        [rule('require_test "Comand" 0 "panic"'), /"Comand" is not a registered skill in rule "X".*known: Command/],
+        [rule('lose morale 1', 'when has_condition("Abalze")'), /"Abalze" is not a registered status in rule "X"/],
+        [rule('roll_on "Nope"'), /"Nope" is not a roll_table of this rule set in rule "X" \(known: Mishaps\)/],
+        [rule('require_test "Command" 0 "panic" => roll_on "Nope"'), /"Nope" is not a roll_table/],
+        [rule('require_test "Command" 0 "panic" on_pass lose morale 1 cause "fier"'), /"fier" is not a registered loss_cause/],
+        ['roll_table "Other" { die 1d10 1-10: "Bang" then lose morale 1 cause "fier" }', /"fier" .* in table "Other"/],
+        ['action "Rally" { type Extended test "Comand" 0 }', /"Comand" .* in action "Rally"/],
+        ['keyword "K" { note "x" example "e" { given apply lose morale 1 cause "fier" expect event lose 1 } }', /"fier" .* in example "e" of keyword "K"/],
+    ];
+    for (const [text, message] of cases) {
+        assert.match(load(NAMES + text), message);
+        assert.equal(load(text), 'ok', text);                                    // a set that declares none is not held to any
+    }
+    const right = rule('lose morale 5 cause "fire"; roll_on "mishaps"; require_test "Command" 0 "panic"',
+        'when has_condition("Ablaze") or has_condition("Crippled") or has_condition("Fire Aboard") or change.to == "damged"');
+    assert.equal(load(NAMES + right), 'ok');
+    const validate = (rules) => dispatch('POST', '/api/rules/validate', { rules }).status;
+    assert.deepEqual([validate(NAMES + rule('roll_on "Nope"')), validate(NAMES + rule('roll_on "Scatter Diagram"'))], [400, 200]);     // a built-in table
+});
+
 test('status(), arc() and within() in an event rule are refused with what to ask instead', () => {
     const asked = (call) => () => compile(`keyword "K" { on ship_change.AFTER when ${call} then lose morale 1 }`);
     refused(asked('status("S")'), /Unknown function 'status\(\)'.*belongs to the condition of a `modify`; here, ask has_condition/);

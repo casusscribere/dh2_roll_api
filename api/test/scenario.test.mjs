@@ -420,3 +420,15 @@ test('dice given for the whole run go from step to step, and a result names the 
     assert.deepEqual(s({ apply: [2, 3, 4] }, 'lose integrity 1d5', 'lose integrity 1d5').failures, ['unused forced die: apply']);
     assert.throws(() => s({ apply: 0 }, 'lose integrity 1d5'), /^Error: dice\.apply must be a whole number/);
 });
+
+test('the steps of a scenario share one budget of work; the run ends at the step that uses it up', () => {
+    const list = Array(30).fill(lose({ round: 1 }, { effects: ['lose integrity 1'] }));
+    const out = run((s) => { s.steps = list; }, { maxWork: 200 });
+    assert.equal(out.ok, false);
+    assert.ok(out.steps.length > 1 && out.steps.length < 30, `${out.steps.length} steps`);
+    assert.deepEqual(out.steps.map((s) => s.findings.map((f) => f.kind)).filter((kinds) => kinds.length), [['work_limit']]);
+    assert.match(out.failures[0], /the scenario has used up the 200 rules, log entries and findings/);
+    assert.match(out.failures.at(-1), /later steps? (was|were) not run/);
+    assert.equal(run((s) => { s.steps = list; }).ok, true);
+    assert.equal(dispatch('POST', '/api/scenario/run', { scenario: scenario(), rules: [RULES], maxWork: 5 }).status, 400);
+});

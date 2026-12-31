@@ -131,12 +131,13 @@ const fnv = (str) => {                              // FNV-1a over the rule text
 function shipRules(body) {
     if (Array.isArray(body.dsl)) {
         const text = body.dsl.join('\u0000');
-        for (const [k, e] of SHIP_RULES) if (e.text === text) return [k, e];
+        for (const [k, e] of SHIP_RULES) if (e.text === text) return keptRules(k, e);
         const key = `${fnv(text)}-${(++shipSeq).toString(36)}`;
         const registry = new Registry();
         const { programs, registers } = compileRegisters(body.dsl.map(String));   // names are checked across all the files
         const effects = programs.flatMap((p) => compile(p, { registers }));
-        for (const p of programs) checkPlayNames(p, registers);
+        const tables = programs.flatMap((p) => p.tables).map((t) => t.name);
+        for (const p of programs) checkPlayNames(p, registers, { tables });
         // layered overrides: a rule's `replaces "pkg/rule-id"` (or a bare rule id) drops that rule's effects; a
         // replacing rule bound to a part (meta { ref }) replaces only the rules bound to the same part
         const reps = effects.flatMap((e) => (Array.isArray(e.replaces) ? e.replaces : e.replaces ? [e.replaces] : []).map((id) => [id, e.ref ?? null]));
@@ -149,7 +150,13 @@ function shipRules(body) {
     }
     const hit = SHIP_RULES.get(String(body.dslKey ?? ''));
     if (!hit) throw new Error('unknown dslKey: send the rules again as dsl: [texts]');
-    return [String(body.dslKey), hit];
+    return keptRules(String(body.dslKey), hit);
+}
+/** A rule set in use again: it becomes the last to go. */
+function keptRules(key, entry) {
+    SHIP_RULES.delete(key);
+    SHIP_RULES.set(key, entry);
+    return [key, entry];
 }
 /** The most parts, and the most modifier sources, a ship sent to a ship route may have. */
 export const MAX_SHIP_ENTRIES = 500;
@@ -323,15 +330,15 @@ const POST = {
         const [dslKey, entry] = shipRules(body);
         return newShipEncounter(body, { dslKey, entry });
     },
-    '/api/encounter/apply': (body) => applyToShip(body, encounterRules(body), rngFor(body)),
-    '/api/encounter/set': (body) => setShipEncounter(body, encounterRules(body)),
+    '/api/encounter/apply': (body, { work } = {}) => applyToShip(body, encounterRules(body), rngFor(body), { work }),
+    '/api/encounter/set': (body, { work } = {}) => setShipEncounter(body, encounterRules(body), { work }),
     // A ship encounter ticks a whole round. For any other document,
     // Phase 4: run one upkeep phase over the encounter document.
     // { encounter, phase: 'TURN_START'|'TURN_END'|'ROUND_END', actorKey?, customRules?, disabledRules? }
-    '/api/encounter/tick': (body) => {
+    '/api/encounter/tick': (body, { work } = {}) => {
         const { encounter } = body;
         if (encounter !== undefined && (encounter === null || typeof encounter !== 'object' || Array.isArray(encounter))) throw new Error(`encounter must be an object (received ${encounter === null ? 'null' : typeNameOf(encounter)})`);
-        if (isShipEncounter(encounter)) return tickShipEncounter(body, encounterRules(body), rngFor(body));
+        if (isShipEncounter(encounter)) return tickShipEncounter(body, encounterRules(body), rngFor(body), { work });
         const reg = registryFor(body);
         const rng = rngFor(body);
         const out = tickEncounter(body.encounter ?? emptyEncounter(), body.phase, reg, rng, body.actorKey ?? null);
@@ -466,7 +473,8 @@ function validateRules(body) {
         const effects = compile(program, { registers });
         compileTables(program);                                   // their load-time checks too
         compileActions(program, { fallback: body?.system });
-        checkPlayNames(program, registers);                       // against the names this text declares
+        // against the names this text declares; its roll_on may also name a built-in table
+        checkPlayNames(program, registers, { tables: program.tables.length ? [...program.tables, ...buildRegistry().tables()].map((t) => t.name) : [] });
         return {
             status: 200,
             body: {
@@ -500,8 +508,10 @@ export const LARGE_BODY_ROUTES = Object.freeze(['/api/ship', '/api/ship/action',
 /**
  * Resolve one API call. `path` is the pathname only (no query string).
  * Returns { status, body } — never throws.
+ * `context` is for callers in this process, never part of a request: { work }, a budget of work (kernel.mjs) that the
+ * ship encounter routes count against, for a scenario whose steps share one.
  */
-export function dispatch(method, path, body = {}) {
+export function dispatch(method, path, body = {}, context = {}) {
     const verb = String(method || 'GET').toUpperCase();
     if (verb === 'GET') {
         const fn = GET[path];
@@ -524,7 +534,7 @@ export function dispatch(method, path, body = {}) {
         if (Object.hasOwn(POST_OWN_STATUS, path)) return POST_OWN_STATUS[path](body ?? {});
         const fn = POST[path];
         if (!fn) return { status: 404, body: { error: `Unknown endpoint ${path}` } };
-        try { return { status: 200, body: fn(body ?? {}) }; }
+        try { return { status: 200, body: fn(body ?? {}, context) }; }
         catch (err) { return { status: 400, body: { error: err.message } }; }
     }
     return { status: 405, body: { error: `Method ${verb} not allowed` } };

@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { dispatch, MAX_SHIP_ENTRIES, _SHIP_RULES } from '../lib/api-router.mjs';
 import { EFFECT_RECORDS, MAX_SHIPS } from '../lib/ship-encounter.mjs';
-import { effectKinds, MAX_RUN_EVENTS, MAX_TICK_EVENTS } from '../lib/kernel.mjs';
+import { effectKinds, MAX_RUN_EVENTS, MAX_TICK_EVENTS, newWork } from '../lib/kernel.mjs';
 
 const RULES = `
 package "test.encounter" { system "rt2" }
@@ -663,4 +663,114 @@ test('a document stays one the routes take when its rules give a pool, or a maxi
     const sunk = fresh({ extra: 'ship "Sunk" { on ship_build.DERIVED then set integrity += 0 - 500 }\n' });
     assert.deepEqual(sunk.actors.a.pools.integrity, { cur: 0, max: 0 });
     apply(sunk, ['restore integrity 5']);
+});
+
+// --- the work of a request ----------------------------------------------------------
+/** A ship of `n` parts that all carry "inv:many". */
+const many = (n) => build({ parts: Array.from({ length: n }, (_, i) => ({ uid: `m${i}`, name: `Part ${i}`, refs: ['inv:many'] })) });
+const manyRules = (n, body) => Array.from({ length: n }, (_, i) => `component "Many ${i}" { meta { ref "inv:many" } ${body} }`).join('\n');
+/** A request with a budget of work of its own, as only a caller in this process can give. */
+const within = (max, route, body) => {
+    const work = newWork(max), res = dispatch('POST', `/api/encounter/${route}`, body, { work });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    return { ...res.body, work };
+};
+
+test('many rules that never apply, on many parts, stop at the work limit', () => {
+    const encounter = fresh({ extra: manyRules(20, 'on ship_change.AFTER when false then lose morale 1'), ship: many(20) });
+    const body = { encounter, actor: 'a', effects: Array(20).fill('lose integrity 1') };
+    const out = within(2000, 'apply', body);
+    assert.deepEqual(out.findings, [{ kind: 'work_limit', limit: 2000 }]);
+    assert.ok(out.events.length > 1 && out.events.length < 20, `${out.events.length} events`);
+    assert.ok(out.work.n < 2100);
+    assert.deepEqual(ok('apply', body).findings, []);                            // the limit of a request is far above this
+    refused('apply', { ...body, work: { n: 0, max: 5 } }, /unknown field 'work'/);
+});
+
+test('rules that only speak, on many parts, stop at the work limit with a short log', () => {
+    const encounter = fresh({ extra: manyRules(20, 'on ship_change.AFTER then emit "Creak"'), ship: many(20) });
+    const out = within(3000, 'apply', { encounter, actor: 'a', effects: Array(20).fill('lose integrity 1') });
+    assert.deepEqual(out.findings, [{ kind: 'work_limit', limit: 3000 }]);
+    assert.ok(out.log.length > 0 && out.log.length <= 3000, `${out.log.length} entries`);
+});
+
+test('the work limit holds for a whole tick, and one that reaches it stops there', () => {
+    const encounter = fresh({ extra: manyRules(20, 'on upkeep.ROUND_END when false then lose morale 1'), ship: many(20) });
+    const out = within(300, 'tick', { encounter });
+    assert.deepEqual(out.findings, [{ kind: 'work_limit', limit: 300, actor: 'a', checkpoint: 'upkeep.ROUND_END' }]);
+    assert.equal(out.encounter.round, 1);
+    assert.equal(ok('tick', { encounter }).encounter.round, 2);
+});
+
+test('the rules that derive a ship again count as work', () => {
+    const extra = Array.from({ length: 50 }, (_, i) => `ship "Idle ${i}" { on ship_build.DERIVED when false then set armour = 1 }`).join('\n');
+    const encounter = fresh({ extra });
+    const used = (effects) => within(1e6, 'apply', { encounter, actor: 'a', effects }).work.n;
+    assert.ok(used(['component named("Invented Plate") gains on_fire']) - used([]) >= 100);
+});
+
+// --- verbs and names ----------------------------------------------------------------
+test('a verb with no meaning for a ship is a finding at upkeep, in a table row and in an on_pass list', () => {
+    const extra = `ship "Burning" { on upkeep.TURN_END then declare damage 3; lose morale 1 }
+        ship "Bad Luck" { on upkeep.ROUND_END then add modifier "luck" = 1 }
+        roll_table "Mishaps" { die 1d10 1-10: "Sparks" then corrode 1; lose morale 2 }`;
+    const encounter = fresh({ extra });
+    const said = (out) => out.findings.filter((f) => f.actor === 'a').map(({ actor, ...f }) => f);
+    const kind = 'unsupported_action';
+    const ticked = ok('tick', { encounter });
+    assert.deepEqual(said(ticked).map((f) => [f.kind, f.action, f.rule, f.instead?.slice(0, 16)]),
+        [[kind, 'add modifier', 'Bad Luck', 'modify <what> +n'], [kind, 'declare damage', 'Burning', 'lose integrity 3']]);
+    assert.equal(cur(ticked.encounter, 'morale'), 99);                           // the rest of the list is done
+    const rolled = apply(encounter, ['roll_on "Mishaps"']);
+    assert.deepEqual(said(rolled), [{ kind, action: 'corrode', rule: 'table:Mishaps' }]);
+    assert.equal(cur(rolled.encounter, 'morale'), 98);
+    const passed = fresh({ extra: 'ship "Drill" { on upkeep.TURN_END then require_test "Command" 0 "panic" on_pass flag detonate }' });
+    const drilled = ok('tick', { encounter: passed, forcedRolls: { 'test:Command': [1, 1] } });
+    assert.deepEqual(said(drilled).filter((f) => f.kind === kind), [{ kind, action: 'flag detonate', rule: 'on_pass:Command' }]);
+});
+
+test('an effect of a request is held to the registered causes, skills and tables, as a rule is', () => {
+    const encounter = fresh({ extra: 'register loss_cause { "fire" }\nregister skill { "Command" }\nregister status { "Shaken" }\nroll_table "Mishaps" { die 1d10 1-10: "Sparks" }' });
+    const bad = (effect, match) => refused('apply', { encounter, actor: 'a', effects: [effect] }, match);
+    bad('lose morale 5 cause "fier"', /effects\[0\].*"fier" is not a registered loss_cause/);
+    bad({ kind: 'lose', pool: 'morale', amount: 5, cause: 'fier' }, /effects\[0\]\.cause: "fier" is not a registered loss_cause/);
+    bad('require_test "Comand" 0 "panic"', /"Comand" is not a registered skill/);
+    bad({ kind: 'test', characteristic: 'Comand' }, /effects\[0\]\.characteristic: "Comand" is not a registered skill/);
+    bad('require_test "Command" 0 "panic" on_pass roll_on "Nope"', /"Nope" is not a roll_table/);
+    apply(encounter, ['lose morale 5 cause "fire"', { kind: 'lose', pool: 'morale', amount: 1, cause: 'fire' }, { kind: 'lose', pool: 'morale', amount: 1, cause: null }, 'require_test "Command" 0 "panic"']);
+    apply(fresh(), ['lose morale 5 cause "anything"', 'require_test "Anything" 0 "panic"']);     // nothing registered: any name goes
+});
+
+// --- what derivation found ----------------------------------------------------------
+test('apply and tick say what the derivation of each ship found, once, marked as derived', () => {
+    const extra = 'keyword "Drilled" { modify loss("morale") -2 }\nkeyword "Costly" (n) { on ship_change.AFTER when change.is("morale") then lose population n }';
+    const ship = build();
+    ship.parts[1].refs.push('kw:drilled', 'kw:costly');
+    const encounter = fresh({ extra, ship });
+    const applied = apply(encounter, ['lose morale 5', 'component named("Invented Engine") gains on_fire', 'component named("Invented Engine") gains disabled']);
+    assert.deepEqual(applied.findings.map((f) => [f.from, f.actor, f.kind, f.part]),
+        [['derived', 'a', 'keyword_parameter', 'Invented Plate'], ['derived', 'a', 'modifier_source_missing', 'Invented Plate']]);
+    assert.deepEqual(ok('tick', { encounter }).findings, applied.findings);
+    assert.ok(applied.encounter.actors.a.derived.findings.every((f) => !('from' in f)));
+    const run = dispatch('POST', '/api/scenario/run', { scenario: { schema: 'ship-scenario/1', title: 't', cites: [], rules: [RULES + extra], ships: { a: { build: ship } }, setup: [],
+        steps: [{ apply: 'a', effects: ['lose morale 5'], expect: { findings: ['modifier_source_missing', 'keyword_parameter'] } }] } }).body;
+    assert.deepEqual(run.failures, []);
+});
+
+// --- rule sets ------------------------------------------------------------------------
+test('of two tables of one name, the one in the later file is rolled on', () => {
+    const table = (text) => `roll_table "Mishaps" { die 1d10 1-10: "${text}" }`;
+    const roll = (dsl) => apply(ok('new', { dsl, ships: { a: { build: build() } } }).encounter, ['roll_on "mishaps"']).events[0].text;
+    assert.equal(roll([RULES, table('first'), table('second')]), 'second');
+    assert.equal(roll([RULES, table('second'), table('first')]), 'first');
+});
+
+test('a rule set in use stays known while others come and go', () => {
+    const load = (i) => dispatch('POST', '/api/ship', { dsl: [`${RULES}\n// set ${i}`] }).body.dslKey;
+    const mine = load('mine');
+    for (let i = 0; i < 6; i++) {
+        load(i);
+        assert.equal(dispatch('POST', '/api/ship', { dslKey: mine }).status, 200, `after ${i + 1} others`);
+    }
+    for (let i = 6; i < 12; i++) { load(i); assert.equal(load('mine'), mine); }   // sent again as text, the same
 });

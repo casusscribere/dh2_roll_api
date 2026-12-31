@@ -561,3 +561,50 @@ test('a keyword\'s parameter reaches what its rule leads to: a passed test, also
         assert.equal(ship(run).pools.population.cur, 97, rule);
     }
 });
+
+test('the rules of a ship are asked for by checkpoint, in priority order, and only as far as they are read', () => {
+    const extra = `component "Late" { meta { ref "inv:plate" } on ship_change.AFTER priority 9 then lose morale 1 }
+        component "Early" { meta { ref "inv:plate" } on ship_change.AFTER priority 1 then lose morale 1 }
+        ship "Other" { on ship_change.BEFORE then cancel change }`;
+    const run = start({ extra });
+    const names = (checkpoint) => [...run.rules.bound('a', run.encounter, checkpoint)].map((e) => e.name);
+    assert.deepEqual([names('ship_change.AFTER'), names('ship_change.BEFORE'), names('upkeep.ROUND_END')], [['Early', 'Late'], ['Other'], []]);
+    assert.equal(run.rules.bound('a', run.encounter, 'ship_change.AFTER').next().value.part.uid, 'a3');
+});
+
+// --- a flag gained goes by its name in change.to too --------------------------------
+test('change.to is the flag a component gains, and empty when it loses one', () => {
+    const say = (to) => `ship "Seen" { on ship_change.AFTER when change.is("component") and change.to == "${to}" then lose morale 1 }`;
+    for (const name of ['on_fire', 'depressurised', 'disabled']) {
+        const run = start({ extra: say(name) });
+        applyEffect(run, 'a', flag(NAMED('Invented Plate'), name));
+        assert.equal(ship(run).pools.morale.cur, 99, name);
+        applyEffect(run, 'a', flag(NAMED('Invented Plate'), name, false));
+        assert.equal(ship(run).pools.morale.cur, 99, name);
+    }
+});
+
+test('the first event rule of the design runs as it is written there', () => {
+    const extra = 'keyword "Sealed" { on ship_change.BEFORE when change.is("component") and change.to == "depressurised" and chance(50) then cancel change }';
+    const sealed = build();
+    sealed.parts[2].refs.push('kw:sealed');
+    const opened = (face) => {
+        const run = start({ ship: sealed, extra, dice: [die(face, 100)] });
+        const e = applyEffect(run, 'a', flag(NAMED('Invented Plate'), 'depressurised'));
+        return [e.cancelled, !!ship(run).components.a3?.depressurised];
+    };
+    assert.deepEqual([opened(50), opened(51)], [[true, false], [false, true]]);
+});
+
+// --- what derivation finds ----------------------------------------------------------
+test('a part whose keyword changes numbers is a finding when no modifier source carries the keyword', () => {
+    const extra = 'keyword "Drilled" { modify loss("morale") -2 }\nkeyword "Loud" { on ship_change.AFTER when change.is("integrity") then lose morale 1 }';
+    const found = (modifierSources) => {
+        const drilled = { ...build(), modifierSources };
+        drilled.parts[2].refs.push('kw:drilled', 'kw:loud');
+        const run = start({ ship: drilled, extra });
+        return [applyEffect(run, 'a', loseMorale).amount, ship(run).derived.findings.map((f) => [f.kind, f.ref, f.part, f.uid])];
+    };
+    assert.deepEqual(found(undefined), [5, [['modifier_source_missing', 'kw:drilled', 'Invented Plate', 'a3']]]);
+    assert.deepEqual(found([{ name: 'Invented Plate', uid: 'a3', refs: ['kw:drilled'], kind: 'component' }]), [3, []]);
+});

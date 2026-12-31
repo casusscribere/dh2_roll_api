@@ -15,7 +15,7 @@
  */
 import { CHECKPOINTS } from './pipeline.mjs';
 import {
-    MAX_TICK_EVENTS, applyEffect, applyStatement, budgetSpent, createRun, isOpenEnded, own, recordEvent, runSpent, runUpkeep, startBudget,
+    MAX_TICK_EVENTS, applyEffect, applyStatement, budgetSpent, createRun, isOpenEnded, own, recordEvent, runSpent, runUpkeep, startBudget, workSpent,
 } from './kernel.mjs';
 import { FLAG_FIELDS, PART_FIELDS, actorRules, newShipActor, rederive } from './ship-actor.mjs';
 import { LOSS_POOLS, RELATION_ARCS, Registers } from './dsl/typed-modifiers.mjs';
@@ -237,8 +237,18 @@ function runOver(encounter, { dslKey, entry }, options = {}) {
 }
 const NO_EVENT = { id: null, source: null };
 
+/** What the derivation of each ship found, as the ships now stand, for the `findings` of an answer: each once for its ship,
+ *  kind and subject, with the ship's key as `actor`, and marked as derived: nothing in the request need have caused it. */
+function derivedFindings({ actors }) {
+    const told = new Map();
+    for (const [actor, { derived }] of Object.entries(actors)) for (const f of derived.findings) {
+        const key = JSON.stringify([actor, f.kind, f.part, f.partIndex, f.uid, f.field, f.source, f.ref, f.rule]);
+        if (!told.has(key)) told.set(key, { ...f, actor, from: 'derived' });
+    }
+    return [...told.values()];
+}
 const resultOf = ({ encounter, events, findings, undecided, log, rng }) =>
-    ({ encounter, events, findings, undecided, log, rollTrace: rng.trace, unused: rng.unused() });
+    ({ encounter, events, findings: [...findings, ...derivedFindings(encounter)], undecided, log, rollTrace: rng.trace, unused: rng.unused() });
 
 // ---- new ------------------------------------------------------------------------------------------------------------
 /** A copy of a build whose parts all have a uid: one without gets `p1`, `p2`, …, passing over those taken. -> { build, generated: { uid: part name } } */
@@ -303,7 +313,11 @@ function tableAt(name, at, entry, row = null) {
 const SELECTORS = { chosen: [], this: [], struck: [], random: ['type'], named: ['name'], of_type: ['type'] };
 /** kind -> the fields a caller may send, and the check of their values. */
 const EFFECTS = {
-    lose: { fields: ['pool', 'amount', 'cause'], check(e, at) { poolAt(e, at); numberAt(e.amount, `${at}.amount`, 0); optionalText(e.cause, `${at}.cause`); } },
+    lose: { fields: ['pool', 'amount', 'cause'], check(e, at, entry) {
+        poolAt(e, at);
+        numberAt(e.amount, `${at}.amount`, 0);
+        if (!isBlank(e.cause)) registeredAt(entry, 'loss_cause', e.cause, `${at}.cause`);
+    } },
     restore: { fields: ['pool', 'amount'], check(e, at) { poolAt(e, at); numberAt(e.amount, `${at}.amount`, 0); } },
     component: { fields: ['selector', 'state', 'flag', 'on'], check(e, at) {
         const by = oneOf(objectAt(e.selector, `${at}.selector`).by, Object.keys(SELECTORS), `${at}.selector.by`);
@@ -328,7 +342,7 @@ const EFFECTS = {
         optionalNumber(e.area, `${at}.area`);
     } },
     test: { fields: ['characteristic', 'value', 'onFail', 'onFailRollTable', 'onFailApply'], check(e, at, entry) {
-        nameAt(e.characteristic, `${at}.characteristic`);
+        registeredAt(entry, 'skill', e.characteristic, `${at}.characteristic`);
         optionalNumber(e.value, `${at}.value`);
         optionalText(e.onFail, `${at}.onFail`);
         if (!isBlank(e.onFailRollTable)) tableAt(e.onFailRollTable, `${at}.onFailRollTable`, entry);
@@ -344,16 +358,18 @@ const STATEMENT = 'apply';
  *  hold plain data only, so nothing in it can reach the kernel's own options or carry parsed actions. */
 function readEffect(given, at, entry) {
     if (typeof given === 'string') {
-        let action;
-        try {
-            action = parseEffect(given);
+        /** Do it; what it throws names the effect. */
+        const asRule = (check) => { try { return check(); } catch (err) { return fail(`${at} (${given}): ${err.message}`); } };
+        const registers = new Registers().add({ registers: Object.entries(entry.registers ?? {}).map(([kind, entries]) => ({ kind, entries })) });
+        const { action, rule } = asRule(() => {
+            const action = parseEffect(given);
             const rule = { type: 'Rule', kind: 'ship', name: STATEMENT, on: CHECKPOINTS.UPKEEP_ROUND_END, branches: [{ when: null, actions: [action] }], line: 1, col: 1 };
-            const registers = new Registers().add({ registers: Object.entries(entry.registers ?? {}).map(([kind, entries]) => ({ kind, entries })) });
             compileRule(rule, null, registers);
-            checkPlayNames({ rules: [rule] }, registers);
-        } catch (err) { fail(`${at} (${given}): ${err.message}`); }
+            return { action, rule };
+        });
         if (action.action === 'roll_on') tableAt(action.table, at, entry, action.row);
         if (action.onFailRollTable) tableAt(action.onFailRollTable, at, entry);
+        asRule(() => checkPlayNames({ rules: [rule] }, registers, { tables: entry.registry.tables().map((t) => t.name) }));   // an on_pass list's too
         return (run, key, opts) => applyStatement(run, key, action, STATEMENT, opts);
     }
     const { kind } = objectAt(given, at);
@@ -388,10 +404,10 @@ function relationGiven(given, source, actorKey) {
 
 const APPLY_FIELDS = ['encounter', 'actor', 'source', 'relation', 'effects', 'inputs', 'dsl', 'forcedRolls', 'seed'];
 /** POST /api/encounter/apply -> { encounter, events, findings, undecided, log, rollTrace, unused } */
-export function applyToShip(body, rules, rng) {
+export function applyToShip(body, rules, rng, { work } = {}) {
     only(body, APPLY_FIELDS, 'the request');
     atMost(listAt(body.effects, 'effects').length, MAX_EFFECTS, 'effects');
-    const run = runOver(body.encounter, rules, { rng });
+    const run = runOver(body.encounter, rules, { rng, work });
     run.inputs = inputsOf(body.inputs, actorAt(run.encounter, body.actor));
     const source = sourceOf(body.source, run.encounter);
     run.relation = relationGiven(body.relation, source, body.actor);
@@ -446,7 +462,7 @@ function replaceBuild(run, key, given, entry) {
     const actor = run.encounter.actors[key];
     const { build, generated } = withUids(given, 'build', entry);
     const { system, basis, environment } = run.encounter;
-    const fresh = newShipActor(build, entry, { name: actor.name, system, houseRules: basis === 'campaign', environment });
+    const fresh = newShipActor(build, entry, { name: actor.name, system, houseRules: basis === 'campaign', environment, work: run.work });
     actor.build = fresh.build;
     // a uid made up for one build says nothing about the part that has it in another
     const aboard = new Set((build.parts ?? []).map((p) => p.uid).filter((uid) => !Object.hasOwn(generated, uid) && !actor.generatedUids?.includes(uid)));
@@ -465,10 +481,10 @@ const SET_FIELDS = ['encounter', 'relations', 'environment', 'actor', ...ACTOR_F
  * what was there. The ship is derived again before its pools are set, so a pool is held to the maximum the edit leads to;
  * one brought down by a lowered maximum is a `pool_capped` event.
  */
-export function setShipEncounter(body, rules) {
+export function setShipEncounter(body, rules, { work } = {}) {
     only(body, SET_FIELDS, 'the request');
     const { entry } = rules;
-    const run = runOver(body.encounter, rules);
+    const run = runOver(body.encounter, rules, { work });
     const { encounter } = run;
     const given = (field) => body[field] !== undefined;
     let generated = null;
@@ -543,17 +559,17 @@ const TICK_FIELDS = ['encounter', 'phase', 'source', 'dsl', 'forcedRolls', 'seed
  *  Every ship is taken through a step, in the order of the document, before the next step begins. A tick with
  *  MAX_TICK_EVENTS events stops where it is, with an `event_limit` finding: what was still to come is left out, the
  *  countdown and the next round too. */
-export function tickShipEncounter(body, rules, rng) {
+export function tickShipEncounter(body, rules, rng, { work } = {}) {
     only(body, TICK_FIELDS, 'the request');
     if (!isBlank(body.phase) && body.phase !== 'ROUND_END') fail(`phase ${show(body.phase)}: a ship encounter ticks a whole round (leave phase out, or send ROUND_END)`);
-    const run = runOver(body.encounter, rules, { rng, maxEvents: MAX_TICK_EVENTS });
+    const run = runOver(body.encounter, rules, { rng, work, maxEvents: MAX_TICK_EVENTS });
     const ships = Object.keys(run.encounter.actors);
     const source = sourceOf(body.source, run.encounter);
     const held = new Set(Object.values(run.encounter.actors).flatMap((actor) => actor.statuses));
     const step = (checkpoint) => { for (const key of ships) if (!runSpent(run)) runUpkeep(run, checkpoint, key, { source }); };
     step(CHECKPOINTS.UPKEEP_ROUND_END);
     step(CHECKPOINTS.UPKEEP_TURN_END);
-    if (run.stopped) return resultOf(run);
+    if (workSpent(run) || run.stopped) return resultOf(run);
     for (const key of ships) { ageStatuses(run, key, held); resetCounters(run, key); }
     run.encounter.round += 1;
     step(CHECKPOINTS.UPKEEP_ROUND_START);
