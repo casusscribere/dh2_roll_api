@@ -162,7 +162,7 @@ test('two rules that trigger each other stop with a finding', () => {
     applyEffect(run, 'a', lose('morale', 1));
     assert.deepEqual(trail(run), [['e1', 'morale', 1, null], ['e2', 'population', 1, 'e1'], ['e3', 'morale', 1, 'e2']]);
     assert.deepEqual(run.events.map((e) => e.rules), [['a'], ['b'], []]);
-    assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: ['a', 'b', 'a'] }]);
+    assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: ['a', 'b', 'a'], actor: 'a', effect: 'lose', name: 'morale' }]);
     assert.deepEqual([cur(run, 'morale'), cur(run, 'population')], [98, 99]);
 });
 
@@ -176,7 +176,7 @@ test('a guarded rule that would not have fired leaves no finding, and asking rol
     const dice = start(after('A', 'lose population 1', 'change.is("morale") and chance(50)') + after('B', 'lose morale 1', 'change.is("population")'),
         { dice: [d100(10)] });                                                   // one die: a second would throw
     applyEffect(dice, 'a', lose('morale', 1));
-    assert.deepEqual(dice.findings, [{ kind: 'chain_stopped', chain: ['a', 'b', 'a'] }]);
+    assert.deepEqual(dice.findings, [{ kind: 'chain_stopped', chain: ['a', 'b', 'a'], actor: 'a', effect: 'lose', name: 'morale' }]);
 });
 
 test('a chain of different rules stops at the maximum depth', () => {
@@ -235,7 +235,7 @@ test('a loop through BEFORE rules stops with one finding', () => {
         const run = start(A + B);
         applyEffect(run, 'a', lose('morale', 1));
         assert.deepEqual(trail(run), [['e1', 'morale', 1, null], ['e2', 'population', 1, 'e1'], ['e3', 'morale', 1, 'e2']]);
-        assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: ['a', 'b', 'a'] }]);
+        assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: ['a', 'b', 'a'], actor: 'a', effect: 'lose', name: 'morale' }]);
     }
     const alone = start(before('Dread', 'lose morale 1', 'change.is("morale")'));   // skipped on its own change: silent
     applyEffect(alone, 'a', lose('morale', 1));
@@ -256,7 +256,7 @@ test('a loop is reported when the guarded rule needs a high roll', () => {
         { dice: [d100(90)] });
     applyEffect(run, 'a', lose('morale', 1));
     assert.equal(run.events.length, 3);
-    assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: ['a', 'b', 'a'] }]);
+    assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: ['a', 'b', 'a'], actor: 'a', effect: 'lose', name: 'morale' }]);
 });
 
 test('a die-valued modifier is rolled into the loss, under its own label', () => {
@@ -481,12 +481,12 @@ test('a loop through a test or a table is reported; a rule that raises its own c
     ]) {
         const run = start(TOLL + after('Alarm', then, 'change.is("integrity")'), { doc: crewed(), dice });
         applyEffect(run, 'a', lose('integrity', 3));
-        assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: ['alarm', 'alarm'] }], then);
+        assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: ['alarm', 'alarm'], actor: 'a', effect: 'lose', name: 'integrity' }], then);
         assert.equal(cur(run, 'integrity'), 36);
     }
     const replaced = start(TOLL + before('Swap', 'replace change with roll_on "Toll"', 'change.is("integrity")'), { dice: [die(1, 5)] });
     applyEffect(replaced, 'a', lose('integrity', 3));
-    assert.deepEqual(replaced.findings, [{ kind: 'chain_stopped', chain: ['swap', 'swap'] }]);
+    assert.deepEqual(replaced.findings, [{ kind: 'chain_stopped', chain: ['swap', 'swap'], actor: 'a', effect: 'lose', name: 'integrity' }]);
 
     const direct = start(after('Alarm', 'lose integrity 1', 'change.is("integrity")'));
     applyEffect(direct, 'a', lose('integrity', 3));
@@ -497,6 +497,24 @@ test('a branching table loop is reported once, by the name of what was refused',
     const run = start('roll_table "Loop" { die 1d5 1-5: "Again" then roll_on "Loop"; roll_on "Loop" }', { dice: Array.from({ length: 200 }, () => die(1, 5)) });
     applyEffect(run, 'a', onTable({ table: 'Loop' }));
     assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: [], actor: 'a', effect: 'table', name: 'Loop' }, { kind: 'event_limit', limit: 200 }]);
+});
+
+test('a row that raises a guarded change several times is reported once for each distinct cause', () => {
+    const run = start('roll_table "Toll" { die 1d5 1-5: "Cracks" then lose integrity 1; lose integrity 1; lose morale 1; lose morale 1 }\n'
+        + after('Alarm', 'roll_on "Toll"', 'change.kind == "lose"'), { dice: [die(1, 5), die(1, 5)] });
+    const stopped = ['integrity', 'morale'].map((name) => ({ kind: 'chain_stopped', chain: ['alarm', 'alarm'], actor: 'a', effect: 'lose', name }));
+    applyEffect(run, 'a', lose('integrity', 1));
+    assert.deepEqual(run.findings, stopped);
+    applyEffect(run, 'a', lose('integrity', 1));                                 // the same causes later in the run
+    assert.deepEqual(run.findings, stopped);
+});
+
+test('two unrelated chains that both reach the maximum depth are both reported', () => {
+    const steps = (letter) => Array.from({ length: 8 }, (_, i) => after(`${letter} ${i}`, `lose morale 1 cause "${letter}${i + 1}"`, `change.cause == "${letter}${i}"`)).join('');
+    const run = start(steps('p') + steps('q'));
+    for (const letter of ['p', 'q', 'p']) applyEffect(run, 'a', lose('morale', 1, `${letter}0`));
+    assert.deepEqual(run.findings, ['p', 'q'].map((letter) => ({ kind: 'chain_stopped', chain: Array.from({ length: 8 }, (_, i) => `${letter}-${i}`),
+        actor: 'a', effect: 'lose', name: 'morale' })));
 });
 
 test('a target that is no number is a finding, and nothing is rolled', () => {
