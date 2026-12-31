@@ -68,6 +68,18 @@ export function byRef(holders) {
     return out;
 }
 
+/** Is a budget of work used up? Never, where there is none. */
+export const isSpent = (work) => !!work && work.n >= work.max;
+/** Add a finding, which takes one from the budget of work. -> false, and nothing added, when it is used up */
+export function addFinding(list, work, finding) {
+    if (isSpent(work)) return false;
+    if (work) work.n += 1;
+    list.push(finding);
+    return true;
+}
+/** A name as a message shows it: cut when it is long. */
+export const brief = (name, most = 80) => (String(name).length > most ? `${String(name).slice(0, most)}…` : name);
+
 /** Every rule ref the ship carries (parts and modifier sources), each once, in order. */
 const carriedRefs = (ship) => [...new Set([...(ship.parts ?? []), ...(ship.modifierSources ?? [])].flatMap((p) => p.refs ?? []))];
 
@@ -83,7 +95,8 @@ function runCarried(one, ship, ctx) {
  * ship_build.HULL (R1, 2026-12-22): the declarations phase. Runs first: the unbound HULL rules once, then for every
  * distinct ref the ship carries the rules bound to it, once (with the first part or source carrying it as the
  * component scope). -> { builtIns, grants, componentModifiers, actions, actionModifiers, toggles }.
- * `work`, here and below: a counter ({ n }) that goes up by the number of rules considered, for a caller with a limit.
+ * `work`, here and below: a budget ({ n, max }, newWork of kernel.mjs) that each rule considered and each finding takes one
+ * from. Once it is used up nothing more is run, and buildShip says so with a `work_limit` finding: its numbers are not whole.
  */
 export function shipFacts(registry, ship, { index = null, system = 'rt1', work = null } = {}) {
     const idx = (index ?? indexShipRules(registry)).hull;
@@ -123,8 +136,10 @@ export function bindParams(eff, part) {
 }
 
 function runEffects(effects, ctx) {
-    if (ctx.work) ctx.work.n += effects.length;
+    const { work } = ctx;
     for (const eff of effects) {
+        if (isSpent(work)) return;
+        if (work) work.n += 1;
         ctx.params = eff.params ? bindParams(eff, ctx.part) : null;   // a keyword's parameters, from the part carrying it
         if (ctx.params === MISSING) continue;                 // reported by shipFindings (keyword_parameter)
         ctx.pendingCircumstance = null;                       // set by has_circumstance() when collecting conditional effects
@@ -227,7 +242,7 @@ export function shipModifiers(registry, ship, { index = null, system = 'rt1', wo
     for (const src of ship.modifierSources ?? []) {
         const ctx = new RollContext({ rng: noDice, ship, system, work, part: src, declaredModifiers: [], facts, togglesSeen: seen });
         runEffects(idx.unbound, ctx);
-        for (const ref of src.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
+        for (const ref of refsOf(src)) runEffects(idx.bound.get(ref) ?? [], ctx);
         const items = ctx.declaredModifiers;
         const uid = from.get(src)?.uid;
         const entry = (text, its) => ({ text, parsed: its.map((x) => ({ stat: x.target, delta: x.delta, core: x.core, ...(x.set !== null ? { set: x.set } : {}),
@@ -268,18 +283,22 @@ export function shipFindings(registry, ship, { index = null, system = 'rt1', fac
     const ctx = new RollContext({ rng: noDice, ship, system, work, part: null, findings: [], facts: f });
     (ship.parts ?? []).forEach((part, i) => {
         ctx.part = { ...part, index: part.index ?? i };
-        for (const ref of part.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
+        for (const ref of refsOf(part)) runEffects(idx.bound.get(ref) ?? [], ctx);
     });
     ctx.part = null;
     runEffects(idx.unbound, ctx);
-    if (own) ctx.findings.push(...builtInFindings(ship, f));
-    const told = new Set();                                   // a keyword that needs a number its carrier did not give
-    for (const p of [...(ship.parts ?? []), ...(ship.modifierSources ?? [])]) for (const ref of p.refs ?? []) {
+    if (own) for (const finding of builtInFindings(ship, f)) if (!addFinding(ctx.findings, work, finding)) break;
+    const told = new Map();                                   // a keyword that needs a number its carrier did not give: ref -> the names told
+    for (const p of [...(ship.parts ?? []), ...(ship.modifierSources ?? [])]) for (const ref of refsOf(p)) {
         const eff = all.params?.get(ref);
-        if (!eff || told.has(`${ref}|${p.name}`) || bindParams(eff, p) !== MISSING) continue;
-        told.add(`${ref}|${p.name}`);
-        ctx.findings.push({ kind: 'keyword_parameter', message: `${eff.keyword ?? eff.name}: needs a value for ${eff.params.filter((x) => x.default === null).map((x) => x.name).join(', ')}; ${p.name ?? 'this part'} gives none, so the rule was skipped.`,
-            value: null, expected: null, field: eff.keyword ?? null, source: eff.keyword ?? null, part: p.name ?? null, partIndex: p.index ?? null, rule: eff.name });
+        if (!eff || told.get(ref)?.has(p.name) || bindParams(eff, p) !== MISSING) continue;
+        if (!told.has(ref)) told.set(ref, new Set());
+        told.get(ref).add(p.name);
+        const keyword = eff.keyword ? brief(eff.keyword, 200) : null;
+        const missing = eff.params.filter((x) => x.default === null).map((x) => x.name).join(', ');
+        if (!addFinding(ctx.findings, work, { kind: 'keyword_parameter',
+            message: `${brief(eff.keyword ?? eff.name)}: needs a value for ${brief(missing)}; ${brief(p.name ?? 'this part')} gives none, so the rule was skipped.`,
+            value: null, expected: null, field: keyword, source: keyword, part: p.name ?? null, partIndex: p.index ?? null, rule: brief(eff.name, 240) })) return ctx.findings;
     }
     return ctx.findings;
 }
@@ -344,7 +363,7 @@ export function shipTotals(ship, powerAdjustments = [], facts = null) {
 
 /**
  * -> { base, nominal, current, contributions, log }. `index` (from indexShipRules) may be passed in to reuse it
- * across ships.
+ * across ships. With a budget of `work`, see shipFacts.
  */
 export function buildShip(registry, ship, { index = null, system = 'rt1', conditional = false, work = null } = {}) {
     const idx = index ?? indexShipRules(registry);
@@ -365,7 +384,7 @@ export function buildShip(registry, ship, { index = null, system = 'rt1', condit
     for (const part of ship.parts ?? []) {
         ctx.part = part;
         runEffects(idx.unbound, ctx);
-        for (const ref of part.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
+        for (const ref of refsOf(part)) runEffects(idx.bound.get(ref) ?? [], ctx);
     }
     ctx.part = null;
     ctx.collectConditional = false;
@@ -387,7 +406,8 @@ export function buildShip(registry, ship, { index = null, system = 'rt1', condit
     if (ship.modifierSources) Object.assign(out, shipModifiers(registry, withFacts, { index: idx, system, work }));
     if (ship.loadout) out.totals = shipTotals(ship, out.powerAdjustments ?? [], facts);
     out.findings = shipFindings(registry, ship, { index: idx, system, work, facts: ship.facts ? null : facts });
-    if (!ship.facts) out.findings.push(...builtInFindings(ship, facts));
+    if (!ship.facts) for (const finding of builtInFindings(ship, facts)) if (!addFinding(out.findings, work, finding)) break;
+    if (isSpent(work)) out.findings.push({ kind: 'work_limit', limit: work.max });
     out.facts = facts;
     out.toggles = mergeToggles(seen, out.toggles ?? []);
     return out;

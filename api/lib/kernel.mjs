@@ -39,7 +39,7 @@ export const newWork = (max = MAX_RUN_WORK) => ({ n: 0, max });
 /**
  * One resolution: a copy of the encounter (the caller's is never changed) and what happened to it.
  * `undecided` lists the typed modifiers whose condition the state of play did not answer: never counted.
- * rules = { registry, index, modifiersFor(actorKey, encounter) → modifier list, bound(actorKey, encounter, checkpoint) →
+ * rules = { registry, index, modifiersFor(actorKey, encounter) → modifier list, bound(actorKey, encounter, checkpoint, work) →
  * every Effect that reaches the actor at the checkpoint }, both asked about the run's own encounter as it now stands. `bound`
  * may answer with a list in any order and with Effects of other checkpoints in it, or with an iterator that gives those of
  * the checkpoint only, in priority order: a run that stops then never makes the rest. An Effect bound to a part of the ship
@@ -242,7 +242,7 @@ function runRules(run, checkpoint, actorKey, event, change, { source, chain, rep
     // Could a skipped rule have fired? Asked on copies whose dice all roll lowest, then highest, so the run's own dice
     // are not used up.
     const couldFire = (eff) => !eff.when || [0, 1 - Number.EPSILON].some((face) => eff.when({ ...ctx, rng: () => face }));
-    const reaching = run.rules.bound(actorKey, run.encounter, checkpoint);
+    const reaching = run.rules.bound(actorKey, run.encounter, checkpoint, run.work);
     const effects = Array.isArray(reaching)
         ? reaching.filter((e) => e.checkpoint === checkpoint).sort((a, b) => (a.priority - b.priority) || ((a._seq ?? 0) - (b._seq ?? 0)))
         : reaching;
@@ -278,6 +278,7 @@ function runRules(run, checkpoint, actorKey, event, change, { source, chain, rep
             if (!spend(run)) return;
             yield guard(eff);
         }
+        workSpent(run);                                                      // `bound` may have used up the rest
     }
     const logged = run.log.length;
     runCheckpoint({ at: guarded }, checkpoint, ctx);

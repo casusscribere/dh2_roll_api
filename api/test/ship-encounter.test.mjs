@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { dispatch, MAX_SHIP_ENTRIES, _SHIP_RULES } from '../lib/api-router.mjs';
-import { EFFECT_RECORDS, MAX_SHIPS } from '../lib/ship-encounter.mjs';
+import { EFFECT_RECORDS, MAX_NAME_LENGTH, MAX_PART_REFS, MAX_SHIPS } from '../lib/ship-encounter.mjs';
 import { effectKinds, MAX_RUN_EVENTS, MAX_TICK_EVENTS, newWork } from '../lib/kernel.mjs';
 
 const RULES = `
@@ -773,4 +773,64 @@ test('a rule set in use stays known while others come and go', () => {
         assert.equal(dispatch('POST', '/api/ship', { dslKey: mine }).status, 200, `after ${i + 1} others`);
     }
     for (let i = 6; i < 12; i++) { load(i); assert.equal(load('mine'), mine); }   // sent again as text, the same
+});
+
+test('the work limit holds between the ships of a request: a run over them stops, and no route answers with half a ship', () => {
+    const extra = Array.from({ length: 20 }, (_, i) => `ship "Idle ${i}" { on ship_build.DERIVED when false then set armour = 1 }`).join('\n');
+    const ships = Object.fromEntries(['a', 'b', 'c', 'd'].map((key) => [key, { build: build() }]));
+    const dsl = [RULES + extra];
+    const { encounter } = ok('new', { dsl, ships });
+    const one = within(1e6, 'apply', { encounter, actor: 'a', effects: [] }).work.n;       // what deriving the four costs
+    const max = Math.ceil(one / 2);
+    const cut = within(max, 'apply', { encounter, actor: 'a', effects: ['lose morale 5'] });
+    assert.deepEqual([cut.findings, cut.events], [[{ kind: 'work_limit', limit: max }], []]);
+    assert.ok(cut.work.n <= max + 5, `${cut.work.n} of ${max}`);
+    assert.deepEqual(cut.encounter.actors.a.pools, encounter.actors.a.pools);
+    for (const [route, body] of [['new', { dsl, ships }], ['set', { encounter }], ['set', { encounter, environment: { circumstances: [] } }], ['set', { encounter, actor: 'a', build: build() }]]) {
+        for (const most of [max, one]) {
+            const res = dispatch('POST', `/api/encounter/${route}`, body, { work: newWork(most) });
+            assert.equal(res.status, 400, `${route} at ${most}`);
+            assert.match(res.body.error, /work_limit/);
+        }
+    }
+    assert.equal(dispatch('POST', '/api/encounter/set', { encounter, environment: { circumstances: [] } }, { work: newWork(one * 2 + 1) }).status, 200);
+    const all = dispatch('POST', '/api/encounter/set', { encounter, environment: { circumstances: [] } }, { work: newWork(Math.ceil(one * 1.5)) });
+    assert.equal(all.status, 400);                                               // spent in the ships the edit made stale
+});
+
+test('a tick whose countdown uses up the work stops there, before the next round', () => {
+    const extra = 'register status { "Shaken" }\n' + Array.from({ length: 50 }, (_, i) => `ship "Idle ${i}" { on ship_build.DERIVED when false then set armour = 1 }`).join('\n');
+    const ships = Object.fromEntries(['a', 'b', 'c'].map((key) => [key, { build: build() }]));
+    let { encounter } = ok('new', { dsl: [RULES + extra], ships });
+    for (const actor of ['a', 'b', 'c']) ({ encounter } = ok('set', { encounter, actor, statuses: [{ name: 'Shaken', duration: 3 }] }));
+    const derived = within(1e6, 'apply', { encounter, actor: 'a', effects: [] }).work.n;
+    const out = within(derived + 60, 'tick', { encounter });
+    assert.deepEqual(out.findings.map((f) => f.kind), ['work_limit']);
+    assert.equal(out.encounter.round, 1);
+    assert.deepEqual(['a', 'b', 'c'].map((key) => out.encounter.actors[key].statuses[0].duration), [2, 3, 3]);
+});
+
+test('derived findings use up work as they are gathered, and are told apart by part, not by a long name', () => {
+    const extra = 'keyword "Drilled" { modify loss("morale") -2 }';
+    const parts = Array.from({ length: 30 }, (_, i) => ({ uid: `m${i}`, name: 'Same Name', refs: ['kw:drilled', 'kw:drilled'] }));
+    const encounter = fresh({ extra, ship: build({ parts, modifierSources: [] }) });
+    const body = { encounter, actor: 'a', effects: [] };
+    const whole = within(1e6, 'apply', body);
+    assert.deepEqual(whole.findings.map((f) => f.uid), parts.map((p) => p.uid));
+    const cut = within(whole.work.n - 10, 'apply', body);
+    assert.equal(cut.findings.filter((f) => f.kind === 'work_limit').length, 1);
+    assert.ok(cut.findings.length > 1 && cut.findings.length <= 22, `${cut.findings.length} findings`);
+});
+
+test('a build holds at most so many refs a part, and names of at most so many characters', () => {
+    const refs = (n) => Array.from({ length: n }, (_, i) => `inv:r${i}`);
+    const make = (part, field = 'parts') => dispatch('POST', '/api/encounter/new', { dsl: [RULES], ships: { a: { build: build({ [field]: [{ uid: 'x', name: 'X', kind: 'other', ...part }] }) } } });
+    assert.deepEqual([MAX_PART_REFS, MAX_NAME_LENGTH], [100, 200]);
+    for (const field of ['parts', 'modifierSources']) {
+        assert.equal(make({ refs: refs(MAX_PART_REFS), name: 'n'.repeat(MAX_NAME_LENGTH) }, field).status, 200);
+        assert.match(make({ refs: refs(MAX_PART_REFS + 1) }, field).body.error, new RegExp(`${field}\\[0\\]\\.refs has 101 entries \\(at most 100\\)`));
+        assert.match(make({ name: 'n'.repeat(MAX_NAME_LENGTH + 1) }, field).body.error, new RegExp(`${field}\\[0\\]\\.name has 201 characters \\(at most 200\\)`));
+        assert.match(make({ uid: 'u'.repeat(MAX_NAME_LENGTH + 1) }, field).body.error, /uid has 201 characters/);
+        assert.match(make({ name: ['X'] }, field).body.error, /name must be text/);
+    }
 });

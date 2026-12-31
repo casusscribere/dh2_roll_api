@@ -470,7 +470,9 @@ Other pipelines use qualified ids:
   carries its ref (`modifier_source_missing`).
   **Work:** one request may consider 1,000,000 rules, typed modifiers, log entries, findings and raised effects together
   (`MAX_RUN_WORK`), and so may all the steps of a scenario. Then it stops, with a `work_limit` finding; a change whose BEFORE
-  rules were cut short is not applied, and its event is marked `stopped`.
+  rules were cut short is not applied, and its event is marked `stopped`. Rules that derive a ship count, and so does a rule
+  left out because its part gives no value for a parameter. A ship whose derivation is cut short keeps its pools;
+  `/api/encounter/new` and `set` refuse such a request.
   Functions on the ship itself: `pool("morale")`, `below("morale", 70)` (70 or less), `counter("name")`, and
   `crossed_below("morale", 70)` / `crossed_above("morale", 70)`, true only when this change moved the pool across 70.
 

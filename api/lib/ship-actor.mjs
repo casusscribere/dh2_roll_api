@@ -7,7 +7,7 @@
  *
  * `rulesEntry` = { registry, index, … }: a compiled rule set, as api-router.mjs keeps them.
  */
-import { MISSING, bindParams, buildShip, byRef, isComponentSource, sourceParts } from './ship-build.mjs';
+import { MISSING, addFinding, bindParams, brief, buildShip, byRef, isComponentSource, isSpent, sourceParts } from './ship-build.mjs';
 import { effectsForPhase } from './dsl/compiler.mjs';
 import { LOSS_POOLS } from './dsl/typed-modifiers.mjs';
 import { COMPONENT_STATES, partDisabled, partState } from './dsl/vocabulary.mjs';
@@ -50,6 +50,8 @@ export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRul
  * full; one whose maximum the rules do not give keeps what it has. A modifier source of a component that is not among the
  * parts is a finding: its modifiers count whatever happens to the ship.
  * `circumstances`: all the ship is in (circumstancesNow); left out, those its build lists.
+ * When the budget of `work` is used up on the way, the numbers are not whole: the pools stay as they were, and so does what
+ * was derived before; a ship that had nothing derived gets what there is, with a `work_limit` finding.
  */
 export function deriveActor(actor, rulesEntry, system = 'dh2', circumstances = null, work = null) {
     for (const part of actor.build.parts ?? []) {
@@ -65,9 +67,15 @@ export function deriveActor(actor, rulesEntry, system = 'dh2', circumstances = n
     const linked = sourceParts(actor.build);
     for (const src of actor.build.modifierSources ?? []) {
         if (!isComponentSource(src) || linked.has(src)) continue;
-        findings.push({ kind: 'modifier_source_unlinked', message: `${src.name}: no component of this ship has that name or uid, so its modifiers always count.`, source: src.name });
+        const message = `${brief(src.name)}: no component of this ship has that name or uid, so its modifiers always count.`;
+        if (!addFinding(findings, work, { kind: 'modifier_source_unlinked', message, source: src.name })) break;
     }
-    findings.push(...missingSources(actor.build, rulesEntry.index));
+    tellMissingSources(findings, work, actor.build, rulesEntry.index);
+    if (isSpent(work)) {
+        if (!findings.some((f) => f.kind === 'work_limit')) findings.push({ kind: 'work_limit', limit: work.max });
+        actor.derived ??= { nominal, current, modifiers, facts, findings };
+        return actor;
+    }
     actor.derived = { nominal, current, modifiers, facts, findings };
     for (const [name, pool] of Object.entries(actor.pools)) {
         if (typeof nominal[name] !== 'number') continue;
@@ -79,12 +87,16 @@ export function deriveActor(actor, rulesEntry, system = 'dh2', circumstances = n
 
 /** A finding for each ref a part carries whose rules change numbers (`modify`), when no modifier source carries it: those
  *  rules run once for each source, so none of them counts. Its event rules run all the same. */
-function missingSources(build, index) {
+function tellMissingSources(findings, work, build, index) {
     const rules = index?.modifiers.bound ?? new Map(), sources = byRef(build.modifierSources ?? []);
-    return [...byRef(build.parts ?? [])].filter(([ref]) => rules.has(ref) && !sources.has(ref)).flatMap(([ref, parts]) => parts.map((part) => ({
-        kind: 'modifier_source_missing', ref, part: part.name ?? null, uid: part.uid,
-        message: `${part.name ?? part.uid}: the modifiers of ${rules.get(ref)[0].keyword ?? ref} do not count, because no modifier source of this ship carries "${ref}" (add one to modifierSources, with the uid "${part.uid}").`,
-    })));
+    for (const [ref, parts] of byRef(build.parts ?? [])) {
+        if (!rules.has(ref) || sources.has(ref)) continue;
+        for (const part of parts) {
+            const uid = brief(part.uid), of = brief(rules.get(ref)[0].keyword ?? ref);
+            const message = `${brief(part.name ?? part.uid)}: the modifiers of ${of} do not count, because no modifier source of this ship carries "${brief(ref)}" (add one to modifierSources, with the uid "${uid}").`;
+            if (!addFinding(findings, work, { kind: 'modifier_source_missing', ref, part: part.name ?? null, uid: part.uid, message })) return;
+        }
+    }
 }
 
 /** Derive an actor of a run again after an event ({ id, source }) changed it. A pool that a lowered maximum brings down is
@@ -108,6 +120,8 @@ export function rederive(run, actorKey, event) {
  * A keyword's rule brings the values of its parameters as `args`, from whatever carries the ref; it is left out where a
  * value is missing (a finding of the derived ship says so).
  * The typed modifiers of a part that does not work are left out.
+ * `bound` takes one from the budget of `work` for each rule it leaves out so, and ends when that is used up; whoever asked
+ * counts those it gives.
  */
 export function actorRules(rulesEntry, encounter) {
     const inPlay = new Map();                                                // checkpoint -> its effects, in priority order
@@ -128,23 +142,31 @@ export function actorRules(rulesEntry, encounter) {
             // the items of an entry share a source
             return derived.modifiers.filter((m) => !m.parsed.some((x) => broken.has(x.uid)));
         },
-        *bound(key, now, checkpoint) {
+        *bound(key, now, checkpoint, work = null) {
             const { build } = now.actors[key];
             if (!carriers.has(build)) carriers.set(build, carriersOf(build));
             const { parts, sources, linked } = carriers.get(build);
             const partOf = (s) => linked.get(s) ?? s;                        // a source of the ship itself has no state: it works
             const working = new Map();                                       // ref -> the parts that work, asked for once
             const workingWith = (ref) => working.get(ref) ?? working.set(ref, parts.get(ref).filter(isWorking)).get(ref);
+            const workingSource = new Map();                                 // ref -> its first source that works, asked for once
+            const sourceWith = (ref) => {
+                if (!workingSource.has(ref)) workingSource.set(ref, sources.get(ref)?.find((s) => isWorking(partOf(s))));
+                return workingSource.get(ref);
+            };
             for (const e of inPlay.get(checkpoint) ?? []) {
                 if (!e.ref) { yield e; continue; }
-                const bind = (part, carrier = part) => {
-                    const args = e.params ? bindParams(e, carrier) : null;
-                    return args === MISSING ? [] : [{ ...e, part, args }];
-                };
-                if (parts.has(e.ref)) for (const part of e.always ? parts.get(e.ref) : workingWith(e.ref)) yield* bind(part);
+                let from;                                                    // [the part, what gives its values]
+                if (parts.has(e.ref)) from = (e.always ? parts.get(e.ref) : workingWith(e.ref)).map((part) => [part, part]);
                 else {
-                    const source = sources.get(e.ref)?.find((s) => e.always || isWorking(partOf(s)));
-                    if (source) yield* bind(partOf(source), source);
+                    const source = e.always ? sources.get(e.ref)?.[0] : sourceWith(e.ref);
+                    from = source ? [[partOf(source), source]] : [];
+                }
+                for (const [part, carrier] of from) {
+                    const args = e.params ? bindParams(e, carrier) : null;
+                    if (args !== MISSING) { yield { ...e, part, args }; continue; }
+                    if (isSpent(work)) return;
+                    if (work) work.n += 1;
                 }
             }
         },

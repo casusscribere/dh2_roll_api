@@ -324,11 +324,11 @@ const POST = {
         return out;
     },
     // Ship encounters (version 2 documents, ship-encounter.mjs): make one, apply effects through the kernel, edit it.
-    '/api/encounter/new': (body) => {
+    '/api/encounter/new': (body, { work } = {}) => {
         checkDsl(body);
         for (const [key, ship] of Object.entries(body.ships ?? {})) checkShipSize(ship?.build, `ships.${key}.build`);
         const [dslKey, entry] = shipRules(body);
-        return newShipEncounter(body, { dslKey, entry });
+        return newShipEncounter(body, { dslKey, entry }, { work });
     },
     '/api/encounter/apply': (body, { work } = {}) => applyToShip(body, encounterRules(body), rngFor(body), { work }),
     '/api/encounter/set': (body, { work } = {}) => setShipEncounter(body, encounterRules(body), { work }),

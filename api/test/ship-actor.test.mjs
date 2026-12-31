@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { actorRules, deriveActor, newShipActor, playState } from '../lib/ship-actor.mjs';
-import { applyEffect, createRun } from '../lib/kernel.mjs';
+import { applyEffect, createRun, newWork } from '../lib/kernel.mjs';
 import { compile, compileTables } from '../lib/dsl/compiler.mjs';
 import { Registry } from '../lib/pipeline.mjs';
 import { indexShipRules } from '../lib/ship-build.mjs';
@@ -607,4 +607,36 @@ test('a part whose keyword changes numbers is a finding when no modifier source 
     };
     assert.deepEqual(found(undefined), [5, [['modifier_source_missing', 'kw:drilled', 'Invented Plate', 'a3']]]);
     assert.deepEqual(found([{ name: 'Invented Plate', uid: 'a3', refs: ['kw:drilled'], kind: 'component' }]), [3, []]);
+});
+
+test('a rule left out because its part gives no value for a parameter costs work all the same', () => {
+    const extra = 'keyword "Costly" (n) { on ship_change.AFTER then lose population n }\nkeyword "Dear" (n) { on ship_change.AFTER then lose population n }';
+    const ship = { ...build(), parts: Array.from({ length: 10 }, (_, i) => ({ uid: `m${i}`, name: `Part ${i}`, refs: ['kw:costly', 'kw:dear'] })) };
+    const run = start({ ship, extra });
+    const candidates = (max) => { const work = newWork(max); return [[...run.rules.bound('a', run.encounter, 'ship_change.AFTER', work)].length, work.n]; };
+    assert.deepEqual([candidates(1000), candidates(7)], [[0, 20], [0, 7]]);
+    run.work = newWork(5);
+    applyEffect(run, 'a', loseMorale);
+    assert.deepEqual(run.findings, [{ kind: 'work_limit', limit: 5 }]);
+});
+
+test('a derivation cut short by the work limit leaves the pools and the last whole derivation as they were', () => {
+    const run = start({ extra: Array.from({ length: 20 }, (_, i) => `ship "Idle ${i}" { on ship_build.DERIVED when false then set armour = 1 }`).join('\n') });
+    const { derived, pools } = structuredClone(ship(run));
+    deriveActor(ship(run), run.rules, 'rt2', null, newWork(3));
+    assert.deepEqual([ship(run).derived, ship(run).pools], [derived, pools]);
+    ship(run).derived = null;
+    deriveActor(ship(run), run.rules, 'rt2', null, newWork(3));
+    assert.deepEqual([ship(run).derived.findings, ship(run).pools], [[{ kind: 'work_limit', limit: 3 }], pools]);
+});
+
+test('findings about missing modifier sources stop at the work limit, and cut long names short', () => {
+    const extra = 'keyword "Drilled" { modify loss("morale") -2 }';
+    const ship = { ...build(), parts: Array.from({ length: 30 }, (_, i) => ({ uid: `m${i}`, name: `${i} ${'x'.repeat(150)}`, refs: ['kw:drilled'] })), modifierSources: [] };
+    const missing = (work) => newShipActor(ship, entryFor(extra), { name: 'S', system: 'rt2', work }).derived.findings.filter((f) => f.kind === 'modifier_source_missing');
+    const all = newWork(1e6), whole = missing(all);
+    assert.equal(whole.length, 30);
+    assert.ok(whole.every((f) => f.message.length < 300), whole[0].message);
+    const cut = missing(newWork(all.n - 10));
+    assert.ok(cut.length > 0 && cut.length <= 20, `${cut.length} findings`);
 });

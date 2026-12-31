@@ -509,3 +509,26 @@ test('a ship_build rule cannot roll dice: an error when it is compiled, and agai
     const registry = new Registry().add({ ...eff, apply: (ctx) => ctx.rng(6) });
     assert.throws(() => buildShip(registry, { hull: { stats: null }, parts: [] }), /cannot roll dice/);
 });
+
+// --- a budget of work ------------------------------------------------------------------
+test('building a ship stops where its budget of work is spent, and says so', () => {
+    const rules = Array.from({ length: 10 }, (_, i) => `component "Many ${i}" { meta { ref "inv:many" } on ship_build.COMPONENTS then set armour += 1 }`).join('\n');
+    const registry = new Registry().addAll(compile(rules));
+    const ship = { hull: { stats: { armour: 0 } }, parts: Array.from({ length: 10 }, (_, i) => ({ name: `Part ${i}`, refs: ['inv:many'], working: true })) };
+    const work = { n: 0, max: 25 };
+    const cut = buildShip(registry, ship, { work });
+    assert.deepEqual([work.n, cut.log.length, cut.findings], [25, 25, [{ kind: 'work_limit', limit: 25 }]]);
+    const enough = { n: 0, max: 1000 };
+    const whole = buildShip(registry, ship, { work: enough });
+    assert.deepEqual([enough.n, whole.current.armour, whole.findings], [100, 100, []]);
+    assert.deepEqual(buildShip(registry, ship).current, whole.current);
+});
+
+test('a ref listed twice on one part or source counts once', () => {
+    const registry = new Registry().addAll(compile(`component "C" { meta { ref "inv:c" } on ship_build.COMPONENTS then set armour += 1 }
+        component "M" { meta { ref "inv:c" } on ship_build.MODIFIERS then declare modifier "Morale" 1 }
+        component "V" { meta { ref "inv:c" } on ship_build.VALIDATE then declare finding "odd" "Look" }`));
+    const out = buildShip(registry, { hull: { stats: { armour: 0 } }, parts: [{ name: 'P', refs: ['inv:c', 'inv:c'], working: true }],
+        modifierSources: [{ name: 'P', refs: ['inv:c', 'inv:c'], kind: 'component' }] });
+    assert.deepEqual([out.current.armour, out.modifiers.length, out.findings.length], [1, 1, 1]);
+});

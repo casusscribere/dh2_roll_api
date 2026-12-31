@@ -15,8 +15,9 @@
  */
 import { CHECKPOINTS } from './pipeline.mjs';
 import {
-    MAX_TICK_EVENTS, applyEffect, applyStatement, budgetSpent, createRun, isOpenEnded, own, recordEvent, runSpent, runUpkeep, startBudget, workSpent,
+    MAX_TICK_EVENTS, applyEffect, applyStatement, budgetSpent, createRun, isOpenEnded, own, recordEvent, newWork, runSpent, runUpkeep, startBudget, workSpent,
 } from './kernel.mjs';
+import { isSpent } from './ship-build.mjs';
 import { FLAG_FIELDS, PART_FIELDS, actorRules, newShipActor, rederive } from './ship-actor.mjs';
 import { LOSS_POOLS, RELATION_ARCS, Registers } from './dsl/typed-modifiers.mjs';
 import { COMPONENT_STATES } from './dsl/vocabulary.mjs';
@@ -31,6 +32,9 @@ const BASES = ['campaign', 'book'];
 /** The most ships in one encounter, and the most effects in one request. */
 export const MAX_SHIPS = 50;
 export const MAX_EFFECTS = 200;
+/** The most refs one part or modifier source of a build may carry, and the most characters of its name and its uid. */
+export const MAX_PART_REFS = 100;
+export const MAX_NAME_LENGTH = 200;
 
 export const isShipEncounter = (encounter) => encounter?.schemaVersion === SHIP_ENCOUNTER_VERSION || encounter?.kind === 'encounter';
 
@@ -161,7 +165,13 @@ function checkBuild(build, what, entry) {
     for (const field of ['parts', 'modifierSources']) if (build[field] !== undefined) listAt(build[field], `${what}.${field}`).forEach((x, i) => objectAt(x, `${what}.${field}[${i}]`));
     for (const field of ['parts', 'modifierSources']) for (const [i, { refs }] of (build[field] ?? []).entries()) {
         const at = `${what}.${field}[${i}].refs`;
-        if (!isBlank(refs)) listAt(refs, at).forEach((ref, j) => { if (typeof ref !== 'string') fail(`${at}[${j}] must be text (received ${show(ref)})`); });
+        if (!isBlank(refs)) atMost(listAt(refs, at).length, MAX_PART_REFS, at);
+        if (!isBlank(refs)) refs.forEach((ref, j) => { if (typeof ref !== 'string') fail(`${at}[${j}] must be text (received ${show(ref)})`); });
+    }
+    for (const field of ['parts', 'modifierSources']) for (const [i, entryOf] of (build[field] ?? []).entries()) for (const key of ['name', 'uid']) {
+        const text = entryOf[key], at = `${what}.${field}[${i}].${key}`;
+        if (key === 'name') optionalText(text, at);
+        if (typeof text === 'string' && text.length > MAX_NAME_LENGTH) fail(`${at} has ${text.length} characters (at most ${MAX_NAME_LENGTH})`);
     }
     // the engine reads a state whatever its case
     (build.parts ?? []).forEach(({ state }, i) => { if (!isBlank(state)) oneOf(typeof state === 'string' ? state.toLowerCase() : state, COMPONENT_STATES, `${what}.parts[${i}].state`); });
@@ -229,8 +239,9 @@ function runOver(encounter, { dslKey, entry }, options = {}) {
     const run = createRun({ ...options, encounter, rules: actorRules(entry, encounter), system: encounter.system });
     readDocument(run.encounter, entry);
     run.encounter.dslKey = dslKey;
+    for (const actor of Object.values(run.encounter.actors)) actor.derived = null;
     for (const key of Object.keys(run.encounter.actors)) {
-        run.encounter.actors[key].derived = null;
+        if (workSpent(run)) break;                                           // the ships that are left stay without `derived`
         rederive(run, key, NO_EVENT);
     }
     return run;
@@ -238,17 +249,32 @@ function runOver(encounter, { dslKey, entry }, options = {}) {
 const NO_EVENT = { id: null, source: null };
 
 /** What the derivation of each ship found, as the ships now stand, for the `findings` of an answer: each once for its ship,
- *  kind and subject, with the ship's key as `actor`, and marked as derived: nothing in the request need have caused it. */
-function derivedFindings({ actors }) {
-    const told = new Map();
-    for (const [actor, { derived }] of Object.entries(actors)) for (const f of derived.findings) {
-        const key = JSON.stringify([actor, f.kind, f.part, f.partIndex, f.uid, f.field, f.source, f.ref, f.rule]);
+ *  kind and subject, with the ship's key as `actor`, and marked as derived: nothing in the request need have caused it.
+ *  Each takes one from the run's work; when that is used up, the rest are left out. That limit itself is the run's finding. */
+function derivedFindings(run) {
+    const told = new Map(), names = new Map();
+    /** A number for a name, so that no key holds a long one. */
+    const nameId = (name) => names.get(name) ?? names.set(name, names.size).get(name);
+    for (const [actor, { derived }] of Object.entries(run.encounter.actors)) for (const f of derived?.findings ?? []) {
+        if (f.kind === 'work_limit') continue;
+        if (workSpent(run)) return [...told.values()];
+        run.work.n += 1;
+        const part = f.uid !== undefined ? { uid: f.uid } : f.partIndex ?? { name: nameId(f.part) };
+        const key = JSON.stringify([actor, f.kind, part, ...[f.field, f.source, f.ref, f.rule].map(nameId)]);
         if (!told.has(key)) told.set(key, { ...f, actor, from: 'derived' });
     }
+    workSpent(run);
     return [...told.values()];
 }
-const resultOf = ({ encounter, events, findings, undecided, log, rng }) =>
-    ({ encounter, events, findings: [...findings, ...derivedFindings(encounter)], undecided, log, rollTrace: rng.trace, unused: rng.unused() });
+function resultOf(run) {
+    const derived = derivedFindings(run);
+    const { encounter, events, findings, undecided, log, rng } = run;
+    return { encounter, events, findings: [...findings, ...derived], undecided, log, rollTrace: rng.trace, unused: rng.unused() };
+}
+/** Refuse a request that only makes or edits ships when its work is used up: half a ship is no answer. */
+function notSpent(work) {
+    if (isSpent(work)) fail(`these ships take more than the ${work.max} rules and findings one request may consider (work_limit)`);
+}
 
 // ---- new ------------------------------------------------------------------------------------------------------------
 /** A copy of a build whose parts all have a uid: one without gets `p1`, `p2`, …, passing over those taken. -> { build, generated: { uid: part name } } */
@@ -269,7 +295,7 @@ function withUids(given, what, entry) {
 
 const NEW_FIELDS = ['dsl', 'dslKey', 'system', 'basis', 'ships', 'environment', 'relations'];
 /** POST /api/encounter/new -> { dslKey, encounter, generatedUids: { [ship]: { [uid]: part name } } } */
-export function newShipEncounter(body, { dslKey, entry }) {
+export function newShipEncounter(body, { dslKey, entry }, { work = newWork() } = {}) {
     only(body, NEW_FIELDS, 'the request');
     const system = systemOf(body.system ?? 'rt2');
     const basis = oneOf(body.basis ?? 'campaign', BASES, 'basis');
@@ -284,7 +310,8 @@ export function newShipEncounter(body, { dslKey, entry }) {
         only(ship, ['name', 'build', 'seats'], `ships.${key}`);
         const { build, generated } = withUids(ship.build, `ships.${key}.build`, entry);
         const name = isBlank(ship.name) ? key : nameAt(ship.name, `ships.${key}.name`);
-        encounter.actors[key] = newShipActor(build, entry, { name, system, houseRules: basis === 'campaign', environment });
+        encounter.actors[key] = newShipActor(build, entry, { name, system, houseRules: basis === 'campaign', environment, work });
+        notSpent(work);
         encounter.actors[key].generatedUids = Object.keys(generated);
         editMap(encounter.actors[key].seats, ship.seats ?? {}, `ships.${key}.seats`, (seat, holder) => seatOf(seat, holder, entry, `ships.${key}.seats`));
         if (Object.keys(generated).length) generatedUids[key] = generated;
@@ -463,6 +490,7 @@ function replaceBuild(run, key, given, entry) {
     const { build, generated } = withUids(given, 'build', entry);
     const { system, basis, environment } = run.encounter;
     const fresh = newShipActor(build, entry, { name: actor.name, system, houseRules: basis === 'campaign', environment, work: run.work });
+    notSpent(run.work);
     actor.build = fresh.build;
     // a uid made up for one build says nothing about the part that has it in another
     const aboard = new Set((build.parts ?? []).map((p) => p.uid).filter((uid) => !Object.hasOwn(generated, uid) && !actor.generatedUids?.includes(uid)));
@@ -479,12 +507,13 @@ const SET_FIELDS = ['encounter', 'relations', 'environment', 'actor', ...ACTOR_F
  * POST /api/encounter/set -> { encounter, events, generatedUids? }. Direct edits, no rule runs. `relations`, `toggles`, `seats` and `components`
  * change the entries they name (null removes one, or puts a component right); `statuses`, `environment` and `build` replace
  * what was there. The ship is derived again before its pools are set, so a pool is held to the maximum the edit leads to;
- * one brought down by a lowered maximum is a `pool_capped` event.
+ * one brought down by a lowered maximum is a `pool_capped` event. A request that uses up its work is refused.
  */
 export function setShipEncounter(body, rules, { work } = {}) {
     only(body, SET_FIELDS, 'the request');
     const { entry } = rules;
     const run = runOver(body.encounter, rules, { work });
+    notSpent(run.work);
     const { encounter } = run;
     const given = (field) => body[field] !== undefined;
     let generated = null;
@@ -503,7 +532,7 @@ export function setShipEncounter(body, rules, { work } = {}) {
         actor.components[uid] = { ...own(actor.components, uid), ...componentEdit(edit, `components.${uid}`) };
     }
     if (given('statuses')) actor.statuses = statusList(body.statuses, entry);
-    for (const key of stale) rederive(run, key, NO_EVENT);
+    for (const key of stale) { rederive(run, key, NO_EVENT); notSpent(run.work); }
 
     if (given('seats')) editMap(actor.seats, body.seats, 'seats', (seat, holder) => seatOf(seat, holder, entry, 'seats'));
     if (given('pools')) for (const [name, edit] of Object.entries(only(body.pools, LOSS_POOLS, 'pools'))) {
@@ -570,7 +599,11 @@ export function tickShipEncounter(body, rules, rng, { work } = {}) {
     step(CHECKPOINTS.UPKEEP_ROUND_END);
     step(CHECKPOINTS.UPKEEP_TURN_END);
     if (workSpent(run) || run.stopped) return resultOf(run);
-    for (const key of ships) { ageStatuses(run, key, held); resetCounters(run, key); }
+    for (const key of ships) {
+        ageStatuses(run, key, held);
+        resetCounters(run, key);
+        if (workSpent(run)) return resultOf(run);
+    }
     run.encounter.round += 1;
     step(CHECKPOINTS.UPKEEP_ROUND_START);
     step(CHECKPOINTS.UPKEEP_TURN_START);
