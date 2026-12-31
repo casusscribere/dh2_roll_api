@@ -75,7 +75,7 @@ export function shipNow(actor) {
 }
 
 /** The circumstances an actor is in: those of the encounter, then those its build lists. */
-const circumstancesNow = (encounter, { build }) =>
+export const circumstancesNow = (encounter, { build }) =>
     [...new Set([...(encounter.environment?.circumstances ?? []), ...(build?.circumstances ?? build?.situations ?? [])])];
 
 /**
@@ -159,7 +159,7 @@ function kernelContext(run, actorKey, { source, change = null, part = null, args
  * of the rule that replaced the change).
  * A rule already in `chain` is skipped; `replaced` names those in it only because they met a change that was replaced;
  * `indirect`: a table row or a test's result raised the change, not the last rule of the chain itself.
- * `afterEach(change)` runs after every rule that fired.
+ * `afterEach(change)` runs after every rule that fired. An upkeep checkpoint has no event and no change (both null).
  */
 function runRules(run, checkpoint, actorKey, event, change, { source, chain, replaced, indirect, afterEach = () => {} }) {
     const fired = [], raised = [];
@@ -175,7 +175,7 @@ function runRules(run, checkpoint, actorKey, event, change, { source, chain, rep
         when: () => {
             ctx.part = eff.part ?? null;                                     // the `component` scope
             ctx.params = eff.args ?? null;
-            if (change.cancelled || change.replacement) return false;         // the change is off: nothing left to intercept
+            if (change?.cancelled || change?.replacement) return false;        // the change is off: nothing left to intercept
             const id = eff.qualifiedId;
             if (!chain.includes(id)) return !eff.when || eff.when(ctx);
             // A rule that itself raised this very change is skipped in silence. One further up the chain means that rules
@@ -188,13 +188,27 @@ function runRules(run, checkpoint, actorKey, event, change, { source, chain, rep
             if (!fired.includes(eff.qualifiedId)) fired.push(eff.qualifiedId);
             const from = { part: eff.part?.uid ?? null, args: eff.args ?? null };
             for (const record of ctx.raised.splice(0)) raised.push({ record, by: eff.qualifiedId, ...from });
-            if (change.replacement) replacedBy = from;                       // the last rule to run: none follows a replacement
+            if (change?.replacement) replacedBy = from;                      // the last rule to run: none follows a replacement
             afterEach(change);
         },
     }));
     runCheckpoint({ at: () => guarded }, checkpoint, ctx);
     for (const e of ctx.effects) run.log.push({ checkpoint, actor: actorKey, report: e.name, text: e.effect });
     return { fired, raised, replacedBy };
+}
+
+/** Run the rules that reach the actor at an upkeep checkpoint, all on the state as the phase found it, then apply what they
+ *  raised, in order. */
+export function runUpkeep(run, checkpoint, actorKey) {
+    const { raised } = runRules(run, checkpoint, actorKey, null, null, { source: null, chain: [], replaced: [], indirect: false });
+    for (const { record, by, ...from } of raised) applyEffect(run, actorKey, record, { chain: [by], ...from });
+}
+
+/** Run one parsed action on an actor on its own, as no rule's, and apply what it raises. `label` names the dice it rolls. */
+export function applyStatement(run, actorKey, action, label) {
+    const ctx = kernelContext(run, actorKey, { source: null });
+    applyAction(action, ctx, { ruleName: label });
+    for (const record of ctx.raised) applyEffect(run, actorKey, record);
 }
 
 /** Record a new event of an effect; `fields` are those of its kind. */
@@ -357,14 +371,17 @@ function rollOnTable(run, actorKey, effect, opts) {
     return event;
 }
 
-/** `require_test`: a d100 test against the seat the caller chose, else the crew, then what its result leads to. */
+/** `require_test`: a d100 test against the seat the caller chose, else the crew, then what its result leads to. With neither
+ *  it is rolled against 0, and a finding says so. */
 function takeTest(run, actorKey, effect, opts) {
     const skill = effect.characteristic, declared = effect.value ?? 0;
     if (!Number.isFinite(declared)) {
         run.findings.push({ kind: 'bad_amount', actor: actorKey, skill, amount: declared });
         return null;
     }
-    const target = run.inputs.seatTarget ?? run.encounter.actors[actorKey].seats?.crew?.crew_rating ?? 0;
+    const given = run.inputs.seatTarget ?? run.encounter.actors[actorKey].seats?.crew?.crew_rating ?? null;
+    if (given === null) run.findings.push({ kind: 'no_test_target', actor: actorKey, skill });
+    const target = given ?? 0;
     if (!Number.isFinite(target)) {
         run.findings.push({ kind: 'bad_amount', actor: actorKey, skill, field: 'target', amount: target });
         return null;
@@ -389,6 +406,8 @@ function takeTest(run, actorKey, effect, opts) {
 const HANDLERS = { lose: changePool, restore: changePool, status: changeStatus, clear_status: changeStatus, counter: changeCounter, table: rollOnTable, test: takeTest };
 /** Add a kind of effect: handler(run, actorKey, effect, { source, parent, chain, replaced, part, args, change, indirect }) -> its event, or null (see applyEffect). */
 export function registerEffectKind(kind, handler) { HANDLERS[kind] = handler; }
+/** The kinds of effect there are. */
+export const effectKinds = () => Object.keys(HANDLERS);
 
 /**
  * Apply one effect record to an actor, and everything it leads to.

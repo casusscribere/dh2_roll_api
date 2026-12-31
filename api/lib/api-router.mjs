@@ -46,6 +46,7 @@ import {
 import {
     emptyEncounter, encounterActor, tickEncounter, mergeActorState, harvestEngagement,
 } from './encounter.mjs';
+import { applyToShip, isShipEncounter, newShipEncounter, setShipEncounter, tickShipEncounter } from './ship-encounter.mjs';
 
 /** Built-in spec lists merged with any spec_list declarations the caller's
  *  campaign DSL carries (customRules — the D-L layer authors new weapon
@@ -149,10 +150,10 @@ function shipRules(body) {
 }
 /** The most parts, and the most modifier sources, a ship sent to a ship route may have. */
 export const MAX_SHIP_ENTRIES = 500;
-function checkShipSize(ship) {
+function checkShipSize(ship, name = 'ship') {
     for (const field of ['parts', 'modifierSources']) {
         const n = ship?.[field]?.length;
-        if (n > MAX_SHIP_ENTRIES) throw new Error(`ship.${field} has ${n} entries (at most ${MAX_SHIP_ENTRIES})`);
+        if (n > MAX_SHIP_ENTRIES) throw new Error(`${name}.${field} has ${n} entries (at most ${MAX_SHIP_ENTRIES})`);
     }
 }
 function shipRoute(body) {
@@ -165,6 +166,15 @@ function shipRoute(body) {
     const r = buildShip(registry, body.ship, { index, system: body.system ?? 'rt1', conditional: !!body.conditional });
     delete r.log;
     return { dslKey, ...r };
+}
+
+/** The rule set of a ship encounter, for a request that carries one: the rules it sends again (`dsl`), else those its
+ *  document names. The ships' sizes are checked first. -> { dslKey, entry } */
+function encounterRules(body) {
+    for (const [key, actor] of Object.entries(body.encounter?.actors ?? {})) checkShipSize(actor?.build, `encounter.actors.${key}.build`);
+    checkShipSize(body.build, 'build');
+    const [dslKey, entry] = shipRules({ dsl: body.dsl, dslKey: body.encounter?.dslKey });
+    return { dslKey, entry };
 }
 
 const POST = {
@@ -298,9 +308,19 @@ const POST = {
         out.rollTrace = rng.trace;
         return out;
     },
+    // Ship encounters (version 2 documents, ship-encounter.mjs): make one, apply effects through the kernel, edit it.
+    '/api/encounter/new': (body) => {
+        for (const [key, ship] of Object.entries(body.ships ?? {})) checkShipSize(ship?.build, `ships.${key}.build`);
+        const [dslKey, entry] = shipRules(body);
+        return newShipEncounter(body, { dslKey, entry });
+    },
+    '/api/encounter/apply': (body) => applyToShip(body, encounterRules(body), rngFor(body)),
+    '/api/encounter/set': (body) => setShipEncounter(body, encounterRules(body)),
+    // A ship encounter ticks a whole round. For any other document,
     // Phase 4: run one upkeep phase over the encounter document.
     // { encounter, phase: 'TURN_START'|'TURN_END'|'ROUND_END', actorKey?, customRules?, disabledRules? }
     '/api/encounter/tick': (body) => {
+        if (isShipEncounter(body.encounter)) return tickShipEncounter(body, encounterRules(body), rngFor(body));
         const reg = registryFor(body);
         const rng = rngFor(body);
         const out = tickEncounter(body.encounter ?? emptyEncounter(), body.phase, reg, rng, body.actorKey ?? null);
@@ -343,10 +363,20 @@ function ruleIds(value, field) {
     return value;
 }
 
+/** The seed of a request as a number, or null for none ('' and null are none).
+ *  A numeric string counts; Number() would also make 0 or 1 of `[]` and `true`. */
+function seedOf({ seed }) {
+    if (seed === undefined || seed === null || seed === '') return null;
+    const n = typeof seed === 'number' ? seed : typeof seed === 'string' && seed.trim() ? Number(seed) : NaN;
+    if (!Number.isFinite(n)) throw new Error(`seed must be a finite number (received ${JSON.stringify(seed)})`);
+    return n;
+}
+
 /** The recording rng for a request: its `forcedRolls`, over dice drawn from its
  *  `seed` when it has one. */
 function rngFor(body) {
-    return rollScript(body.forcedRolls ?? [], body.seed != null ? seededRng(Number(body.seed)) : Math.random);
+    const seed = seedOf(body);
+    return rollScript(body.forcedRolls ?? [], seed === null ? Math.random : seededRng(seed));
 }
 
 /** buildRegistry() over the two rule-layer body fields, type-checked first, so
@@ -449,9 +479,10 @@ const POST_OWN_STATUS = {
  *  one by one (Express) loops over these, so it cannot miss one. */
 export const GET_ROUTES = Object.keys(GET);
 export const POST_ROUTES = [...Object.keys(POST_OWN_STATUS), ...Object.keys(POST)];
-/** The POST routes whose body carries a whole rule set (`dsl: [texts]`): an HTTP
+/** The POST routes whose body may carry a whole rule set (`dsl: [texts]`): an HTTP
  *  transport allows them a larger body than the rest. */
-export const LARGE_BODY_ROUTES = Object.freeze(['/api/ship', '/api/ship/action']);
+export const LARGE_BODY_ROUTES = Object.freeze(['/api/ship', '/api/ship/action',
+    '/api/encounter/new', '/api/encounter/apply', '/api/encounter/set', '/api/encounter/tick']);
 
 /**
  * Resolve one API call. `path` is the pathname only (no query string).

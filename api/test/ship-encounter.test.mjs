@@ -1,0 +1,374 @@
+/**
+ * The ship encounter document and its routes (new, apply, set, tick), through dispatch. Every ship and rule is invented.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { dispatch, MAX_SHIP_ENTRIES, _SHIP_RULES } from '../lib/api-router.mjs';
+import { EFFECT_RECORDS } from '../lib/ship-encounter.mjs';
+import { effectKinds } from '../lib/kernel.mjs';
+
+const RULES = `
+package "test.encounter" { system "rt2" }
+ship "Baseline" { on ship_build.BASE then set shields = 0; set morale = 100; set population = 100 }
+ship "House" { on ship_build.DERIVED when ship.house_rules then set armour += 0 - 2 }
+component "Engine" { meta { ref "inv:engine" } on ship_build.COMPONENTS then set speed += 3 }
+component "Plate" { meta { ref "inv:plate" } on ship_build.COMPONENTS then set integrity += 5 }
+`;
+const CHAIN = `ship "Breach" { on ship_change.AFTER when change.is("integrity") then lose population change.amount; lose morale change.amount }\n`;
+const build = (more = {}) => ({
+    hull: { stats: { speed: 4, manoeuvrability: 10, detection: 5, armour: 12, turrets: 1, integrity: 40 }, hullClass: 'frigate' },
+    parts: [
+        { uid: 'a1', name: 'Invented Engine', type: 'Drive', refs: ['inv:engine'] },
+        { uid: 'a2', name: 'Invented Plate', type: 'Plating', refs: ['inv:plate'] },
+    ],
+    ...more,
+});
+const post = (route, body) => dispatch('POST', `/api/encounter/${route}`, body);
+const ok = (route, body) => {
+    const res = post(route, body);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    return res.body;
+};
+/** A refused request: 400, the reason, and nothing else. */
+const refused = (route, body, match) => {
+    const res = post(route, body);
+    assert.equal(res.status, 400, JSON.stringify(res.body));
+    assert.deepEqual(Object.keys(res.body), ['error']);
+    assert.match(res.body.error, match);
+};
+/** A new encounter of ships "a" and "b" under the invented rules and `extra`. */
+const fresh = ({ extra = '', ship = build(), ...more } = {}) =>
+    ok('new', { dsl: [RULES + extra], ships: { a: { name: 'Invented Ship', build: ship }, b: { name: 'Other Ship', build: build() } }, ...more }).encounter;
+const apply = (encounter, effects, more = {}) => ok('apply', { encounter, actor: 'a', effects, ...more });
+const cur = (encounter, pool, key = 'a') => encounter.actors[key].pools[pool].cur;
+const summary = (events) => events.map((e) => [e.kind, e.pool ?? e.name, e.amount ?? e.after]);
+
+// --- new -------------------------------------------------------------------------
+test('new makes a version 2 document: pools at their maxima, house rules from the basis', () => {
+    const { dslKey, encounter, generatedUids } = ok('new', { dsl: [RULES], ships: { a: { name: 'Invented Ship', build: build() }, b: { build: build() } } });
+    const { actors, ...rest } = encounter;
+    assert.deepEqual(rest, { schemaVersion: 2, kind: 'encounter', system: 'rt2', basis: 'campaign', round: 1, dslKey, environment: { circumstances: [] }, relations: {} });
+    assert.deepEqual(actors.a.pools, { integrity: { cur: 45, max: 45 }, population: { cur: 100, max: 100 }, morale: { cur: 100, max: 100 } });
+    assert.deepEqual([actors.a.name, actors.b.name], ['Invented Ship', 'b']);
+    assert.deepEqual([actors.a.build.houseRules, actors.a.derived.current.armour], [true, 10]);
+    assert.deepEqual(generatedUids, {});
+
+    const book = ok('new', { dslKey, basis: 'book', ships: { a: { build: build({ houseRules: true }) } } }).encounter;
+    assert.deepEqual([book.basis, book.actors.a.build.houseRules, book.actors.a.derived.current.armour], ['book', false, 12]);
+    assert.deepEqual(JSON.parse(JSON.stringify(encounter)), encounter);
+});
+
+test('new gives parts without a uid one that is free, says so, and keeps their parameters', () => {
+    const ship = build({ parts: [{ name: 'First', refs: [], params: { 'inv:x': [2] } }, { uid: 'p1', name: 'Taken', refs: [] }, { name: 'Third', refs: [] }],
+        modifierSources: [{ name: 'Orders', refs: ['inv:x'], kind: 'other', params: { 'inv:x': { n: 3 } } }] });
+    const { encounter, generatedUids } = ok('new', { dsl: [RULES], ships: { a: { build: ship } } });
+    const own = encounter.actors.a.build;
+    assert.deepEqual(own.parts.map((p) => p.uid), ['p2', 'p1', 'p3']);
+    assert.deepEqual(generatedUids, { a: { p2: 'First', p3: 'Third' } });
+    assert.deepEqual([own.parts[0].params, own.modifierSources[0].params], [{ 'inv:x': [2] }, { 'inv:x': { n: 3 } }]);
+    assert.equal(ship.parts[0].uid, undefined);
+});
+
+test('the crew\'s seat takes the ship\'s Crew Rating with what the ship adds to it; without one a test says so', () => {
+    const extra = 'ship "Drill" { on ship_build.MODIFIERS then modify stat("crew_rating") +5; modify stat("crew_rating") +10 for allies(5) }\n';
+    const ship = build({ crewRating: 40, modifierSources: [{ name: 'Orders', refs: [], kind: 'other' }] });
+    const encounter = fresh({ extra, ship });
+    assert.deepEqual(encounter.actors.a.seats, { crew: { crew_rating: 45 } });
+    const test = 'require_test "Command" 0 "panic"';
+    const tested = apply(encounter, [test], { forcedRolls: { 'test:Command': 39 } });
+    assert.deepEqual([tested.events[0].target, tested.events[0].success, tested.events[0].dos], [45, true, 2]);      // rt2 degrees
+    assert.deepEqual(tested.findings, []);
+    const passed = apply(encounter, [`${test} on_pass lose population 2; emit "Calm", "order holds"`], { forcedRolls: { 'test:Command': 39 } });
+    assert.deepEqual([summary(passed.events.slice(1)), passed.log.at(-1).report], [[['lose', 'population', 2]], 'Calm']);
+
+    const untold = ok('apply', { encounter, actor: 'b', effects: [test] });
+    assert.deepEqual([untold.events[0].target, untold.findings], [0, [{ kind: 'no_test_target', actor: 'b', skill: 'Command' }]]);
+    assert.deepEqual(ok('apply', { encounter, actor: 'b', effects: [test], inputs: { seatTarget: 0 } }).findings, []);
+    refused('new', { dsl: [RULES], ships: { a: { build: build({ crewRating: 'Crack' }) } } }, /crewRating of ship 'a'.*"Crack"/);
+});
+
+test('new refuses what it cannot place, and names it', () => {
+    const ships = { a: { build: build() } };
+    const bad = (more, match) => refused('new', { dsl: [RULES], ships, ...more }, match);
+    bad({ system: 'rt9' }, /Unknown system "rt9"/);
+    bad({ basis: 'home' }, /basis: unknown value "home"/);
+    bad({ ships: {} }, /at least one ship/);
+    bad({ ships: undefined }, /ships must be an object/);
+    bad({ ships: { 'a>b': { build: build() } } }, /'a>b'/);
+    bad({ ships: { a: { bild: build() } } }, /ships\.a has an unknown field 'bild'/);
+    bad({ ships: { a: {} } }, /ships\.a\.build must be an object/);
+    bad({ ships: { a: { build: build({ parts: [{ uid: 'x', name: 'One' }, { uid: 'x', name: 'Two' }] }) } } }, /'x' is taken/);
+    bad({ ships: { a: { build: build({ parts: Array(MAX_SHIP_ENTRIES + 1).fill({}) }) } } }, /ships\.a\.build\.parts has 501 entries/);
+    bad({ relations: { 'a>z': { range: 3 } } }, /unknown actor 'z'/);
+    bad({ enviroment: {} }, /unknown field 'enviroment'/);
+    refused('new', { dslKey: 'gone', ships }, /unknown dslKey: send the rules again/);
+});
+
+// --- apply -----------------------------------------------------------------------
+test('apply runs effects through the kernel and leaves the given document alone', () => {
+    const encounter = fresh({ extra: CHAIN });
+    const before = structuredClone(encounter);
+    const out = apply(encounter, ['lose integrity 3']);
+    assert.deepEqual(Object.keys(out), ['encounter', 'events', 'findings', 'undecided', 'log', 'rollTrace', 'unused']);
+    assert.deepEqual(summary(out.events), [['lose', 'integrity', 3], ['lose', 'population', 3], ['lose', 'morale', 3]]);
+    assert.deepEqual([cur(out.encounter, 'integrity'), cur(out.encounter, 'population'), cur(out.encounter, 'morale'), cur(out.encounter, 'morale', 'b')], [42, 97, 97, 100]);
+    assert.deepEqual(encounter, before);
+    assert.deepEqual(Object.keys(out.encounter), Object.keys(encounter));
+});
+
+test('text and records mix, in order; the dice of a statement can be forced', () => {
+    const extra = 'register status { "Shaken" }\nregister counter { "hits" }\n';
+    const { encounter, events, rollTrace } = apply(fresh({ extra }), [
+        'lose morale 1d5 cause "fire"', { kind: 'restore', pool: 'morale', amount: 1 }, 'apply_status "Shaken" duration 2',
+        { kind: 'counter', name: 'hits', op: '+=', value: 2 }, { kind: 'component', selector: { by: 'named', name: 'Invented Plate' }, flag: 'on_fire', on: true },
+        'component chosen becomes damaged',
+    ], { forcedRolls: { apply: 4 }, inputs: { component: 'a1' } });
+    assert.deepEqual(events.map((e) => e.kind), ['lose', 'restore', 'status', 'counter', 'component', 'component']);
+    assert.deepEqual([events[0].amount, events[0].cause, rollTrace.map((t) => t.label)], [4, 'fire', ['apply']]);
+    const ship = encounter.actors.a;
+    assert.deepEqual([ship.pools.morale.cur, ship.counters, ship.components], [97, { hits: 2 }, { a2: { onFire: true }, a1: { state: 'damaged' } }]);
+    assert.deepEqual(ship.statuses, [{ name: 'Shaken', severity: null, duration: 2 }]);
+    assert.equal(ship.derived.current.speed, 4);
+});
+
+test('a bad effect, wherever it stands, is a 400 that names it, and nothing is applied', () => {
+    const extra = 'register status { "Shaken" }\nregister counter { "hits" }\nroll_table "Mishaps" { die 1d5 1-5: "Bang" }\n';
+    const encounter = fresh({ extra });
+    const bad = (effect, match) => refused('apply', { encounter, actor: 'a', effects: ['lose morale 1', effect] }, match);
+    bad('lose hull 3', /effects\[1\] \(lose hull 3\): Unknown pool 'hull'/);
+    bad('lose morale 3; lose morale 2', /one effect and nothing after it/);
+    bad('cancel change', /Expected an effect/);
+    bad('require_test "Command" 0 "x" on_pass add modifier "q" = 1', /on_pass list may hold only effects/);
+    bad('lose morale moral', /Unknown fact 'moral'/);
+    bad('apply_status "Shakn"', /"Shakn" is not a registered status/);
+    bad('set counter "hit" = 1', /"hit" is not a registered counter/);
+    bad('roll_on "Mishap"', /unknown table "Mishap" \(known: Mishaps\)/);
+    bad('roll_on "Mishaps" row "Bong"', /no row "Bong"/);
+    bad('require_test "Command" 0 "x" => roll_on "Nope"', /unknown table "Nope"/);
+    bad({ kind: 'lose', pool: 'morale', amount: 'x' }, /effects\[1\]\.amount must be a number, 0 or more \(received "x"\)/);
+    bad({ kind: 'lose', pool: 'morale', amount: -1 }, /0 or more/);
+    bad({ kind: 'lose', pool: 'hull', amount: 1 }, /pool: unknown value "hull"/);
+    bad({ kind: 'explode' }, /unknown kind of effect "explode"/);
+    bad({ kind: 'constructor' }, /unknown kind of effect "constructor"/);
+    bad({ kind: 'status', name: 'Shakn' }, /"Shakn" is not a registered status/);
+    bad({ kind: 'status', name: 'Shaken', duration: 0 }, /duration must be a number, 1 or more/);
+    bad({ kind: 'counter', name: 'hit', value: 1 }, /"hit" is not a registered counter/);
+    bad({ kind: 'table', table: 'Mishap' }, /unknown table "Mishap"/);
+    bad({ kind: 'component', selector: { by: 'nearest' }, state: 'damaged' }, /selector\.by: unknown value "nearest"/);
+    bad({ kind: 'component', selector: { by: 'chosen' }, state: 'broken' }, /state: unknown value "broken"/);
+    bad({ kind: 'component', selector: { by: 'chosen' }, flag: 'on_fire' }, /\.on must be true or false/);
+    bad({ kind: 'component', selector: { by: 'chosen' } }, /either a state or a flag/);
+    bad(7, /effects\[1\] must be an object/);
+});
+
+test('an effect record carries no parsed actions and none of the kernel\'s own options', () => {
+    const encounter = fresh();
+    const lose = { kind: 'lose', pool: 'morale', amount: 1 }, tested = { kind: 'test', characteristic: 'Command' };
+    for (const effect of [{ ...lose, chain: [] }, { ...lose, replaced: [] }, { ...lose, indirect: true }, { ...lose, args: {} }, { ...lose, part: 'a1' },
+        { ...tested, onPass: [{ type: 'Action', action: 'lose', pool: 'morale', value: { type: 'Number', value: 1 } }] }, { ...tested, onFailDamage: 3 }]) {
+        const field = Object.keys(effect).at(-1);
+        refused('apply', { encounter, actor: 'a', effects: [effect] }, new RegExp(`unknown field '${field}'`));
+    }
+    refused('apply', { encounter, actor: 'a', effects: [{ ...tested, onFailApply: { name: 'X', onPass: [] } }] }, /onFailApply has an unknown field 'onPass'/);
+});
+
+test('every kind of effect the kernel knows can be sent as a record', () => {
+    assert.deepEqual([...EFFECT_RECORDS].sort(), effectKinds().sort());
+});
+
+test('apply refuses an unknown actor, input, field and document', () => {
+    const encounter = fresh();
+    const bad = (more, match) => refused('apply', { encounter, actor: 'a', effects: ['lose morale 1'], ...more }, match);
+    bad({ actor: 'nobody' }, /Unknown actor "nobody" \(known: a, b\)/);
+    bad({ actor: 'constructor' }, /Unknown actor "constructor"/);
+    bad({ actor: undefined }, /Unknown actor/);
+    bad({ effects: 'lose morale 1' }, /effects must be an array/);
+    bad({ inputs: { component: 'zz' } }, /no component "zz" \(known: a1, a2\)/);
+    bad({ inputs: { seatTarget: 'x' } }, /inputs\.seatTarget must be a number/);
+    bad({ inputs: { seat: 40 } }, /inputs has an unknown field 'seat'/);
+    bad({ forcedrolls: {} }, /unknown field 'forcedrolls'/);
+    bad({ encounter: undefined }, /unknown dslKey/);
+    bad({ encounter: { ...encounter, schemaVersion: 1 } }, /must be a ship encounter/);
+    bad({ encounter: { ...encounter, actors: { a: { type: 'character' } } } }, /encounter\.actors\.a: only ships/);
+    bad({ encounter: { ...encounter, actors: { a: { ...encounter.actors.a, pools: {} } } } }, /actors\.a\.pools\.morale must be an object/);
+});
+
+test('a forced die that is never rolled is listed as unused', () => {
+    const encounter = fresh();
+    assert.deepEqual(apply(encounter, ['lose morale 1'], { forcedRolls: { nope: 3 } }).unused, ['nope']);
+    assert.deepEqual(ok('tick', { encounter, forcedRolls: { nope: 3 } }).unused, ['nope']);
+});
+
+test('a modifier whose condition the document does not answer is listed, not counted', () => {
+    const ship = build({ modifierSources: [{ name: 'Orders', refs: [], kind: 'other' }] });
+    const out = apply(fresh({ extra: 'ship "Near" { on ship_build.MODIFIERS when within(5) then modify loss("morale") -1 }\n', ship }), ['lose morale 3']);
+    assert.deepEqual([out.events[0].amount, out.undecided.length, out.undecided[0].delta], [3, 1, -1]);
+});
+
+test('an encounter whose rules are gone asks for them, and takes them again', () => {
+    const extra = '# only here\n' + CHAIN;
+    const encounter = fresh({ extra });
+    const lost = { ...encounter, dslKey: 'gone' };
+    refused('apply', { encounter: lost, actor: 'a', effects: [] }, /unknown dslKey: send the rules again/);
+    const out = apply(lost, ['lose integrity 1'], { dsl: [RULES + extra] });
+    assert.equal(out.events.length, 3);
+    assert.ok(_SHIP_RULES.has(out.encounter.dslKey));
+
+    const other = apply(encounter, [], { dsl: [RULES + 'ship "Slow" { on ship_build.DERIVED then set speed += 0 - 1; set integrity += 0 - 5 }'] });       // other rules: derived again
+    assert.deepEqual([other.encounter.actors.a.derived.current.speed, other.encounter.actors.b.derived.current.speed], [6, 6]);
+    assert.deepEqual(other.events.map((e) => [e.kind, e.actor, e.before, e.after]), [['pool_capped', 'a', 45, 40], ['pool_capped', 'b', 45, 40]]);
+});
+
+// --- set -------------------------------------------------------------------------
+const set = (encounter, more) => ok('set', { encounter, ...more });
+
+test('set edits a component, derives the ship again, and shows a pool the edit brought down', () => {
+    const encounter = fresh();
+    const { encounter: hurt, events } = set(encounter, { actor: 'a', components: { a2: { state: 'destroyed', on_fire: true }, a1: { disabled: true } } });
+    const ship = hurt.actors.a;
+    assert.deepEqual([ship.derived.current.integrity, ship.derived.nominal.integrity, ship.derived.current.speed], [40, 45, 4]);
+    assert.deepEqual(ship.components, { a2: { state: 'destroyed', onFire: true }, a1: { disabled: true } });
+    assert.deepEqual(events.map((e) => [e.kind, e.pool, e.before, e.after]), [['pool_capped', 'integrity', 45, 40]]);
+    assert.equal(encounter.actors.a.derived.current.integrity, 45);
+
+    const mended = set(hurt, { actor: 'a', components: { a2: null, a1: { disabled: false } } }).encounter.actors.a;       // null puts it right
+    assert.deepEqual([mended.derived.current.integrity, mended.derived.current.speed, mended.pools.integrity], [45, 7, { cur: 40, max: 45 }]);
+    assert.deepEqual(mended.components.a2, { state: 'intact', onFire: false, depressurised: false, disabled: false });
+});
+
+test('set edits statuses, toggles and the environment, and derivation follows each', () => {
+    const extra = `register circumstance { "fog" }\nregister toggle { "silent" }\nregister status { "Lamed" }
+ship "Limp" { on ship_build.DERIVED when has_condition("Lamed") then set speed += 0 - condition_severity("Lamed") }
+ship "Quiet" { on ship_build.DERIVED when toggle("silent", false) then set detection += 1 }
+ship "Blind" { on ship_build.DERIVED when has_circumstance("murk") then set detection += 0 - 3 }
+ship "Fog" { on ship_build.MODIFIERS when in("fog") then modify loss("morale") -1 }\n`;
+    const encounter = fresh({ extra, ship: build({ circumstances: ['own'], modifierSources: [{ name: 'Orders', refs: [], kind: 'other' }] }) });
+    const line = (e, key = 'a') => e.actors[key].derived.current;
+    const active = (e) => e.actors.a.derived.modifiers[0].parsed[0].active;
+    assert.equal(active(encounter), false);
+
+    const lamed = set(encounter, { actor: 'a', statuses: [{ name: 'Lamed', severity: 2 }] }).encounter;
+    assert.deepEqual([line(lamed).speed, lamed.actors.a.statuses], [5, [{ name: 'Lamed', severity: 2, duration: null }]]);
+    assert.equal(line(set(lamed, { actor: 'a', statuses: [] }).encounter).speed, 7);
+    const quiet = set(encounter, { actor: 'a', toggles: { silent: true } }).encounter;
+    assert.equal(line(quiet).detection, 6);
+    assert.equal(line(set(quiet, { actor: 'a', toggles: { silent: null } }).encounter).detection, 5);
+
+    const murky = set(encounter, { environment: { circumstances: ['murk', 'fog'] } }).encounter;           // "murk": not registered, but a rule asks for it
+    assert.deepEqual([line(murky).detection, line(murky, 'b').detection, active(murky)], [2, 2, true]);
+    assert.deepEqual(murky.actors.a.build.circumstances, ['own']);
+    assert.equal(line(apply(murky, ['component named("Invented Plate") becomes damaged']).encounter).detection, 2);   // and stays so in play
+    assert.equal(active(set(murky, { environment: {} }).encounter), false);
+    const begun = fresh({ extra, environment: { circumstances: ['fog'] }, ship: build({ modifierSources: [{ name: 'Orders', refs: [], kind: 'other' }] }) });
+    assert.equal(active(begun), true);
+});
+
+test('set edits pools, seats and relations', () => {
+    const encounter = fresh();
+    const { encounter: out, events } = set(encounter, { actor: 'a', pools: { morale: 70, integrity: { cur: 10 } }, seats: { crew: { crew_rating: 30 } },
+        relations: { 'a>b': { range: 6, arc: 'prow' } } });
+    assert.deepEqual([out.actors.a.pools.morale, out.actors.a.pools.integrity], [{ cur: 70, max: 100 }, { cur: 10, max: 45 }]);
+    assert.deepEqual([out.actors.a.seats, out.relations, events], [{ crew: { crew_rating: 30 } }, { 'a>b': { range: 6, arc: 'prow', facing: null } }, []]);
+    const cleared = set(out, { actor: 'a', seats: { crew: null }, relations: { 'a>b': null } }).encounter;
+    assert.deepEqual([cleared.actors.a.seats, cleared.relations], [{}, {}]);
+    // the maximum the edit leads to is the one that holds
+    refused('set', { encounter, actor: 'a', components: { a2: { state: 'damaged' } }, pools: { integrity: 45 } }, /pools\.integrity: 45 is above the ship's maximum of 40/);
+});
+
+test('set gives a ship another build and keeps its state in play', () => {
+    const hurt = set(fresh(), { actor: 'a', components: { a1: { state: 'damaged' }, a2: { onFire: true } } }).encounter;
+    const { encounter, events, generatedUids } = set(hurt, { actor: 'a', build: build({ crewRating: 35, parts: [build().parts[0], { name: 'New Part', refs: [] }] }) });
+    const ship = encounter.actors.a;
+    assert.deepEqual([ship.components, ship.derived.current.speed, ship.build.houseRules], [{ a1: { state: 'damaged' } }, 4, true]);
+    assert.deepEqual([generatedUids, ship.seats], [{ a: { p1: 'New Part' } }, { crew: { crew_rating: 35 } }]);
+    assert.deepEqual(events.map((e) => [e.kind, e.before, e.after]), [['pool_capped', 45, 40]]);
+    const hulk = set(encounter, { actor: 'a', build: { hull: { stats: null }, parts: [] } }).encounter.actors.a;
+    assert.deepEqual(hulk.pools.integrity, { cur: null, max: null });
+});
+
+test('set refuses what is not there, and names it', () => {
+    const encounter = fresh({ extra: 'register circumstance { "fog" }\nregister toggle { "silent" }\nregister role { "helm" }\nregister status { "Lamed" }\n' });
+    const bad = (more, match) => refused('set', { encounter, actor: 'a', ...more }, match);
+    bad({ actor: 'nobody', pools: { morale: 1 } }, /Unknown actor "nobody"/);
+    bad({ actor: undefined, pools: { morale: 1 } }, /actor must name the ship whose pools to set/);
+    bad({ hull: 3 }, /unknown field 'hull'/);
+    bad({ pools: { hull: 3 } }, /pools has an unknown field 'hull'/);
+    bad({ pools: { morale: 'x' } }, /pools\.morale must be a number/);
+    bad({ pools: { morale: { cur: 3, max: 200 } } }, /unknown field 'max'/);
+    bad({ pools: { morale: 101 } }, /above the ship's maximum of 100/);
+    bad({ components: { zz: { state: 'damaged' } } }, /no component "zz"/);
+    bad({ components: { a1: { state: 'bent' } } }, /state: unknown value "bent"/);
+    bad({ components: { a1: { burning: true } } }, /unknown field 'burning'/);
+    bad({ toggles: { silnt: true } }, /"silnt" is not a registered toggle/);
+    bad({ toggles: { silent: 1 } }, /toggles\.silent must be true, false or null/);
+    bad({ seats: { hlm: { crew_rating: 3 } } }, /"hlm" is not a registered role/);
+    bad({ seats: { crew: { rating: 3 } } }, /unknown field 'rating'/);
+    bad({ statuses: [{ name: 'Lame' }] }, /"Lame" is not a registered status/);
+    bad({ statuses: [{ name: 'Lamed' }, { name: 'Lamed' }] }, /"Lamed" is listed twice/);
+    bad({ environment: { circumstances: ['fgo'] } }, /"fgo" is not a registered circumstance/);
+    bad({ relations: { 'a>nobody': {} } }, /unknown actor 'nobody'/);
+    bad({ relations: { a: {} } }, /must name two ships/);
+    bad({ relations: { 'a>b': { arc: 'dorsal' } } }, /arc: unknown value "dorsal"/);
+    bad({ relations: { 'a>b': { range: -1 } } }, /range must be a number, 0 or more/);
+});
+
+// --- tick ------------------------------------------------------------------------
+test('tick runs the round\'s end, ages statuses, resets counters, and starts the next round', () => {
+    const extra = `register counter { "absorbed" reset round, "kept" }
+ship "Burning" { on upkeep.ROUND_END when has_condition("Fire Aboard") then lose morale 1 cause "fire" }
+ship "Dawn" { on upkeep.ROUND_START when counter("absorbed") == 0 and not has_condition("Shaken") then restore population 1 }
+ship "Limp" { on ship_build.DERIVED when has_condition("Shaken") then set speed += 0 - 2 }\n`;
+    let doc = fresh({ extra });
+    doc = set(doc, { actor: 'a', components: { a2: { onFire: true } }, statuses: [{ name: 'Shaken', duration: 1 }, { name: 'Dazed', duration: 2 }, { name: 'Lit' }], pools: { population: 90 } }).encounter;
+    doc = apply(doc, ['set counter "absorbed" = 3', 'set counter "kept" = 2']).encounter;
+    const before = structuredClone(doc);
+    const out = ok('tick', { encounter: doc });
+    const ship = out.encounter.actors.a;
+    assert.deepEqual(out.events.map((e) => [e.actor, e.kind, e.pool ?? e.name, e.after]),
+        [['a', 'lose', 'morale', 99], ['a', 'expired', 'Shaken', undefined], ['a', 'counter_reset', 'absorbed', 0], ['a', 'restore', 'population', 91], ['b', 'restore', 'population', 100]]);
+    assert.deepEqual([out.encounter.round, ship.counters], [2, { absorbed: 0, kept: 2 }]);
+    assert.deepEqual(ship.statuses, [{ name: 'Dazed', severity: null, duration: 1 }, { name: 'Lit', severity: null, duration: null }]);
+    assert.deepEqual([doc.actors.a.derived.current.speed, ship.derived.current.speed], [5, 7]);                    // derived again once it expired
+    assert.deepEqual(doc, before);
+    assert.deepEqual(Object.keys(out), ['encounter', 'events', 'findings', 'undecided', 'log', 'rollTrace', 'unused']);
+    assert.ok(out.log.some((l) => l.checkpoint === 'upkeep.ROUND_END' && l.effect === 'burning'));
+});
+
+test('a severity that decays is derived again, and may bring a pool down', () => {
+    const extra = 'ship "Swell" { on ship_build.DERIVED when has_condition("Braced") then set integrity += condition_severity("Braced") * 5 - 10 }\n';
+    const doc = set(fresh({ extra }), { actor: 'a', statuses: [{ name: 'Braced', severity: 2, decay: 1 }] }).encounter;
+    const first = ok('tick', { encounter: doc });
+    assert.deepEqual(first.events.map((e) => [e.kind, e.before, e.after, e.parent]), [['decayed', 2, 1, null], ['pool_capped', 45, 40, 'e1']]);
+    const second = ok('tick', { encounter: first.encounter });
+    assert.deepEqual([second.events.map((e) => [e.kind, e.reason]), second.encounter.actors.a.statuses], [[['expired', 'decay']], []]);
+    assert.equal(second.encounter.actors.a.derived.current.integrity, 45);
+});
+
+test('an upkeep rule bound to a part runs for each working one, with that part and its parameters', () => {
+    const extra = `keyword "Leaky" (n = 1) for component { meta { ref "inv:leak" } on upkeep.ROUND_END when component.craftsmanship == "Best" then lose population n; component this gains on_fire }\n`;
+    const tank = (uid, params) => ({ uid, name: 'Tank', craftsmanship: 'Best', refs: ['inv:leak'], ...(params ? { params: { 'inv:leak': params } } : {}) });
+    const doc = set(fresh({ extra, ship: build({ parts: [tank('t1', [3]), tank('t2'), tank('t3', [7])] }) }), { actor: 'a', components: { t3: { state: 'damaged' } } }).encounter;
+    const { encounter, events } = ok('tick', { encounter: doc });
+    assert.deepEqual(events.map((e) => [e.actor, e.kind, e.amount ?? e.uid]), [['a', 'lose', 3], ['a', 'component', 't1'], ['a', 'lose', 1], ['a', 'component', 't2']]);
+    assert.deepEqual(encounter.actors.a.components, { t3: { state: 'damaged' }, t1: { onFire: true }, t2: { onFire: true } });
+});
+
+test('the rules of one step all see the ship as the step found it', () => {
+    const extra = `ship "First" { on upkeep.ROUND_END then lose morale 40 }
+ship "Second" { on upkeep.ROUND_END when below("morale", 70) then lose population 1 }\n`;
+    const once = ok('tick', { encounter: fresh({ extra }) });
+    assert.deepEqual([cur(once.encounter, 'morale'), cur(once.encounter, 'population')], [60, 100]);
+    assert.equal(cur(ok('tick', { encounter: once.encounter }).encounter, 'population'), 99);
+});
+
+test('a ship encounter ticks whole rounds; what its rules leave undecided or cannot place comes back', () => {
+    const extra = `ship "Near" { on ship_build.MODIFIERS when within(5) then modify loss("morale") -1 }
+ship "Drill" { on upkeep.ROUND_END then lose morale 1; require_test "Command" 0 "panic" }\n`;
+    const encounter = fresh({ extra, ship: build({ modifierSources: [{ name: 'Orders', refs: [], kind: 'other' }] }) });
+    const out = ok('tick', { encounter, phase: 'ROUND_END', forcedRolls: { 'test:Command': [5, 6] } });
+    assert.equal(out.undecided.length, 1);
+    assert.deepEqual(out.findings.map((f) => [f.kind, f.actor]), [['no_test_target', 'a'], ['no_test_target', 'b']]);
+    assert.deepEqual([out.rollTrace.length, out.unused], [2, []]);
+    refused('tick', { encounter, phase: 'TURN_START' }, /ticks a whole round/);
+    refused('tick', { encounter, actorKey: 'a' }, /unknown field 'actorKey'/);
+});

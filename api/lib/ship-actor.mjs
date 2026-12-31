@@ -11,20 +11,20 @@ import { MISSING, bindParams, buildShip, isComponentSource, sourceParts } from '
 import { effectsForPhase } from './dsl/compiler.mjs';
 import { LOSS_POOLS } from './dsl/typed-modifiers.mjs';
 import { COMPONENT_STATES, partDisabled, partState } from './dsl/vocabulary.mjs';
-import { own, recordEvent, registerEffectKind, resolveChange, shipNow } from './kernel.mjs';
+import { circumstancesNow, own, recordEvent, registerEffectKind, resolveChange, shipNow } from './kernel.mjs';
 import { d } from './dice.mjs';
 export { playState } from './kernel.mjs';
 
 /** The flags an effect may name, and the field each one is on a part. */
-const FLAG_FIELDS = { on_fire: 'onFire', depressurised: 'depressurised', disabled: 'disabled' };
-const PART_FIELDS = ['state', ...Object.values(FLAG_FIELDS)];
+export const FLAG_FIELDS = { on_fire: 'onFire', depressurised: 'depressurised', disabled: 'disabled' };
+export const PART_FIELDS = ['state', ...Object.values(FLAG_FIELDS)];
 
 const isWorking = (part) => part.working !== false && !partDisabled(part);
 const sameText = (a, b) => String(a ?? '').trim().toLowerCase() === String(b ?? '').trim().toLowerCase();
 
 /** A ship in play from its build (copied, never changed). Its pools start full. A part given only as `working: false` is
- *  Disabled, so that there is something to undo. */
-export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRules } = {}) {
+ *  Disabled, so that there is something to undo. `environment`: that of the encounter it joins. */
+export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRules, environment } = {}) {
     const ship = structuredClone(build);
     if (houseRules !== undefined) ship.houseRules = !!houseRules;
     const seen = new Set();
@@ -38,7 +38,7 @@ export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRul
         pools: Object.fromEntries(LOSS_POOLS.map((pool) => [pool, { cur: null, max: null }])),
         components: {}, statuses: [], counters: {}, toggles: {}, magazine: {}, squadrons: [], seats: {},
     };
-    deriveActor(actor, rulesEntry, system);
+    deriveActor(actor, rulesEntry, system, circumstancesNow({ environment }, actor));
     for (const pool of Object.values(actor.pools)) pool.cur = pool.max;
     return actor;
 }
@@ -49,8 +49,9 @@ export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRul
  * where broken parts have lowered it; the pool comes down to a lowered maximum and never goes up. A pool whose maximum
  * the rules do not give keeps what it has. A modifier source of a component that is not among the parts is a finding: its
  * modifiers count whatever happens to the ship.
+ * `circumstances`: all the ship is in (circumstancesNow); left out, those its build lists.
  */
-export function deriveActor(actor, rulesEntry, system = 'dh2') {
+export function deriveActor(actor, rulesEntry, system = 'dh2', circumstances = null) {
     for (const part of actor.build.parts ?? []) {
         const entry = own(actor.components, part.uid) ?? {};
         for (const field of PART_FIELDS) if (field in entry) part[field] = entry[field];
@@ -58,7 +59,7 @@ export function deriveActor(actor, rulesEntry, system = 'dh2') {
         else if ('state' in entry || 'disabled' in entry) part.working = true;
     }
     const built = (ship) => buildShip(rulesEntry.registry, ship, { index: rulesEntry.index, system });
-    const now = shipNow(actor);
+    const now = { ...shipNow(actor), ...(circumstances ? { circumstances } : {}) };
     const { current, modifiers = [], facts, findings } = built(now);
     const { nominal } = built({ ...now, damaged: actor.build.damaged, conditions: actor.build.conditions, statuses: [] });
     const linked = sourceParts(actor.build);
@@ -75,12 +76,12 @@ export function deriveActor(actor, rulesEntry, system = 'dh2') {
     return actor;
 }
 
-/** Derive an actor of a run again after an event changed it. A pool that a lowered maximum brings down is recorded, but no
- *  rule runs on it. */
-function rederive(run, actorKey, event) {
+/** Derive an actor of a run again after an event ({ id, source }) changed it. A pool that a lowered maximum brings down is
+ *  recorded, but no rule runs on it. */
+export function rederive(run, actorKey, event) {
     const actor = run.encounter.actors[actorKey];
     const before = Object.entries(actor.pools).map(([pool, { cur }]) => [pool, cur]);
-    deriveActor(actor, run.rules, run.system);
+    deriveActor(actor, run.rules, run.system, circumstancesNow(run.encounter, actor));
     for (const [pool, cur] of before) {
         const after = actor.pools[pool].cur;
         if (after !== cur) recordEvent(run, actorKey, 'pool_capped', { pool, before: cur, after }, { source: event.source, parent: event.id });

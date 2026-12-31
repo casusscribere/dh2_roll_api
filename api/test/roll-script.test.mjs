@@ -145,3 +145,17 @@ test('every rolling route takes a seed, alone or beside forcedRolls', () => {
     assert.equal(bad.status, 400);
     assert.match(bad.body.error, /seed/);
 });
+
+test('a blank seed is no seed; anything that is no number is refused', () => {
+    const run = (seed) => dispatch('POST', '/api/damage', { formula: '9d10', seed });
+    for (const seed of [true, false, [], {}, [7], '  ', '7x']) {
+        const res = run(seed);
+        assert.equal(res.status, 400, JSON.stringify(seed));
+        assert.match(res.body.error, /seed must be a finite number/);
+    }
+    for (const seed of ['', null]) {
+        const totals = new Set(Array.from({ length: 20 }, () => JSON.stringify(run(seed).body)));
+        assert.ok(totals.size > 1, `${JSON.stringify(seed)} leaves the dice random`);
+    }
+    assert.deepEqual(run('7').body, run(7).body);
+});

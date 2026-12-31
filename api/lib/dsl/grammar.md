@@ -242,8 +242,11 @@ factor      = "(" expr ")" | value ;
 Other pipelines use qualified ids:
 - **`test.MODIFIERS`**, **`test.POST_ROLL`** (Phase 3) — the generic
   characteristic/skill-test pipeline behind `/api/test`; gate rules on `test_name`.
-- **`upkeep.ROUND_START`** — the start of a round for ships in play; the encounter tick below has no such
-  phase.
+- **`upkeep.ROUND_START`** — the start of a round for ships in play; the tick of a character encounter below has no
+  such phase. The tick of a **ship encounter** (a version 2 document) is one whole round: `upkeep.ROUND_END` rules for
+  every ship, then durations and `decay` as below, counters registered `reset round` back to 0, the next round, and
+  `upkeep.ROUND_START` rules. The rules of one step all see the ship as that step found it; what they raise is then
+  applied in order. No route runs `upkeep.TURN_START` or `upkeep.TURN_END` for a ship.
 - **`upkeep.TURN_START`**, **`upkeep.TURN_END`**, **`upkeep.ROUND_END`**
   (Phase 4) — per-actor ticks against the EncounterState (`/api/encounter/tick`).
   Rules read the actor's conditions and `declare damage …` / `require_test … =>

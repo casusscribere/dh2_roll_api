@@ -9,6 +9,7 @@
  *     parts: [{ name, refs: ["text:…", …], working, craftsmanship, variable, location }],   // `quality` still read
  *     circumstances: ["…"],     // conditional effects in force (has_circumstance("…")); `situations` still read
  *     houseRules: bool,         // ship.house_rules (DERIVED rules gate on it)
+ *     crewRating: n,            // the crew's base rating, in points (`crew_rating` also read): a ship in an encounter tests on it
  *     // optional, for the modifier list, the checks and the totals:
  *     source, category, hull: { …, name, label, capacity: {prow: n, …} | null, capacityPrinted },
  *     modifierSources: [{ name, refs, kind: "component" | "card" | "printed" | "other", fromComponent, firstOnly, text,

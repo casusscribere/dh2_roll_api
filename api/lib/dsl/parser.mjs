@@ -1255,4 +1255,21 @@ export function parseRule(src) {
     return program.rules[0];
 }
 
+/** Parse one effect statement on its own (`lose morale 3 cause "fire"`) into its action. Its `on_pass` list may hold effects
+ *  and `emit` only: nothing else has a meaning outside a rule. */
+export function parseEffect(src) {
+    const p = new Parser(tokenize(src));
+    const at = p.peek();
+    const action = p.parseAction(() => p.atEof());
+    if (!EFFECT_ACTIONS.includes(action.action)) throw p.err('Expected an effect (lose, restore, component, set counter, apply_status, clear_status, roll_on or require_test)', at);
+    if (!p.atEof()) throw p.err('Expected one effect and nothing after it');
+    (function check(actions) {
+        for (const a of actions) {
+            if (a.action !== 'emit' && !EFFECT_ACTIONS.includes(a.action)) throw p.err(`An effect's on_pass list may hold only effects and 'emit', not '${a.action}'`, at);
+            check(a.onPass ?? []);
+        }
+    })(action.onPass ?? []);
+    return action;
+}
+
 export { DslError };
