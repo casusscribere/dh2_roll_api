@@ -33,7 +33,7 @@ import { loadProseOverlay } from './prose.mjs';
 import {
     listAvailableAdvances, applyAdvance, applyGrant, applyDivination, applyOrigin, replayPurchases, validateBuild, validateCreation, xpSummary,
 } from './advancement.mjs';
-import { compile, compileActions, compileRegisters, compileTables } from './dsl/compiler.mjs';
+import { checkPlayNames, compile, compileActions, compileRegisters, compileTables } from './dsl/compiler.mjs';
 import { Registry } from './pipeline.mjs';
 import { buildShip, indexShipRules, shipFacts } from './ship-build.mjs';
 import { policyFor } from './policies.mjs';
@@ -132,6 +132,7 @@ function shipRules(body) {
         const registry = new Registry();
         const { programs, registers } = compileRegisters(body.dsl.map(String));   // names are checked across all the files
         const effects = programs.flatMap((p) => compile(p, { registers }));
+        for (const p of programs) checkPlayNames(p, registers);
         // layered overrides: a rule's `replaces "pkg/rule-id"` (or a bare rule id) drops that rule's effects; a
         // replacing rule bound to a part (meta { ref }) replaces only the rules bound to the same part
         const reps = effects.flatMap((e) => (Array.isArray(e.replaces) ? e.replaces : e.replaces ? [e.replaces] : []).map((id) => [id, e.ref ?? null]));
@@ -418,9 +419,11 @@ function validateRules(body) {
         // type-checked INSIDE the try so a wrong-typed `rules` takes the same
         // 400 { ok, error } path as a compile failure, minus line/col (D-6).
         const text = dslText(body?.rules, 'rules') ?? '';
-        const effects = compile(text);
-        compileTables(text);                                      // their load-time checks too
-        compileActions(text, { fallback: body?.system });
+        const { programs: [program], registers } = compileRegisters([text]);
+        const effects = compile(program, { registers });
+        compileTables(program);                                   // their load-time checks too
+        compileActions(program, { fallback: body?.system });
+        checkPlayNames(program, registers);                       // against the names this text declares
         return {
             status: 200,
             body: {

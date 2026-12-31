@@ -91,7 +91,8 @@ function near(id, names) {
 function checkFixed(value, list, what, where) {
     if (!list.includes(value)) throw new DslError(`Unknown ${what} "${value}" in ${where} (one of: ${list.join(', ')}).${near(value, list)}`, where.line, where.col);
 }
-function checkRegistered(registers, kind, id, where) {
+/** `where` prints as the place in the text ("rule …") and carries its line and col. */
+export function checkRegistered(registers, kind, id, where) {
     if (registers.get(kind, id)) return;
     const names = [...registers.kinds.get(kind).keys()];
     throw new DslError(`"${id}" is not a registered ${kind} in ${where} — ${names.length ? `known: ${names.slice(0, 12).join(', ')}${names.length > 12 ? ', …' : ''}.` : `no file declares any (add: register ${kind} { "${id}" }).`}${near(id, names)}`, where.line, where.col);

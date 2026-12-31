@@ -44,8 +44,8 @@ export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRul
 }
 
 /**
- * Derive the ship again from the present state of its components and its switches. `nominal` is the ship as built, where only
- * what the build itself lists is damaged; everything else is the ship as it now stands (shipNow). A pool's maximum is the nominal one, or the current one
+ * Derive the ship again from the present state of its components, its switches and its statuses. `nominal` is the ship as built, where
+ * only the damage and the conditions the build itself lists count; everything else is the ship as it now stands (shipNow). A pool's maximum is the nominal one, or the current one
  * where broken parts have lowered it; the pool comes down to a lowered maximum and never goes up. A pool whose maximum
  * the rules do not give keeps what it has. A modifier source of a component that is not among the parts is a finding: its
  * modifiers count whatever happens to the ship.
@@ -60,7 +60,7 @@ export function deriveActor(actor, rulesEntry, system = 'dh2') {
     const built = (ship) => buildShip(rulesEntry.registry, ship, { index: rulesEntry.index, system });
     const now = shipNow(actor);
     const { current, modifiers = [], facts, findings } = built(now);
-    const { nominal } = built({ ...now, damaged: actor.build.damaged });
+    const { nominal } = built({ ...now, damaged: actor.build.damaged, conditions: actor.build.conditions });
     const linked = sourceParts(actor.build);
     for (const src of actor.build.modifierSources ?? []) {
         if (!isComponentSource(src) || linked.has(src)) continue;
@@ -73,6 +73,18 @@ export function deriveActor(actor, rulesEntry, system = 'dh2') {
         if (pool.cur > pool.max) pool.cur = pool.max;
     }
     return actor;
+}
+
+/** Derive an actor of a run again after an event changed it. A pool that a lowered maximum brings down is recorded, but no
+ *  rule runs on it. */
+function rederive(run, actorKey, event) {
+    const actor = run.encounter.actors[actorKey];
+    const before = Object.entries(actor.pools).map(([pool, { cur }]) => [pool, cur]);
+    deriveActor(actor, run.rules, run.system);
+    for (const [pool, cur] of before) {
+        const after = actor.pools[pool].cur;
+        if (after !== cur) recordEvent(run, actorKey, 'pool_capped', { pool, before: cur, after }, { source: event.source, parent: event.id });
+    }
 }
 
 /**
@@ -88,6 +100,8 @@ export function actorRules(rulesEntry, encounter) {
     return {
         registry: rulesEntry.registry,
         index: rulesEntry.index,
+        registers: rulesEntry.registers,
+        derive: rederive,
         modifiersFor: (key, now = encounter) => {
             const { build, derived } = now.actors[key];
             const broken = new Set((build.parts ?? []).filter((p) => !isWorking(p)).map((p) => p.uid));
@@ -148,12 +162,7 @@ function changeComponent(run, actorKey, effect, opts) {
     const change = { kind: 'component', ...(flag === undefined ? { to } : { flag, gained: to }) };
     const apply = () => {
         actor.components[part.uid] = { ...own(actor.components, part.uid), [field]: to };
-        const before = Object.entries(actor.pools).map(([pool, { cur }]) => [pool, cur]);
-        deriveActor(actor, run.rules, run.system);
-        for (const [pool, cur] of before) {                                  // a lowered maximum: recorded, but no rule runs on it
-            const after = actor.pools[pool].cur;
-            if (after !== cur) recordEvent(run, actorKey, 'pool_capped', { pool, before: cur, after }, { source: opts.source, parent: event.id });
-        }
+        rederive(run, actorKey, event);
         return from === to ? null : { ...change };
     };
     return resolveChange(run, actorKey, event, change, { apply }, opts);

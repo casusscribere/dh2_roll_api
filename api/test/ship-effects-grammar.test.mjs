@@ -13,6 +13,7 @@ import { DSL_DOCS } from '../lib/dsl/docs.mjs';
 import { FACT_DEFS, SCOPE_NAMES, SCOPED_FACTS } from '../lib/dsl/vocabulary.mjs';
 import { CHECKPOINTS, PIPELINES } from '../lib/pipeline.mjs';
 import { RollContext } from '../lib/context.mjs';
+import { dispatch } from '../lib/api-router.mjs';
 import { riggedDice, die } from './helpers.mjs';
 
 const rule = (actions, on = 'ship_change.AFTER', when = '') => `ship "Probe" { on ${on} ${when ? `when ${when} ` : ''}then ${actions} }`;
@@ -245,6 +246,36 @@ test('counter and status registers; a counter resets each round or never', () =>
     });
     refused(() => parse('register counter { "hits" reset daily }'), /^Expected 'round' or 'never' after reset$/);
     refused(() => parse('register status { "Shaken" reset round }'), /^'reset' applies to counters only$/);
+});
+
+/** What the ship routes and rules/validate say about a text: the error, or null. */
+const loadErrors = (text) => [dispatch('POST', '/api/ship', { dsl: [text] }), dispatch('POST', '/api/rules/validate', { rules: text })].map((r) => r.body.error ?? null);
+/** The places a name may stand in; `a` is an action. */
+const PLACES = [(a) => rule(a), (a) => rule(`require_test "Command" 0 "panic" on_pass ${a}`), (a) => rule(`replace change with ${a}`, 'ship_change.BEFORE'),
+    (a) => `roll_table "T" { die 1d5 1-5: "Sparks" then ${a} }`, (a) => `action "X" { type Half success then ${a} }`];
+
+test('an undeclared counter is an error where a rule set is loaded', () => {
+    const declared = 'register counter { "hits" }\n';
+    for (const place of PLACES) {
+        assert.deepEqual(loadErrors(declared + place('set counter "hits" += 1')), [null, null]);
+        for (const e of loadErrors(declared + place('set counter "hist" += 1'))) assert.match(e, /"hist" is not a registered counter in (rule|table|action) "/);
+    }
+    for (const src of [rule('lose morale counter("hist")'), rule('lose morale 1', 'ship_change.AFTER', 'counter("hist") >= 2')]) {
+        for (const e of loadErrors(src)) assert.match(e, /"hist" is not a registered counter in rule "Probe" — no file declares any/);
+    }
+    const across = dispatch('POST', '/api/ship', { dsl: [declared, rule('set counter "hits" += 1')] });       // declared in another file
+    assert.equal(across.status, 200);
+});
+
+test('status names are checked only when the rule set declares statuses', () => {
+    const declared = 'register status { "Shaken" }\n';
+    const places = [...PLACES.flatMap((p) => ['apply_status', 'clear_status'].map((verb) => (n) => p(`${verb} "${n}"`))),
+        (n) => rule(`require_test "Command" 0 "panic" => apply_status "${n}"`), (n) => `roll_table "T" { die 1d5 1-5: "Sparks" => "${n}" }`];
+    for (const place of places) {
+        assert.deepEqual(loadErrors(place('Shakne')), [null, null]);
+        assert.deepEqual(loadErrors(declared + place('Shaken')), [null, null]);
+        for (const e of loadErrors(declared + place('Shakne'))) assert.match(e, /"Shakne" is not a registered status in /);
+    }
 });
 
 test('meta { always } marks the compiled effect', () => {

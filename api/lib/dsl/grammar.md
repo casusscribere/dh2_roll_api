@@ -88,8 +88,8 @@ table_row   = INT [ "-" INT ] ":" STRING [ "=>" STRING { "," STRING } ]
             (* lo[-hi]: "outcome" [=> "Status", …] [then <action>; …]  — the optional
                statuses are applied to the target when that row is rolled. `then`
                lists effects the row carries: the compiled row and the resolved roll
-               hold them as `actions`, for the caller to run. The attack, parry and
-               power flows do not run them.
+               hold them as `actions`, for the caller to run. The kernel (a ship in
+               play) runs them; the attack, parry and power flows do not.
                These lists, and an action's outcome lists, are checked at load like a
                rule's: an unknown name is an error. `modify` and `note` are refused. *)
 
@@ -210,8 +210,8 @@ declaration = "test" <require_test body> | "status" <apply_status body>
    `on_pass` comes last. Its list runs to the end of the clause, so put any other
    action before the require_test, or in its own `then`. The list is checked at load
    like the rest of the rule; `modify` and `note` are refused in it. The declared test
-   carries it as `onPass` (default []), for the caller to run: the attack flows and
-   the upkeep tick do not run it. *)
+   carries it as `onPass` (default []), for the caller to run: the kernel (a ship in
+   play) runs it, the attack flows and the upkeep tick do not. *)
 
 (* --- arithmetic expression (action values) --- *)
 expr        = addExpr ;
@@ -284,7 +284,9 @@ Other pipelines use qualified ids:
   `loss("morale"[, "cause"])`, `table("id")`, `incoming(<target>)` — checked at compile time against fixed lists and
   the top-level `register <kind> { "id" [as "Label"] [default on|off] }` declarations (kinds: skill, ship_action,
   objective, circumstance, toggle, table, weapon_type, loss_cause, role, and for ships in play counter and status; a
-  counter may add `reset round | never`, default never). Receivers: `for crew | role("id") |
+  counter may add `reset round | never`, default never). `/api/ship` and `/api/rules/validate` refuse a counter name
+  (`set counter`, `counter()`) that is not declared, and, once any status is declared, a status name that is not
+  (`apply_status`, `clear_status`, a table row's `=> "Status"`). Receivers: `for crew | role("id") |
   squadrons | allies(n) | enemies(n) | ships[(n)] | other_ships[(n)]` (default: the ship; `ships` = every ship, this one
   too, `other_ships` = every other ship; no range = the whole system). `undamaged("bridge")` is a play condition too: read from the ship's state, no switch. In a branch holding only `modify` / `note "…"`, the play
   conditions `aboard`, `in("circumstance")` and `toggle("id")` are lifted out of `when` and STORED on the entry
@@ -325,7 +327,7 @@ Other pipelines use qualified ids:
   of `ship.allowedOrigins`); `ship.faction`; keywords: `has_keyword("…")`, `keyword_count("Klan")`; `parts_named("Main Cargo Hold", "working")`, `parts_raising("armour")`.
 
 - **`ship_change.BEFORE`**, **`ship_change.AFTER`** — one change to a ship in play: a pool lost or restored, a
-  component's state or flag, a status. A BEFORE rule may intercept it (`cancel change`, `reduce change by n [min n]`,
+  component's state or flag, a status, a counter. A BEFORE rule may intercept it (`cancel change`, `reduce change by n [min n]`,
   `set change = n`, `replace change with …`); an AFTER rule raises further effects. Within one `then` list, `set change`
   acts before every `reduce change`, whatever order they are written in; to reduce first, use two rules with priorities.
   Scope `change`: `change.kind`, `change.pool`, `change.amount`, `change.cause`, `change.to` (the component's new
@@ -339,6 +341,11 @@ Other pipelines use qualified ids:
   Scope `source`: the other ship, with every `ship` fact (`source.faction`). Scope `relation`: `relation.range` (void
   units), `relation.arc`, `relation.facing`; each is null when it is not known. `relation.range <= 5` counts null as
   0 and is then true; `relation.range >= 1 and relation.range <= 5` is false.
+  A status gained is also a condition of the ship (`has_condition("Shaken")`), in play and when its stats are derived
+  again. Applied a second time it takes the later values and is not gained anew: no AFTER rule runs. `roll_on` applies
+  the rolled row's statuses and `then` list; `require_test` rolls against the crew (or the seat chosen), then applies its
+  follow-up or its `on_pass` list. Those lists read the `change` and `component` scopes of the rule that led to them.
+  `=> damage` has no meaning for a ship: it is reported, not applied.
   Functions on the ship itself: `pool("morale")`, `below("morale", 70)` (70 or less), `counter("name")`, and
   `crossed_below("morale", 70)` / `crossed_above("morale", 70)`, true only when this change moved the pool across 70.
 

@@ -14,7 +14,7 @@ import { DslError } from './tokenizer.mjs';
 import { CHECKPOINTS } from '../pipeline.mjs';
 import { FACTS, FUNCTIONS, evalNode, applyAction, collectNames } from './interpreter.mjs';
 import { policyFor } from '../policies.mjs';
-import { Registers, liftConditions, checkTypedAction, typedItem } from './typed-modifiers.mjs';
+import { Registers, checkRegistered, liftConditions, checkTypedAction, typedItem } from './typed-modifiers.mjs';
 import { SCOPED_FACTS, SCOPED_FUNCTIONS, SCOPE_NAMES, SLOT_DEFS, FLAG_DEFS, FUNCTION_ARITY, FUNCTION_DEFS } from './vocabulary.mjs';
 
 const KNOWN_CHECKPOINTS = new Set(Object.values(CHECKPOINTS));
@@ -243,6 +243,42 @@ export function compileRegisters(sources) {
     const registers = new Registers();
     for (const p of programs) registers.add(p);
     return { programs, registers };
+}
+
+/** Functions and verbs whose name is one a `register` block declares. */
+const REGISTERED_CALLS = { counter: 'counter', status: 'status' };
+const REGISTERED_VERBS = { set_counter: 'counter', apply_status: 'status', clear_status: 'status' };
+
+/**
+ * Check the counter and status names a parsed Program uses, in its rules, tables and actions, against the registers of
+ * its whole rule set (compileRegisters). A counter must be declared. Statuses are checked only when the set declares any:
+ * DH2 Conditions are not registered. For the consumers that load a whole rule set; `compile` alone does not ask.
+ */
+export function checkPlayNames(program, registers) {
+    const at = (label, { line, col }) => ({ line, col, toString: () => label });
+    const check = (kind, name, where) => {
+        if (kind === 'counter' || registers.kinds.get(kind).size) checkRegistered(registers, kind, name, where);
+    };
+    const visit = (branches, where) => {
+        for (const br of branches) {
+            const names = { facts: new Set(), calls: new Set(), scopedFacts: new Set(), scopedCalls: new Set(), callNodes: [] };
+            if (br.when) collectNames(br.when, names);
+            for (const status of br.statuses ?? []) check('status', status, where);
+            for (const a of br.actions ?? []) collectFromAction(a, names);      // nested lists included
+            for (const a of withNested(br.actions ?? [])) {
+                if (Object.hasOwn(REGISTERED_VERBS, a.action)) check(REGISTERED_VERBS[a.action], a.name, where);
+                if (a.onFailApply) check('status', a.onFailApply.name, where);
+            }
+            for (const { name, scope, args } of names.callNodes) {
+                if (!scope && Object.hasOwn(REGISTERED_CALLS, name) && args[0]?.type === 'String') check(REGISTERED_CALLS[name], args[0].value, where);
+            }
+        }
+    };
+    for (const r of program.rules) visit(r.branches, at(`rule "${r.name}"`, r));
+    for (const t of program.tables ?? []) visit(t.rows, at(`table "${t.name}"`, t));
+    for (const a of program.actions ?? []) {
+        visit([{ when: a.test?.modifier }, ...Object.values(a.outcomes ?? {}).map((actions) => ({ actions: actions ?? [] }))], at(`action "${a.name}"`, a));
+    }
 }
 
 /** File-level info: the `dsl` version pragma and `package` header (or defaults).

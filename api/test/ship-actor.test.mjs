@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { actorRules, deriveActor, newShipActor, playState } from '../lib/ship-actor.mjs';
 import { applyEffect, createRun } from '../lib/kernel.mjs';
-import { compile } from '../lib/dsl/compiler.mjs';
+import { compile, compileTables } from '../lib/dsl/compiler.mjs';
 import { Registry } from '../lib/pipeline.mjs';
 import { indexShipRules } from '../lib/ship-build.mjs';
 import { riggedDice, die } from './helpers.mjs';
@@ -26,7 +26,7 @@ const build = () => ({
     ],
 });
 const entryFor = (extra = '') => {
-    const registry = new Registry().addAll(compile(RULES + extra));
+    const registry = new Registry().addAll(compile(RULES + extra)).addTables(compileTables(RULES + extra));
     return { registry, index: indexShipRules(registry) };
 };
 /** A run over one ship "a", built from the invented hull and `extra` rules. */
@@ -381,4 +381,37 @@ test('a part given only as not working is disabled, and enabling it is a change'
     assert.deepEqual([e.from, e.to, e.rules], [true, false, ['test.actor/relief']]);
     assert.equal(ship(run).derived.current.shields, 1);
     assert.equal(run.events.length, 2);
+});
+
+test('a status gained in play is a condition of the ship: for event rules, for derivation, and until it is cleared', () => {
+    const run = start({ extra: `
+ship "Limp" { on ship_build.DERIVED when has_condition("Lamed") then set speed += 0 - 2; set integrity += 0 - 10 }
+ship "Dread" { on ship_change.BEFORE when has_condition("Lamed") and condition_severity("Lamed") == 2 and change.is("morale") then set change = 1 }` });
+    const { speed } = ship(run).derived.current;
+    assert.equal(applyEffect(run, 'a', loseMorale).amount, 5);
+    applyEffect(run, 'a', { kind: 'status', name: 'Lamed', value: 2, duration: null });
+    assert.equal(applyEffect(run, 'a', loseMorale).amount, 1);
+    assert.deepEqual([ship(run).derived.current.speed, ship(run).derived.nominal.speed], [speed - 2, speed]);
+    assert.deepEqual(ship(run).pools.integrity, { cur: 35, max: 35 });
+    assert.deepEqual(run.events.filter((e) => e.kind === 'pool_capped').map((e) => [e.before, e.after, e.parent]), [[45, 35, 'e2']]);
+    applyEffect(run, 'a', { kind: 'clear_status', name: 'lamed' });
+    assert.equal(ship(run).derived.current.speed, speed);
+    assert.equal(ship(run).build.conditions, undefined);
+    assert.equal(applyEffect(run, 'a', loseMorale).amount, 5);
+});
+
+test('a table row and a test pass on the component whose rule raised them', () => {
+    const extra = `roll_table "Overload" { die 1d5 1-5: "Burnt" then component this becomes damaged }
+component "Fuse" { meta { ref "inv:shield" } on ship_change.AFTER when change.is("morale") then `;
+    const rolled = start({ extra: `${extra} roll_on "Overload" }`, dice: [die(1, 5)] });
+    applyEffect(rolled, 'a', loseMorale);
+    assert.deepEqual(ship(rolled).components, { a2: { state: 'damaged' } });
+
+    const tested = start({ extra: `${extra} require_test "Tech" 0 "trips" on_pass component this gains on_fire; lose population 1 }`, dice: [{ v: 1, sides: 100 }] });
+    applyEffect(tested, 'a', loseMorale);
+    assert.deepEqual(ship(tested).components, { a2: { onFire: true } });
+
+    const failed = start({ extra: `${extra} require_test "Tech" 0 "trips" => roll_on "Overload" }`, dice: [{ v: 90, sides: 100 }, die(1, 5)] });
+    applyEffect(failed, 'a', loseMorale);
+    assert.deepEqual(ship(failed).components, { a2: { state: 'damaged' } });
 });

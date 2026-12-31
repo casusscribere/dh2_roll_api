@@ -5,11 +5,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { applyEffect, createRun, MAX_CHAIN_DEPTH, MAX_RUN_EVENTS } from '../lib/kernel.mjs';
-import { compile } from '../lib/dsl/compiler.mjs';
+import { compile, compileRegisters, compileTables } from '../lib/dsl/compiler.mjs';
 import { Registry } from '../lib/pipeline.mjs';
 import { shipModifiers } from '../lib/ship-build.mjs';
 import { rollScript } from '../lib/dice.mjs';
-import { riggedDice, d100 } from './helpers.mjs';
+import { riggedDice, d100, die } from './helpers.mjs';
 
 const before = (name, then, when = '') => `ship "${name}" { on ship_change.BEFORE ${when ? `when ${when} ` : ''}then ${then} }\n`;
 const after = (name, then, when = '') => `ship "${name}" { on ship_change.AFTER ${when ? `when ${when} ` : ''}then ${then} }\n`;
@@ -17,11 +17,12 @@ const encounter = (pools = {}) => ({ actors: { a: {
     pools: { integrity: { cur: 40, max: 40 }, population: { cur: 100, max: 100 }, morale: { cur: 100, max: 100 }, ...pools },
     statuses: [], counters: {} } } });
 /** A run over one actor "a" that every rule in `dsl` reaches; its `modify` lines become the actor's modifier list. */
-const start = (dsl = '', { pools, dice = [], doc = encounter(pools) } = {}) => {
-    const registry = new Registry().addAll(compile(dsl));
+const start = (dsl = '', { pools, dice = [], doc = encounter(pools), inputs } = {}) => {
+    const registry = new Registry().addAll(compile(dsl)).addTables(compileTables(dsl));
+    const registers = compileRegisters([dsl]).registers.toJSON();
     const { modifiers } = shipModifiers(registry, { modifierSources: [{ name: 'Test source', text: 'invented' }] });
-    return createRun({ encounter: doc, rng: riggedDice(dice), system: 'rt2',
-        rules: { registry, index: null, modifiersFor: () => modifiers, bound: () => registry.all() } });
+    return createRun({ encounter: doc, rng: riggedDice(dice), system: 'rt2', inputs,
+        rules: { registry, index: null, registers, modifiersFor: () => modifiers, bound: () => registry.all() } });
 };
 const lose = (pool, amount, cause = null) => ({ kind: 'lose', pool, amount, cause });
 const restore = (pool, amount) => ({ kind: 'restore', pool, amount });
@@ -300,4 +301,172 @@ test('a change reduced to nothing runs no AFTER rule', () => {
     assert.deepEqual([e.amount, e.cancelled, e.rules], [0, false, ['brace']]);
     assert.deepEqual(run.events, [e]);
     assert.equal(cur(run, 'population'), 100);
+});
+
+// --- statuses ------------------------------------------------------------------
+const status = (name, more = {}) => ({ kind: 'status', name, value: null, duration: null, location: null, reason: null, ...more });
+const statuses = (run) => run.encounter.actors.a.statuses;
+
+test('a status applied twice appears once, as last applied, and is gained once', () => {
+    const run = start(after('Echo', 'lose morale 1', 'change.is("status") and change.to == "Shaken"'));
+    const first = applyEffect(run, 'a', status('Shaken', { value: 2, duration: 1, reason: 'a near miss' }));
+    assert.deepEqual(first, { id: 'e1', actor: 'a', kind: 'status', name: 'Shaken', severity: 2, duration: 1, reason: 'a near miss', had: false,
+        source: null, parent: null, cancelled: false, rules: ['echo'] });
+    const again = applyEffect(run, 'a', status('Shaken', { value: 2, duration: 4 }));
+    assert.deepEqual([again.had, again.rules], [true, []]);
+    assert.deepEqual(statuses(run), [{ name: 'Shaken', severity: 2, duration: 4 }]);
+    assert.equal(cur(run, 'morale'), 99);
+    applyEffect(run, 'a', status('Holed', { location: 'prow' }));
+    assert.deepEqual(statuses(run)[1], { name: 'Holed', severity: null, duration: null, location: 'prow' });
+});
+
+test('a BEFORE rule that cancels a status makes the actor immune to it', () => {
+    const run = start(before('Iron Will', 'cancel change', 'change.is("status") and change.to == "Shaken"'));
+    const e = applyEffect(run, 'a', status('Shaken'));
+    assert.deepEqual([e.cancelled, e.rules], [true, ['iron-will']]);
+    assert.deepEqual(statuses(run), []);
+    applyEffect(run, 'a', status('Holed'));
+    assert.equal(statuses(run).length, 1);
+});
+
+test('clear_status removes the status by its whole name; clearing one the actor lacks changes nothing', () => {
+    const run = start(after('Relief', 'restore morale 1', 'change.kind == "clear_status"'), { pools: { morale: { cur: 50, max: 100 } } });
+    applyEffect(run, 'a', status('Badly Shaken'));
+    const missed = applyEffect(run, 'a', { kind: 'clear_status', name: 'Badly' });
+    assert.deepEqual([missed.had, missed.rules, statuses(run).length], [false, [], 1]);
+    const e = applyEffect(run, 'a', { kind: 'clear_status', name: 'badly_shaken' });
+    assert.deepEqual([e.kind, e.had, e.rules], ['clear_status', true, ['relief']]);
+    assert.deepEqual(statuses(run), []);
+    assert.equal(cur(run, 'morale'), 51);
+});
+
+test('a status without a name is a finding', () => {
+    const run = start();
+    assert.equal(applyEffect(run, 'a', { kind: 'status' }), null);
+    assert.deepEqual(run.findings, [{ kind: 'no_status_name', actor: 'a', effect: 'status' }]);
+});
+
+// --- counters ------------------------------------------------------------------
+const COUNTERS = 'register counter { "hits" }\n';
+const counter = (name, op, value) => ({ kind: 'counter', name, op, value });
+
+test('a counter is set or added to, and goes through both checkpoints', () => {
+    const run = start(COUNTERS + after('Rattled', 'lose morale 1', 'change.kind == "counter" and counter("hits") >= 3'));
+    const e = applyEffect(run, 'a', counter('hits', '+=', 2));
+    assert.deepEqual([e.kind, e.name, e.before, e.after, e.rules], ['counter', 'hits', 0, 2, []]);
+    assert.deepEqual(applyEffect(run, 'a', counter('hits', '+=', 1)).rules, ['rattled']);
+    applyEffect(run, 'a', counter('hits', '=', 1));
+    assert.deepEqual(run.encounter.actors.a.counters, { hits: 1 });
+    assert.equal(cur(run, 'morale'), 99);
+
+    const held = start(COUNTERS + before('Hold', 'cancel change', 'change.kind == "counter"'));
+    const c = applyEffect(held, 'a', counter('hits', '+=', 1));
+    assert.deepEqual([c.cancelled, c.after, held.encounter.actors.a.counters], [true, 0, {}]);
+});
+
+test('an unregistered counter, or a value that is no number, is a finding', () => {
+    const run = start(COUNTERS);
+    assert.equal(applyEffect(run, 'a', counter('misses', '=', 1)), null);
+    assert.equal(applyEffect(run, 'a', counter('hits', '+=', 'x')), null);
+    assert.deepEqual(run.findings, [{ kind: 'no_counter', actor: 'a', counter: 'misses' }, { kind: 'bad_amount', actor: 'a', counter: 'hits', amount: 'x' }]);
+    assert.deepEqual([run.encounter.actors.a.counters, run.events], [{}, []]);
+});
+
+// --- tables --------------------------------------------------------------------
+const TABLE = 'roll_table "Mishaps" { die 1d10  1-5: "Quiet"  6-9: "Sparks" then lose morale 2  10: "Smoke" => "Shaken" then lose population 1; emit "Smoke", "It spreads." }\n';
+const onTable = (more = {}) => ({ kind: 'table', table: 'Mishaps', value: 0, area: null, row: null, ...more });
+
+test('a table row runs its effects as children of the table event', () => {
+    const run = start(TABLE, { dice: [die(6, 10), die(10, 10)] });
+    const e = applyEffect(run, 'a', onTable());
+    assert.deepEqual(e, { id: 'e1', actor: 'a', kind: 'table', table: 'Mishaps', roll: 6, modifier: 0, text: 'Sparks', source: null, parent: null, cancelled: false, rules: [] });
+    assert.deepEqual([run.events[1].pool, run.events[1].amount, run.events[1].parent], ['morale', 2, 'e1']);
+    applyEffect(run, 'a', onTable());
+    assert.deepEqual(run.events.slice(2).map((x) => [x.kind, x.parent]), [['table', null], ['status', 'e3'], ['lose', 'e3']]);
+    assert.equal(statuses(run)[0].name, 'Shaken');
+    assert.deepEqual(run.log.at(-1), { event: 'e3', actor: 'a', report: 'Smoke', text: 'It spreads.' });
+});
+
+test('a named row rolls no die, not even that of a modifier', () => {
+    const run = start('register table { "Mishaps" }\n' + TABLE + 'ship "Odds" { on ship_build.MODIFIERS then modify table("Mishaps") +1d5 }');
+    const e = applyEffect(run, 'a', onTable({ row: 'Sparks' }));               // an empty queue: any die would throw
+    assert.deepEqual([e.roll, e.text], [null, 'Sparks']);
+    assert.equal(cur(run, 'morale'), 98);
+});
+
+test('typed table modifiers and the effect\'s own add up', () => {
+    const run = start('register table { "Mishaps" }\n' + TABLE + 'ship "Odds" { on ship_build.MODIFIERS then modify table("Mishaps") +2; modify table("Mishaps") +1d5 }',
+        { dice: [die(1, 5), die(2, 10)] });
+    const e = applyEffect(run, 'a', onTable({ value: 1 }));
+    assert.deepEqual([e.modifier, e.roll, e.text], [4, 6, 'Sparks']);
+});
+
+test('an unknown table, an unknown row and a bad modifier are findings', () => {
+    const run = start(TABLE);
+    for (const more of [{ table: 'Elsewhere' }, { row: 'Nope' }, { value: 'x' }]) assert.equal(applyEffect(run, 'a', onTable(more)), null);
+    assert.deepEqual(run.findings, [{ kind: 'no_table', actor: 'a', table: 'Elsewhere' }, { kind: 'no_row', actor: 'a', table: 'Mishaps', row: 'Nope' },
+        { kind: 'bad_amount', actor: 'a', table: 'Mishaps', amount: 'x' }]);
+    assert.deepEqual(run.events, []);
+});
+
+test('a table that rolls on itself stops at the maximum depth', () => {
+    const run = start('roll_table "Loop" { die 1d5 1-5: "Again" then roll_on "Loop" }', { dice: Array.from({ length: 8 }, () => die(1, 5)) });
+    applyEffect(run, 'a', onTable({ table: 'Loop' }));
+    assert.equal(run.events.length, 8);
+    assert.deepEqual(run.findings.map((f) => f.kind), ['chain_stopped']);
+});
+
+test('a row sees the change that led to the roll', () => {
+    const run = start('roll_table "Toll" { die 1d5 1-5: "Dead" then lose population change.amount }\n'
+        + after('Breach', 'roll_on "Toll"', 'change.is("integrity")'), { dice: [die(1, 5)] });
+    applyEffect(run, 'a', lose('integrity', 3));
+    assert.deepEqual(run.events.map((e) => [e.kind, e.parent]), [['lose', null], ['table', 'e1'], ['lose', 'e2']]);
+    assert.equal(cur(run, 'population'), 97);
+});
+
+// --- tests ---------------------------------------------------------------------
+const crewed = (rating = 40) => { const doc = encounter(); doc.actors.a.seats = { crew: { crew_rating: rating } }; return doc; };
+/** Lose 1 Hull Integrity; the rule then demands the test. -> the test event */
+const demand = (test, opts, extra = '') => {
+    const run = start(extra + after('Alarm', test, 'change.is("integrity")'), { doc: crewed(), ...opts });
+    applyEffect(run, 'a', lose('integrity', 2));
+    return { run, e: run.events[1] };
+};
+
+test('a failed test applies its follow-up and counts its degrees', () => {
+    const { run, e } = demand('require_test "Command" 0 "panic" => apply_status "Shaken" duration 2 on_pass restore morale 1', { dice: [d100(80)] });
+    assert.deepEqual([e.kind, e.skill, e.roll, e.target, e.success, e.dos, e.dof, e.outcome, e.parent], ['test', 'Command', 80, 40, false, 0, 5, 'panic', 'e1']);
+    assert.deepEqual(statuses(run), [{ name: 'Shaken', severity: null, duration: 2 }]);
+    assert.deepEqual([run.events.length, run.events[2].parent], [3, 'e2']);
+
+    const table = demand('require_test "Command" 0 "panic" => roll_on "Mishaps"', { dice: [d100(80), die(6, 10)] }, TABLE).run;
+    assert.deepEqual(table.events.map((x) => [x.kind, x.parent]), [['lose', null], ['test', 'e1'], ['table', 'e2'], ['lose', 'e3']]);
+});
+
+test('a passed test runs on_pass, which still sees the change', () => {
+    const { run, e } = demand('require_test "Command" 0 "panic" => apply_status "Shaken" on_pass lose population change.amount; lose morale 1d5',
+        { dice: [d100(20), die(3, 5)] });
+    assert.deepEqual([e.success, e.dos, e.dof, e.outcome], [true, 3, 0, null]);
+    assert.deepEqual(statuses(run), []);
+    assert.deepEqual(run.events.slice(2).map((x) => [x.pool, x.amount, x.parent]), [['population', 2, 'e2'], ['morale', 3, 'e2']]);
+});
+
+test('the seat chosen for the test goes before the crew; modifiers of the ship and of its crew count', () => {
+    const mods = 'register skill { "Command" }\nship "Bridge" { on ship_build.MODIFIERS then modify test("Command") +5; modify test("Command") +10 for crew; modify test("Command") +20 for squadrons }\n';
+    const { e } = demand('require_test "Command" -10 "panic"', { dice: [d100(45)] }, mods);
+    assert.deepEqual([e.target, e.modifiers, e.modifiedTarget, e.success, e.dos], [40, { declared: -10, ship: 5, crew: 10 }, 45, true, 1]);
+    assert.equal(demand('require_test "Command" 0 "panic"', { dice: [d100(45)], inputs: { seatTarget: 55 } }).e.target, 55);
+    assert.equal(demand('require_test "Command" 0 "panic"', { dice: [d100(45)], doc: encounter() }).e.target, 0);
+});
+
+test('a test rolls under its own label', () => {
+    const run = start('', { doc: crewed() });
+    run.rng = rollScript({ 'test:Command': 80 });
+    applyEffect(run, 'a', { kind: 'test', characteristic: 'Command', value: 0 });
+    assert.deepEqual(run.rng.trace.map((t) => [t.label, t.value]), [['test:Command', 80]]);
+});
+
+test('a test\'s damage follow-up has no meaning for an actor with pools: a finding, and no die', () => {
+    const { run } = demand('require_test "Command" 0 "panic" => damage 1d10', { dice: [d100(80)] });
+    assert.deepEqual(run.findings, [{ kind: 'unsupported_follow_up', actor: 'a', skill: 'Command', followUp: 'damage' }]);
 });
