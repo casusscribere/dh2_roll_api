@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { dispatch, MAX_SHIP_ENTRIES, _SHIP_RULES } from '../lib/api-router.mjs';
 import { EFFECT_RECORDS, MAX_SHIPS } from '../lib/ship-encounter.mjs';
-import { effectKinds, MAX_RUN_EVENTS } from '../lib/kernel.mjs';
+import { effectKinds, MAX_RUN_EVENTS, MAX_TICK_EVENTS } from '../lib/kernel.mjs';
 
 const RULES = `
 package "test.encounter" { system "rt2" }
@@ -586,4 +586,81 @@ ship "Drill" { on upkeep.ROUND_END then lose morale 1; require_test "Command" 0 
     assert.deepEqual([out.rollTrace.length, out.unused], [2, []]);
     refused('tick', { encounter, phase: 'TURN_START' }, /ticks a whole round/);
     refused('tick', { encounter, actorKey: 'a' }, /unknown field 'actorKey'/);
+});
+
+test('a tick stops at its event total, however many ships run away', () => {
+    const extra = `roll_table "Swarm" { die 1d5 1-5: "More" then ${Array(9).fill('lose morale 0').join('; ')}; roll_on "Swarm"; roll_on "Swarm" }
+ship "Wild" { on upkeep.ROUND_END then roll_on "Swarm" }
+ship "Late" { on upkeep.TURN_END then lose population 1 }\n`;
+    const fleet = (n) => ok('new', { dsl: [RULES + extra], ships: Object.fromEntries(Array.from({ length: n }, (_, i) => [`s${i}`, { build: build() }])) }).encounter;
+    const limits = (out) => out.findings.filter((f) => f.kind === 'event_limit');
+    const full = MAX_TICK_EVENTS / MAX_RUN_EVENTS;                                  // so many ships use it up
+    const out = ok('tick', { encounter: fleet(MAX_SHIPS) });
+    assert.equal(out.events.length, MAX_TICK_EVENTS);
+    assert.deepEqual(limits(out).filter((f) => f.scope), [{ kind: 'event_limit', limit: MAX_TICK_EVENTS, scope: 'tick', actor: `s${full - 1}`, checkpoint: 'upkeep.ROUND_END' }]);
+    assert.ok(!out.events.some((e) => e.actor === `s${full}`));
+    assert.deepEqual([out.encounter.round, cur(out.encounter, 'population', 's0')], [1, 100]);      // no later step was taken
+    // below the total every ship and step has its turn
+    const under = ok('tick', { encounter: fleet(full - 1) });
+    assert.deepEqual([limits(under).some((f) => f.scope), under.encounter.round, cur(under.encounter, 'population', 's0')], [false, 2, 99]);
+});
+
+test('a status with a text duration stays until it is cleared', () => {
+    const extra = 'register status { "Ablaze" }\nship "Limp" { on ship_build.DERIVED when has_condition("Ablaze") then set speed += 0 - 2 }\n';
+    const lit = { name: 'Ablaze', severity: null, duration: 'until extinguished' };
+    const encounter = fresh({ extra });
+    for (const effect of ['apply_status "Ablaze" duration "until extinguished"', { kind: 'status', name: 'Ablaze', duration: 'until extinguished' }]) {
+        const applied = apply(encounter, [effect]);
+        assert.deepEqual([applied.encounter.actors.a.statuses, applied.events[0].duration, applied.findings], [[lit], 'until extinguished', []]);
+        let doc = applied.encounter;
+        for (let i = 0; i < 3; i++) {
+            const out = ok('tick', { encounter: doc });
+            assert.deepEqual([out.events, out.encounter.actors.a.statuses, out.encounter.actors.a.derived.current.speed], [[], [lit], 5]);
+            doc = out.encounter;
+        }
+        assert.deepEqual(apply(doc, ['clear_status "Ablaze"']).encounter.actors.a.statuses, []);
+    }
+    assert.deepEqual(set(encounter, { actor: 'a', statuses: [lit] }).encounter.actors.a.statuses, [lit]);
+    // a number in quotes would never count down: it is no text duration, wherever it comes from
+    for (const duration of ['2', ' ', '']) {
+        refused('set', { encounter, actor: 'a', statuses: [{ name: 'Ablaze', duration }] }, /statuses\[0\]\.duration must be a number/);
+        refused('apply', { encounter, actor: 'a', effects: [{ kind: 'status', name: 'Ablaze', duration }] }, /effects\[0\]\.duration must be a number/);
+        const out = apply(encounter, [`apply_status "Ablaze" duration "${duration}"`]);
+        assert.deepEqual([out.encounter.actors.a.statuses, out.findings.map((f) => [f.kind, f.field])], [[], [['bad_amount', 'duration']]]);
+    }
+    const severe = apply(encounter, ['apply_status "Ablaze" value "very" duration "until extinguished"']);
+    assert.deepEqual(severe.findings.map((f) => [f.kind, f.field]), [['bad_amount', 'severity']]);
+});
+
+test('the pools, the parts and the toggles of a document are checked for what they hold', () => {
+    const encounter = fresh();
+    const bad = (change, match) => {
+        const doc = structuredClone(encounter);
+        change(doc.actors.a);
+        for (const [route, more] of [['apply', { actor: 'a', effects: [] }], ['set', {}], ['tick', {}]]) refused(route, { encounter: doc, ...more }, match);
+    };
+    bad((a) => { a.pools.morale.cur = -1; }, /encounter\.actors\.a\.pools\.morale\.cur must be a number, 0 or more/);
+    bad((a) => { a.pools.morale.cur = null; }, /encounter\.actors\.a\.pools\.morale\.cur must be a number/);
+    for (const refs of ['inv:engine', { 0: 'inv:engine' }]) bad((a) => { a.build.parts[0].refs = refs; }, /actors\.a\.build\.parts\[0\]\.refs must be an array/);
+    bad((a) => { a.build.parts[1].refs = ['inv:plate', 7]; }, /actors\.a\.build\.parts\[1\]\.refs\[1\] must be text/);
+    bad((a) => { a.build.modifierSources = [{ name: 'Orders', refs: 'inv:x' }]; }, /build\.modifierSources\[0\]\.refs must be an array/);
+    for (const state of ['bent', '', 3]) bad((a) => { a.build.parts[0].state = state; }, /actors\.a\.build\.parts\[0\]\.state: unknown value/);
+    for (const toggles of ['silent', ['silent'], 1]) bad((a) => { a.build.toggles = toggles; }, /actors\.a\.build\.toggles must be an object/);
+    refused('new', { dsl: [RULES], ships: { a: { build: build({ parts: [{ name: 'X', refs: 'inv:x' }] }) } } }, /ships\.a\.build\.parts\[0\]\.refs must be an array/);
+    // a hull with no stat block has neither, and stays legal
+    const hulk = fresh({ ship: { hull: { stats: null }, parts: [] } });
+    assert.deepEqual(hulk.actors.a.pools.integrity, { cur: null, max: null });
+    for (const doc of [null, 'x', 7, []]) refused('tick', { encounter: doc, phase: 'ROUND_END' }, /encounter must be an object/);
+    refused('tick', { encounter: null }, /encounter must be an object/);
+});
+
+test('a document stays one the routes take when its rules give a pool, or a maximum below 0', () => {
+    const bare = ok('new', { dsl: ['ship "None" { on ship_build.BASE then set shields = 0 }'], ships: { a: { build: build() } } }).encounter;
+    assert.deepEqual(bare.actors.a.pools.morale, { cur: null, max: null });
+    const given = apply(bare, [], { dsl: [RULES] });                               // a pool the ship did not have starts full
+    assert.deepEqual([given.encounter.actors.a.pools.morale, given.events], [{ cur: 100, max: 100 }, []]);
+    apply(given.encounter, []);
+    const sunk = fresh({ extra: 'ship "Sunk" { on ship_build.DERIVED then set integrity += 0 - 500 }\n' });
+    assert.deepEqual(sunk.actors.a.pools.integrity, { cur: 0, max: 0 });
+    apply(sunk, ['restore integrity 5']);
 });

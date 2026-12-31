@@ -253,6 +253,10 @@ Other pipelines use qualified ids:
   5. `upkeep.TURN_START` rules.
 
   A ship's rules at one checkpoint all see it as they found it; what they raise is then applied in order.
+  A `duration` in words (`apply_status "Ablaze" duration "until extinguished"`) never counts down on a ship: the status
+  stays until `clear_status`. A number in quotes, and any `value` that is no number, is a `bad_amount` finding and the
+  status is not applied. Each ship may add 200 events at one checkpoint and the tick 5,000 in all; a tick that reaches
+  the total stops there (no later step, countdown or round) with an `event_limit` finding of `scope: "tick"`.
 - **`upkeep.TURN_START`**, **`upkeep.TURN_END`**, **`upkeep.ROUND_END`**
   (Phase 4) — per-actor ticks against the EncounterState (`/api/encounter/tick`).
   Rules read the actor's conditions and `declare damage …` / `require_test … =>

@@ -38,16 +38,14 @@ export function newShipActor(build, rulesEntry, { name, system = 'dh2', houseRul
         pools: Object.fromEntries(LOSS_POOLS.map((pool) => [pool, { cur: null, max: null }])),
         components: {}, statuses: [], counters: {}, toggles: {}, magazine: {}, squadrons: [], seats: {},
     };
-    deriveActor(actor, rulesEntry, system, circumstancesNow({ environment }, actor));
-    for (const pool of Object.values(actor.pools)) pool.cur = pool.max;
-    return actor;
+    return deriveActor(actor, rulesEntry, system, circumstancesNow({ environment }, actor));
 }
 
 /**
  * Derive the ship again from the present state of its components, its switches and its statuses. `nominal` is the ship as built, where
  * only the damage and the conditions the build itself lists count; everything else is the ship as it now stands (shipNow). A pool's maximum is the nominal one, or the current one
- * where broken parts have lowered it; the pool comes down to a lowered maximum and never goes up. A pool whose maximum
- * the rules do not give keeps what it has. A modifier source of a component that is not among the parts is a finding: its
+ * where broken parts have lowered it, and never below 0; the pool comes down to a lowered maximum and never goes up. A pool
+ * the ship did not have until now starts full; one whose maximum the rules do not give keeps what it has. A modifier source of a component that is not among the parts is a finding: its
  * modifiers count whatever happens to the ship.
  * `circumstances`: all the ship is in (circumstancesNow); left out, those its build lists.
  */
@@ -70,8 +68,8 @@ export function deriveActor(actor, rulesEntry, system = 'dh2', circumstances = n
     actor.derived = { nominal, current, modifiers, facts, findings };
     for (const [name, pool] of Object.entries(actor.pools)) {
         if (typeof nominal[name] !== 'number') continue;
-        pool.max = Math.min(nominal[name], current[name] ?? nominal[name]);
-        if (pool.cur > pool.max) pool.cur = pool.max;
+        pool.max = Math.max(0, Math.min(nominal[name], current[name] ?? nominal[name]));
+        pool.cur = Math.min(pool.cur ?? pool.max, pool.max);
     }
     return actor;
 }
@@ -84,7 +82,7 @@ export function rederive(run, actorKey, event) {
     deriveActor(actor, run.rules, run.system, circumstancesNow(run.encounter, actor));
     for (const [pool, cur] of before) {
         const after = actor.pools[pool].cur;
-        if (after !== cur) recordEvent(run, actorKey, 'pool_capped', { pool, before: cur, after }, { source: event.source, parent: event.id });
+        if (cur !== null && after !== cur) recordEvent(run, actorKey, 'pool_capped', { pool, before: cur, after }, { source: event.source, parent: event.id });
     }
 }
 

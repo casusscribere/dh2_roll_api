@@ -28,6 +28,8 @@ export const MAX_CHAIN_DEPTH = 8;
 /** A run applies no further effect once it has this many events, however widely its chains branch. In a tick each ship has
  *  as many at each checkpoint (`startBudget`). */
 export const MAX_RUN_EVENTS = 200;
+/** A tick stops once it has this many events in all, whatever budget its ships have left. */
+export const MAX_TICK_EVENTS = 5000;
 
 /**
  * One resolution: a copy of the encounter (the caller's is never changed) and what happened to it.
@@ -41,15 +43,24 @@ export const MAX_RUN_EVENTS = 200;
  * inputs = what the caller chose for this resolution ({ component: uid, seatTarget: n, … }).
  * relation = what the caller says of the way to the source of the run's effects ({ range?, arc? }): it goes over the
  * relation the encounter declares, for this run only.
+ * maxEvents = the most events of the whole run, over all its budgets (a tick: MAX_TICK_EVENTS).
  */
-export function createRun({ encounter, rules, rng = Math.random, system = 'dh2', inputs = {}, relation = null }) {
-    return { encounter: structuredClone(encounter), events: [], log: [], findings: [], undecided: [], rng, system, rules, inputs, relation, budget: { from: 0, where: {} } };
+export function createRun({ encounter, rules, rng = Math.random, system = 'dh2', inputs = {}, relation = null, maxEvents = Infinity }) {
+    return { maxEvents, encounter: structuredClone(encounter), events: [], log: [], findings: [], undecided: [], rng, system, rules, inputs, relation, budget: { from: 0, where: {} } };
 }
 
 /** Count the events of a run from here: another MAX_RUN_EVENTS may follow. `where` ({ actor, checkpoint }) goes on the finding. */
 export function startBudget(run, where = {}) { run.budget = { from: run.events.length, where }; }
-/** Are the run's events used up? If so a finding says it, once for each budget. */
+/** Has the run as many events as it may have in all? If so a finding says it, once. No budget is started after this. */
+export function runSpent(run) {
+    if (run.events.length < run.maxEvents) return false;
+    if (!run.stopped) run.findings.push({ kind: 'event_limit', limit: run.maxEvents, scope: 'tick', ...run.budget.where });
+    run.stopped = true;
+    return true;
+}
+/** Are the run's events used up, those of this budget or of the whole run? If so a finding says it, once for each budget. */
 export function budgetSpent(run) {
+    if (runSpent(run)) return true;
     if (run.events.length - run.budget.from < MAX_RUN_EVENTS) return false;
     if (!run.budget.told) run.findings.push({ kind: 'event_limit', limit: MAX_RUN_EVENTS, ...run.budget.where });
     run.budget.told = true;
@@ -57,6 +68,9 @@ export function budgetSpent(run) {
 }
 
 const isAmount = (n) => Number.isFinite(n) && n >= 0;
+/** A duration in words ("until extinguished"): the status stays until it is cleared. A number in quotes is none, because it
+ *  would look like a count of rounds and never count down. */
+export const isOpenEnded = (duration) => typeof duration === 'string' && duration.trim() !== '' && Number.isNaN(Number(duration));
 /** A table's own entry: never an inherited name such as "constructor". */
 export const own = (table, key) => (table && Object.hasOwn(table, key) ? table[key] : undefined);
 
@@ -321,8 +335,9 @@ function changeStatus(run, actorKey, effect, opts) {
     }
     const gaining = kind === 'status';
     const entry = { name, severity: effect.value ?? null, duration: effect.duration ?? null, ...(effect.location != null ? { location: effect.location } : {}) };
-    // a rule may compute these from anything; what is no number would never count down, and no route would take it back
-    const bad = (field) => !Number.isFinite(entry[field]) && !(field === 'location' && typeof entry[field] === 'string');
+    // a rule may compute these from anything; no route would take back a document that holds something else
+    const isText = { location: (x) => typeof x === 'string', duration: isOpenEnded };
+    const bad = (field) => !Number.isFinite(entry[field]) && !isText[field]?.(entry[field]);
     for (const field of ['severity', 'duration', 'location']) if ((entry[field] ?? null) !== null && bad(field)) {
         run.findings.push({ kind: 'bad_amount', actor: actorKey, status: name, field, amount: entry[field] });
         return null;

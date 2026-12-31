@@ -326,7 +326,9 @@ const POST = {
     // Phase 4: run one upkeep phase over the encounter document.
     // { encounter, phase: 'TURN_START'|'TURN_END'|'ROUND_END', actorKey?, customRules?, disabledRules? }
     '/api/encounter/tick': (body) => {
-        if (isShipEncounter(body.encounter)) return tickShipEncounter(body, encounterRules(body), rngFor(body));
+        const { encounter } = body;
+        if (encounter !== undefined && (encounter === null || typeof encounter !== 'object' || Array.isArray(encounter))) throw new Error(`encounter must be an object (received ${encounter === null ? 'null' : typeNameOf(encounter)})`);
+        if (isShipEncounter(encounter)) return tickShipEncounter(body, encounterRules(body), rngFor(body));
         const reg = registryFor(body);
         const rng = rngFor(body);
         const out = tickEncounter(body.encounter ?? emptyEncounter(), body.phase, reg, rng, body.actorKey ?? null);

@@ -14,7 +14,9 @@
  * `rules` in the signatures below = { dslKey, entry }: a compiled rule set and its key, as api-router.mjs keeps them.
  */
 import { CHECKPOINTS } from './pipeline.mjs';
-import { applyEffect, applyStatement, budgetSpent, createRun, own, recordEvent, runUpkeep, startBudget } from './kernel.mjs';
+import {
+    MAX_TICK_EVENTS, applyEffect, applyStatement, budgetSpent, createRun, isOpenEnded, own, recordEvent, runSpent, runUpkeep, startBudget,
+} from './kernel.mjs';
 import { FLAG_FIELDS, PART_FIELDS, actorRules, newShipActor, rederive } from './ship-actor.mjs';
 import { LOSS_POOLS, RELATION_ARCS, Registers } from './dsl/typed-modifiers.mjs';
 import { COMPONENT_STATES } from './dsl/vocabulary.mjs';
@@ -156,6 +158,13 @@ function checkBuild(build, what, entry) {
     for (const field of ['conditions', 'damaged']) if (!isBlank(build[field])) listAt(build[field], `${what}.${field}`).forEach((x, i) => nameAt(x, `${what}.${field}[${i}]`));
     for (const field of ['circumstances', 'situations']) if (!isBlank(build[field])) build[field] = circumstancesOf(build[field], entry, `${what}.${field}`);
     for (const field of ['parts', 'modifierSources']) if (build[field] !== undefined) listAt(build[field], `${what}.${field}`).forEach((x, i) => objectAt(x, `${what}.${field}[${i}]`));
+    for (const field of ['parts', 'modifierSources']) for (const [i, { refs }] of (build[field] ?? []).entries()) {
+        const at = `${what}.${field}[${i}].refs`;
+        if (!isBlank(refs)) listAt(refs, at).forEach((ref, j) => { if (typeof ref !== 'string') fail(`${at}[${j}] must be text (received ${show(ref)})`); });
+    }
+    // the engine reads a state whatever its case
+    (build.parts ?? []).forEach(({ state }, i) => { if (!isBlank(state)) oneOf(typeof state === 'string' ? state.toLowerCase() : state, COMPONENT_STATES, `${what}.parts[${i}].state`); });
+    if (!isBlank(build.toggles)) objectAt(build.toggles, `${what}.toggles`);
     const rating = build.crewRating ?? build.crew_rating;
     if (!isBlank(rating)) numberAt(rating, `${what}.crewRating`);
     const taken = new Set();
@@ -192,7 +201,8 @@ function readDocument(encounter, entry) {
         only(actor.pools, LOSS_POOLS, `${at}.pools`);
         for (const name of LOSS_POOLS) {
             const pool = only(actor.pools[name], ['cur', 'max'], `${at}.pools.${name}`);
-            for (const field of ['cur', 'max']) if (pool[field] !== null) numberAt(pool[field], `${at}.pools.${name}.${field}`);
+            if (pool.max !== null) numberAt(pool.max, `${at}.pools.${name}.max`);
+            if (pool.max !== null || pool.cur !== null) numberAt(pool.cur, `${at}.pools.${name}.cur`, 0);   // a hull with no stat block has neither
         }
         actor.components = mapped(actor.components, `${at}.components`, (uid, state) => {
             partAt(actor, uid, `${at}.components`);
@@ -275,11 +285,13 @@ export function newShipEncounter(body, { dslKey, entry }) {
 // ---- apply ----------------------------------------------------------------------------------------------------------
 const poolAt = (e, at) => oneOf(e.pool, LOSS_POOLS, `${at}.pool`);
 const optionalNumber = (x, what, min) => { if (!isBlank(x)) numberAt(x, what, min); };
+/** How long a status lasts: a number of rounds, or words, for one that stays until it is cleared. */
+const optionalDuration = (x, what, min) => { if (!isOpenEnded(x)) optionalNumber(x, what, min); };
 const optionalText = (x, what) => { if (!isBlank(x) && typeof x !== 'string') fail(`${what} must be text (received ${show(x)})`); };
 function statusAt(e, at, entry) {
     registeredAt(entry, 'status', e.name, `${at}.name`);
     optionalNumber(e.value, `${at}.value`);
-    optionalNumber(e.duration, `${at}.duration`, 1);
+    optionalDuration(e.duration, `${at}.duration`, 1);
     if (!isBlank(e.location) && typeof e.location !== 'number') optionalText(e.location, `${at}.location`);
 }
 function tableAt(name, at, entry, row = null) {
@@ -419,7 +431,7 @@ function statusList(given, entry, what = 'statuses') {
         const at = `${what}[${i}]`;
         const { name, severity = null, duration = null, location, decay } = only(s, ['name', 'severity', 'duration', 'location', 'decay'], at);
         statusAt({ name, location }, at, entry);
-        optionalNumber(duration, `${at}.duration`);
+        optionalDuration(duration, `${at}.duration`);
         optionalNumber(severity, `${at}.severity`);
         optionalNumber(decay, `${at}.decay`, 0);
         if (seen.has(normName(name))) fail(`${at}: "${name}" is listed twice`);
@@ -527,17 +539,20 @@ function resetCounters(run, key) {
 const TICK_FIELDS = ['encounter', 'phase', 'source', 'dsl', 'forcedRolls', 'seed'];
 /** POST /api/encounter/tick for a ship encounter: one whole round, in which every ship's turn passes -> the same fields
  *  as `apply`. The order: ROUND_END, TURN_END, the countdown (statuses, counters), the next round, ROUND_START, TURN_START.
- *  Every ship is taken through a step, in the order of the document, before the next step begins. */
+ *  Every ship is taken through a step, in the order of the document, before the next step begins. A tick with
+ *  MAX_TICK_EVENTS events stops where it is, with an `event_limit` finding: what was still to come is left out, the
+ *  countdown and the next round too. */
 export function tickShipEncounter(body, rules, rng) {
     only(body, TICK_FIELDS, 'the request');
     if (!isBlank(body.phase) && body.phase !== 'ROUND_END') fail(`phase ${show(body.phase)}: a ship encounter ticks a whole round (leave phase out, or send ROUND_END)`);
-    const run = runOver(body.encounter, rules, { rng });
+    const run = runOver(body.encounter, rules, { rng, maxEvents: MAX_TICK_EVENTS });
     const ships = Object.keys(run.encounter.actors);
     const source = sourceOf(body.source, run.encounter);
     const held = new Set(Object.values(run.encounter.actors).flatMap((actor) => actor.statuses));
-    const step = (checkpoint) => { for (const key of ships) runUpkeep(run, checkpoint, key, { source }); };
+    const step = (checkpoint) => { for (const key of ships) if (!runSpent(run)) runUpkeep(run, checkpoint, key, { source }); };
     step(CHECKPOINTS.UPKEEP_ROUND_END);
     step(CHECKPOINTS.UPKEEP_TURN_END);
+    if (run.stopped) return resultOf(run);
     for (const key of ships) { ageStatuses(run, key, held); resetCounters(run, key); }
     run.encounter.round += 1;
     step(CHECKPOINTS.UPKEEP_ROUND_START);
