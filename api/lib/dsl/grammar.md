@@ -28,7 +28,7 @@ compiler/interpreter (AST → executable Effect) is a separate module.
 ## EBNF
 
 ```ebnf
-program     = [ pragma ] { rule | roll_table | action_decl | package } ;
+program     = [ pragma ] { rule | roll_table | action_decl | keyword | register | spec_list | package } ;
 
 (* --- v2 file header: version pragma + package provenance (Stage 0) --- *)
 pragma      = "dsl" INT ;                        (* grammar version. CURRENT: 3 — pragma-less text
@@ -43,7 +43,8 @@ package     = "package" STRING "{" { "system" STRING | "source" STRING | "requir
 (* --- rule: compiles to one Effect per branch --- *)
 rule        = kind STRING [ "tier" INT ] "{" { clause } "}" ;
 kind        = "quality" | "talent" | "trait" | "circumstance" | "condition"
-            | "configuration" | "mechanic" | "miscellaneous" ;
+            | "configuration" | "mechanic" | "miscellaneous"
+            | "ship" | "component" | "hull" ;      (* voidships: labels only *)
             (* The kind is the player-facing CATEGORY label; gate behaviour with
                the matching has_*()/configuration() function. The v1 aliases
                (status/generic/rule) were REMOVED in dsl 3 — the migrator
@@ -118,6 +119,40 @@ action_list = action { ";" action } ;
                runs it at load. When several files of one rule set declare the same
                action, the later one wins. *)
 
+(* --- keyword: one parameterised definition that expands to rules bound to its ref --- *)
+keyword     = "keyword" STRING [ "(" param { "," param } ")" ] [ "for" ( "hull" | "component" | "ship" ) ]
+              "{" { kw_item } "}" ;
+param       = IDENT [ "=" int ] ;                  (* no default: the carrier must give a value *)
+int         = [ "+" | "-" ] INT ;
+kw_item     = "meta" "{" … "}"                     (* as in a rule; at most one in a keyword *)
+            | [ "when" predicate "then" ] statement { ";" statement }
+            | "on" IDENT "." IDENT [ "priority" INT ] [ "when" predicate ] "then" action_list
+                                                   (* an event rule: ship_change.* or upkeep.* *)
+            | example ;
+statement   = modify | note
+            | "require" predicate "else" STRING { "kind" STRING | "field" expr }
+            | <finding | builtin | counts_as | component_modifier | action | action_modifier, as after "declare"> ;
+example     = "example" STRING [ "(" int { "," int } ")" ] "{" { ( given | expect ) [ ";" ] } "}" ;
+            (* the numbers are the values of the keyword's parameters, in order *)
+given       = "given" ( ( "category" | "hull_class" | "faction" | "location" | "craftsmanship" | "type" ) STRING
+            | "variable" int | "house_rules" | "in" STRING | "toggle" STRING ( "on" | "off" )
+            | "part" STRING { "count" int | "at" STRING }
+            | "pool" STRING int | "status" STRING | "crew_rating" int | "dice" STRING int
+            | "apply" ( effect | <apply_status> | <clear_status> | <roll_on> | <require_test> ) | "tick" ) ;
+expect      = "expect" ( "stat" "(" STRING ")" int
+            | "modify" target ( int | [ "+" | "-" ] DICE [ ( "+" | "-" ) INT ] ) [ "for" receiver ]
+            | "finding" [ STRING ] | "no" "finding" | "builtin" STRING [ "count" int ]
+            | "event" ( "lose" | "restore" ) [ pool ] int | "pool" STRING int
+            | "status" STRING | "no" "status" STRING | "fired" | "not" "fired" ) ;
+
+(* --- names other rules may use, and the options of a specialisation --- *)
+register    = "register" reg_kind "{" { STRING [ "as" STRING ] [ "default" ( "on" | "off" ) ]
+              [ "reset" ( "round" | "never" ) ] [ "," | ";" ] } "}" ;
+reg_kind    = "skill" | "ship_action" | "objective" | "circumstance" | "toggle" | "table" | "weapon_type"
+            | "loss_cause" | "role" | "counter" | "status" ;      (* `reset`: counters only *)
+spec_list   = "spec_list" STRING [ "open" ] "{" { STRING [ "," ] } "}" ;
+            (* `open`: a player may also write one in. Lists of one name in several files are joined *)
+
 (* --- activation predicate: boolean over whitelisted facts --- *)
 predicate   = orExpr ;
 orExpr      = andExpr { "or" andExpr } ;
@@ -170,7 +205,20 @@ action      = "add" "modifier" STRING "=" expr
                   [ "on_pass" action_list ]         (* what a PASSED test does; see below *)
             | "apply_status" STRING { "value" expr | "duration" expr | "location" expr } [ "," STRING ]
             | "clear_status" STRING                 (* the actor loses the named condition (upkeep.*) *)
+            | modify | note                         (* ship_build.MODIFIERS only; never with other actions
+                                                       in one branch *)
             | effect | intercept ;
+
+(* --- a typed modifier of a ship --- *)
+modify      = "modify" target ( [ "+" | "-" ] ( expr | DICE [ ( "+" | "-" ) INT ] ) | "=" expr )
+              { "for" receiver | "per" "degree" | "min" expr | "arc" STRING | "group" STRING | "label" STRING
+              | "text" STRING } ;
+note        = "note" STRING { "group" STRING | "label" STRING } ;
+target      = ( "stat" | "action" | "achievement" | "table" ) "(" STRING ")"
+            | ( "test" | "attack" | "loss" ) "(" STRING [ "," STRING ] ")"
+            | "incoming" "(" target ")" ;          (* not nested *)
+receiver    = "ship" | "crew" | "squadrons" | "role" "(" STRING ")" | ( "allies" | "enemies" ) "(" INT ")"
+            | ( "ships" | "other_ships" ) [ "(" INT ")" ] ;
 
 (* --- a ship in play --- *)
 effect      = "lose" pool expr [ "cause" STRING ]
@@ -188,7 +236,8 @@ intercept   = "cancel" "change"
             | "replace" "change" "with" ( effect | <apply_status> | <clear_status> | <roll_on> | <require_test> ) ;
             (* An effect raises one record, which the ship kernel applies; the attack,
                test and power flows do not read it. A wrong pool, state, flag or
-               selector is a load-time error. An intercept acts on the change in hand:
+               selector is a load-time error, and so is an effect of this list in a rule at a
+               checkpoint no ship in play meets (any but ship_change.* and upkeep.*). An intercept acts on the change in hand:
                it is legal only in a rule `on ship_change.BEFORE`, in the rule's own
                `then` list (not in an on_pass list), and a load-time error elsewhere. *)
 
@@ -297,9 +346,12 @@ Other pipelines use qualified ids:
   `loss("morale"[, "cause"])`, `table("id")`, `incoming(<target>)` — checked at compile time against fixed lists and
   the top-level `register <kind> { "id" [as "Label"] [default on|off] }` declarations (kinds: skill, ship_action,
   objective, circumstance, toggle, table, weapon_type, loss_cause, role, and for ships in play counter and status; a
-  counter may add `reset round | never`, default never). `/api/ship` and `/api/rules/validate` refuse a counter name
-  (`set counter`, `counter()`) that is not declared, and, once any status is declared, a status name that is not
-  (`apply_status`, `clear_status`, a table row's `=> "Status"`). The name in a typed modifier's `status("…")` condition is
+  counter may add `reset round | never`, default never). `/api/ship`, `/api/encounter/*` and `/api/rules/validate` refuse a
+  counter name (`set counter`, `counter()`) that is not declared. Other names are checked once the rule set declares any of
+  their kind: a status (`apply_status`, `clear_status`, a table row's `=> "Status"`, `has_condition()`, which also knows
+  "Crippled" and "Fire Aboard"), the `cause` of a `lose` (`register loss_cause`), the skill of a `require_test` or of an action's
+  `test` (`register skill`), and the table of a `roll_on` (the set's `roll_table`s). What `change.to` or `change.cause` is
+  compared with is not checked. The name in a typed modifier's `status("…")` condition is
   always checked, also when no status is declared. Receivers: `for crew | role("id") |
   squadrons | allies(n) | enemies(n) | ships[(n)] | other_ships[(n)]` (default: the ship; `ships` = every ship, this one
   too, `other_ships` = every other ship; no range = the whole system). `undamaged("bridge")` is a play condition too: read from the ship's state, no switch. In a branch holding only `modify` / `note "…"`, the play
@@ -314,6 +366,10 @@ Other pipelines use qualified ids:
   | `counter("hits") >= 2` (any comparison, the counter on the left) | `{ counter: "hits", op: ">=", n: 2 }` | the counter compares so (`register counter`; 0 when unset) |
   | `arc("prow")` (prow, port, starboard, aft) | `{ arc: "prow" }` | the other ship is in that arc of this one |
   | `within(5)` | `{ within: 5 }` | the other ship is 5 void units away or less |
+
+  `status()`, `arc()` and `within()` belong to the condition of a `modify`, which is stored and asked later. An event rule
+  (`ship_change.*`, `upkeep.*`) asks at once, with `has_condition("…")`, `relation.arc` and `relation.range`; there the three
+  are an "Unknown function" error that says so.
 
   When the state of play does not hold the answer (no relation to another ship, say), the condition is neither true nor
   false and the entry is reported as undecided: never counted, and never taken as met. Each list item carries `typed: { target, for, when?, dice?, per? }`,
@@ -344,7 +400,7 @@ Other pipelines use qualified ids:
   | `given crew_rating 40` | the rating of the crew's seat, which a `require_test` is made on as it is; otherwise the ship's Crew Rating, which is 0 before modifiers |
   | `given apply lose morale 3` | an effect: `lose`, `restore`, `component`, `set counter`, `apply_status`, `clear_status`, `roll_on` or `require_test`. Several are applied in order |
   | `given tick` | one round passes, as `/api/encounter/tick` has it: ROUND_END, TURN_END, the countdown of statuses and counters, ROUND_START, TURN_START. It stands in the written order with `given apply` |
-  | `given dice "apply" 4` | the face of the next die with that label; given again, of the one after it, whatever step rolls it. Dice in a `given apply` are labelled `apply` |
+  | `given dice "apply" 4` | the face of the next die with that label; given again, of the one after it, whatever step rolls it. Dice in a `given apply` are labelled `apply`; for the others see *Labels of dice* |
   | `expect event lose [morale] 2` | an event (`lose` or `restore`) of that amount, after modifiers and rules; several must come in that order |
   | `expect pool "morale" 72` | what the pool holds at the end |
   | `expect status "Shaken"`, `expect no status "Shaken"` | at the end |
@@ -355,7 +411,7 @@ Other pipelines use qualified ids:
   A parameter of the keyword cannot be used in `given apply`; write the number. `stat`, `modify`, `builtin` and
   `no finding` still look at the ship as built, `finding` at both. An example fails when a forced die is left over, a
   modifier of the keyword that an effect asks about waits on `within()` or `arc()` (the ship is alone, and no clause gives
-  a distance or an arc: use a scenario), the kernel reports a finding the example does not expect, the example gives no
+  a distance or an arc: use a scenario), the kernel reports a finding the example does not expect (what the ship as built is found to lack is for `finding` and `no finding` alone), the example gives no
   value for a parameter the keyword needs, or an expectation cannot be checked (an unknown pool or status, `fired` on a
   keyword with no event rule that could run, `no status` when no status is registered). The effects of `given apply` are
   checked when the rules are loaded, as a rule's are: a misspelt pool or an undeclared counter is an error there.
@@ -388,7 +444,7 @@ Other pipelines use qualified ids:
   `set change = n`, `replace change with …`); an AFTER rule raises further effects. Within one `then` list, `set change`
   acts before every `reduce change`, whatever order they are written in; to reduce first, use two rules with priorities.
   Scope `change`: `change.kind`, `change.pool`, `change.amount`, `change.cause`, `change.to` (the component's new
-  state, or the name of the status or counter: `change.kind == "counter" and change.to == "hits"`), `change.flag`, `change.gained` (true when the flag is raised, false when
+  state, the flag it gains, as in `change.to == "depressurised"`, or the name of the status or counter: `change.kind == "counter" and change.to == "hits"`), `change.flag`, `change.gained` (true when the flag is raised, false when
   it is cleared and for any other change), and `change.is("lose" | "restore" | "component" | "status" | <pool>)`.
   Scope `component`, in a rule bound to a component (`meta { ref "…" }`): that component; the rule runs once for each
   component of the ship that carries the ref and works (`meta { always }`: works or not). A ref that only a source of the
@@ -403,6 +459,18 @@ Other pipelines use qualified ids:
   the rolled row's statuses and `then` list; `require_test` rolls against the crew (or the seat chosen), then applies its
   follow-up or its `on_pass` list. Those lists read the `change` and `component` scopes of the rule that led to them.
   `=> damage` and `avoids_hit` have no meaning for a ship: they are reported, not applied.
+  A rule at `ship_change.*` or `upkeep.ROUND_START`, and any event rule of a keyword, may hold only the effects (`lose`,
+  `restore`, `component …`, `set counter`, `apply_status`, `clear_status`, `roll_on`, `require_test`), `emit`, `declare finding`,
+  `suppress` and, at BEFORE, the intercepts: any other verb is a load-time error (`declare damage 3`: write
+  `lose integrity 3`). The other `upkeep.*` checkpoints and `roll_table` rows are a character's too, so there such a verb loads,
+  and a ship that meets it reports an `unsupported_action` finding and does nothing.
+  **Findings** of `/api/encounter/apply` and `tick`, and of a scenario's steps, also hold what the derivation of each ship found
+  as it now stands, marked `from: "derived"` with the ship's key as `actor`: a keyword parameter nobody gave
+  (`keyword_parameter`), a failed check, or a part whose `modify` rules do not count because no entry of `modifierSources`
+  carries its ref (`modifier_source_missing`).
+  **Work:** one request may consider 1,000,000 rules, typed modifiers, log entries, findings and raised effects together
+  (`MAX_RUN_WORK`), and so may all the steps of a scenario. Then it stops, with a `work_limit` finding; a change whose BEFORE
+  rules were cut short is not applied, and its event is marked `stopped`.
   Functions on the ship itself: `pool("morale")`, `below("morale", 70)` (70 or less), `counter("name")`, and
   `crossed_below("morale", 70)` / `crossed_above("morale", 70)`, true only when this change moved the pool across 70.
 
@@ -410,6 +478,50 @@ Other pipelines use qualified ids:
 ship "Thin Walls" { on ship_change.AFTER when change.is("lose") and change.is("integrity") then lose population 1 cause "breach" }
 ship "Stout Hearts" { on ship_change.BEFORE when change.is("morale") and change.cause == "fire" then reduce change by 1 min 1 }
 keyword "Padded" (n) { modify stat("armour") +1  on ship_change.BEFORE when change.is("integrity") then reduce change by n min 1 }
+```
+
+**Labels of dice.** A forced die (`given dice "<label>" n`, a scenario's `dice`, `forcedRolls`) is named by its label:
+
+| the die | its label |
+|---|---|
+| in an effect sent as text, or in `given apply` | `apply` |
+| in an action of a rule | the rule's name: `Embers`; in a keyword, `Fire Drill (keyword event 1)` |
+| `chance(n)` | `chance` |
+| a `require_test` | `test:<skill>`: `test:Command` |
+| in the `on_pass` list of a test | `on_pass:<skill>` |
+| a `roll_on` | the table's name |
+| in the `then` list of a table's row | `table:<table's name>` |
+| `component random` | `component:random` |
+| the die a `modify` carries | `modifier:<what is modified>`: `modifier:morale`, `modifier:Command` |
+
+**A keyword from end to end**: a modifier, two event rules, a parameter, and its own tests. It runs as it stands
+(`runKeywordExamples([text])`; a test of the engine does so).
+
+```
+// worked keyword
+register status { "Shaken" }
+register loss_cause { "fire" }
+ship "Full Pools" { on ship_build.BASE then set morale = 100; set population = 100 }
+
+keyword "Fire Drill" (n = 1) {
+  meta { ref "invented:fire-drill" }
+  modify loss("morale", "fire") -2 min 1
+  on ship_change.BEFORE when change.is("component") and change.to == "on_fire" and chance(50) then cancel change
+  on ship_change.AFTER when crossed_below("morale", 50) then apply_status "Shaken" duration 2; lose population n
+
+  example "fire frightens the crew less" {
+    given apply lose morale 5 cause "fire"
+    expect event lose morale 3  expect pool "morale" 97  expect not fired
+  }
+  example "the drill puts the fire out" {
+    given dice "chance" 50  given apply component named("Fire Drill") gains on_fire
+    expect fired
+  }
+  example "nerves break" (3) {
+    given pool "morale" 52  given apply lose morale 4
+    expect status "Shaken"  expect pool "population" 97
+  }
+}
 ```
 
 Planned per ROADMAP.md: `ship_attack.*`.

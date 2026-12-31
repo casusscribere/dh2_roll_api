@@ -262,10 +262,13 @@ answer any of them, so its state has one way in: an **effect** (`lose`, `restore
 4. rules at `ship_change.AFTER` may raise further effects, which go through the same steps as its children.
 
 - **Loops end.** A rule does not run again within a chain it is already part of, a chain holds at most 8 changes, and a
-  run at most 200 events (a tick: 200 for each ship at each step, 5,000 in all). A cut is a finding (`chain_stopped`,
-  `event_limit`), except where a rule meets only the change it made itself.
+  run at most 200 events (a tick: 200 for each ship at each step, 5,000 in all). Rules that change nothing also cost: a
+  request, or all the steps of a scenario together, does at most 1,000,000 units of work (`MAX_RUN_WORK`: rules
+  considered, modifiers looked at, log entries, findings). A cut is a finding (`chain_stopped`, `event_limit`,
+  `work_limit`), except where a rule meets only the change it made itself.
 - **Nothing is guessed.** A modifier whose condition the state of play cannot answer (a distance nobody gave) is listed
-  as `undecided` and not counted. An effect that cannot be carried out is a finding.
+  as `undecided` and not counted. An effect that cannot be carried out is a finding, and so is a verb that means nothing
+  for a ship (`unsupported_action`; a load error where only ships are met).
 - **Rules are bound to parts.** A rule with a ref runs for each working part that carries it (`meta { always }`: working
   or not), and the modifiers of a part that does not work (damaged, destroyed, unpowered, disabled) do not count; what
   belongs to the ship itself always does.

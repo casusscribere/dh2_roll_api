@@ -3,6 +3,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { compile, compileRegisters } from '../lib/dsl/compiler.mjs';
 import { Registry } from '../lib/pipeline.mjs';
 import { shipModifiers, buildShip, isSituational, selectModifiers, evalCondition } from '../lib/ship-build.mjs';
@@ -610,4 +611,21 @@ test('an example in play fails when a modifier of the keyword was left undecided
     // what the rest of the condition settles, and a loss the modifier does not touch, are decided
     assert.deepEqual(one('when within(5) and status("Crippled") then modify loss("morale") -1', unmoved), []);
     assert.deepEqual(one('when within(5) then modify loss("morale") -1', 'given apply lose integrity 3  expect event lose integrity 3'), []);
+});
+
+test('both halves of a keyword example run under one rule system', () => {
+    const rule = 'keyword "Plated" { when system == "rt2" then modify stat("armour") +3  example "e" { expect stat("armour") 3 } }';
+    assert.deepEqual(runKeywordExamples([rule], { system: 'rt2' })[0].failures, []);
+    assert.deepEqual(runKeywordExamples([rule])[0].failures, []);                // left out: rt2, that of a new encounter
+    assert.deepEqual(runKeywordExamples([rule], { system: 'rt1' })[0].failures, ['stat("armour"): expected 3, got 0']);
+});
+
+test('the worked keyword of grammar.md loads, and its examples pass', () => {
+    const grammar = readFileSync(new URL('../lib/dsl/grammar.md', import.meta.url), 'utf8');
+    const [, text] = grammar.match(/```\n(\/\/ worked keyword\n[\s\S]*?)```/);
+    const out = runKeywordExamples([text]);
+    assert.deepEqual(out.map((r) => [r.keyword, r.example, r.failures]),
+        [['Fire Drill', 'fire frightens the crew less', []], ['Fire Drill', 'the drill puts the fire out', []], ['Fire Drill', 'nerves break', []]]);
+    assert.ok(out.every((r) => r.ok));
+    assert.equal(dispatch('POST', '/api/rules/validate', { rules: text, system: 'rt2' }).status, 200);
 });
