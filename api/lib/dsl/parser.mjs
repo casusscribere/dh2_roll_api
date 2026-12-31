@@ -54,6 +54,9 @@ const NAMED_SELECTORS = { named: 'name', of_type: 'type' };
 const EFFECT_ACTIONS = ['lose', 'restore', 'component', 'set_counter', 'apply_status', 'clear_status', 'roll_on', 'require_test'];
 const COMPARE_OPS = new Set(['==', '!=', '>=', '<=', '>', '<']);
 
+/** A token as text that reads as that token again. */
+const written = (t) => (t.type === 'string' ? `"${t.value.replace(/[\\"]/g, '\\$&')}"` : t.type === 'dice' ? `${t.count}d${t.sides}` : String(t.value));
+
 class Parser {
     constructor(tokens) { this.toks = tokens; this.pos = 0; }
 
@@ -293,7 +296,9 @@ class Parser {
     // come out (run by runKeywordExamples, lib/keyword-examples.mjs; never part of a ship build).
     //   given category "GC" | hull_class "cruiser" | faction "Ork" | location "dorsal" | craftsmanship "Good" | variable 2
     //         | house_rules | in "circumstance" | toggle "id" on|off | part "<record id>" [count n] [at "prow"]
+    //         | pool "morale" 75 | status "Crippled" | apply <effect> | dice "label" n          (in play: run through the kernel)
     //   expect stat("armour") ±n | modify <target> ±n | ±NdM [for …] | finding ["kind"] | no finding | builtin "<record id>" [count n]
+    //         | event lose|restore [<pool>] n | pool "morale" 72 | status "Shaken" | no status "Shaken" | fired | not fired
     parseExample(params) {
         const kw = this.expectKw('example');
         const label = this.expectString('a quoted example name');
@@ -311,7 +316,8 @@ class Parser {
         }
         if (args.length > params.length) throw this.err(`Example "${label}" gives ${args.length} values; the keyword takes ${params.length}`, kw);
         this.expectPunct('{');
-        const given = { ship: {}, part: {}, parts: [], circumstances: [], toggles: {} }, expect = [];
+        const given = { ship: {}, part: {}, parts: [], circumstances: [], toggles: {}, pools: [], statuses: [], apply: [], dice: [] }, expect = [];
+        const nextClause = () => this.isKw('given') || this.isKw('expect');
         const STRINGS = { category: 'ship', hull_class: 'ship', faction: 'ship', location: 'part', craftsmanship: 'part', type: 'part' };
         while (!this.isPunct('}')) {
             if (this.atEof()) throw this.err("Unterminated example (expected '}')");
@@ -333,10 +339,33 @@ class Parser {
                         else break;
                     }
                     given.parts.push(o);
-                } else throw this.err(`Unknown given '${t.value}' (category, hull_class, faction, location, craftsmanship, type, variable, house_rules, in, toggle, part)`, t);
+                } else if (t.value === 'pool') { const pool = this.expectString('a quoted pool'); given.pools.push([pool, number()]); }
+                else if (t.value === 'status') given.statuses.push(this.expectString('a quoted status'));
+                else if (t.value === 'dice') { const die = this.expectString('the label of a die'); given.dice.push([die, number()]); }
+                else if (t.value === 'apply') {
+                    // the effect goes to the kernel as text, as a caller sends it, so a parameter of the keyword means nothing in it
+                    const from = this.pos, outer = this.params;
+                    this.params = null;
+                    const action = this.parseEffect(nextClause);
+                    this.params = outer;
+                    given.apply.push({ text: this.toks.slice(from, this.pos).map(written).join(' '), action });
+                } else throw this.err(`Unknown given '${t.value}' (category, hull_class, faction, location, craftsmanship, type, variable, house_rules, in, toggle, part, pool, status, apply, dice)`, t);
             } else if (this.isKw('expect')) {
                 this.next();
-                if (this.isKw('no')) { this.next(); this.expectKw('finding'); expect.push({ what: 'no_finding' }); }
+                if (this.isKw('no')) {
+                    this.next();
+                    if (this.isKw('finding')) { this.next(); expect.push({ what: 'no_finding' }); }
+                    else if (this.isKw('status')) { this.next(); expect.push({ what: 'no_status', name: this.expectString('a quoted status') }); }
+                    else throw this.err("Expected 'finding' or 'status' after 'expect no'");
+                } else if (this.isKw('event')) {
+                    this.next();
+                    const kind = this.parseWord(['lose', 'restore'], 'event kind');
+                    const pool = this.peek().type === 'ident' ? this.parsePool() : null;
+                    expect.push({ what: 'event', kind, pool, amount: number() });
+                } else if (this.isKw('pool')) { this.next(); const pool = this.expectString('a quoted pool'); expect.push({ what: 'pool', pool, value: number() }); }
+                else if (this.isKw('status')) { this.next(); expect.push({ what: 'status', name: this.expectString('a quoted status') }); }
+                else if (this.isKw('fired')) { this.next(); expect.push({ what: 'fired' }); }
+                else if (this.isKw('not')) { this.next(); this.expectKw('fired'); expect.push({ what: 'not_fired' }); }
                 else if (this.isKw('finding')) { this.next(); expect.push({ what: 'finding', kind: this.peek().type === 'string' ? this.next().value : null }); }
                 else if (this.isKw('builtin')) { this.next(); const e = { what: 'builtin', ref: this.expectString('a record id'), count: null }; if (this.isKw('count')) { this.next(); e.count = number(); } expect.push(e); }
                 else if (this.isKw('modify')) {
@@ -357,7 +386,7 @@ class Parser {
                     const target = this.parseTypedTarget();
                     if (target.kind !== 'stat') throw this.err('Expected stat("…")');
                     expect.push({ what: 'stat', stat: target.args[0], value: number() });
-                } else throw this.err("Expected stat(…), modify …, finding, no finding or builtin after expect");
+                } else throw this.err("Expected stat(…), modify …, finding, no finding, builtin, event, pool, status, no status, fired or not fired after expect");
             } else throw this.err("Expected 'given' or 'expect' in an example");
             if (this.isPunct(';')) this.next();
         }
@@ -983,6 +1012,21 @@ class Parser {
         }
     }
 
+    /** One effect statement outside a rule. Its `on_pass` list may hold effects and `emit` only: nothing else has a meaning there. */
+    parseEffect(atEnd) {
+        const at = this.peek();
+        const action = this.parseAction(atEnd);
+        if (!EFFECT_ACTIONS.includes(action.action)) throw this.err('Expected an effect (lose, restore, component, set counter, apply_status, clear_status, roll_on or require_test)', at);
+        const check = (actions) => {
+            for (const a of actions) {
+                if (a.action !== 'emit' && !EFFECT_ACTIONS.includes(a.action)) throw this.err(`An effect's on_pass list may hold only effects and 'emit', not '${a.action}'`, at);
+                check(a.onPass ?? []);
+            }
+        };
+        check(action.onPass ?? []);
+        return action;
+    }
+
     /** One word from a fixed list, or an error that shows the list. */
     parseWord(list, what) {
         const t = this.peek();
@@ -1241,9 +1285,9 @@ class Parser {
     }
 }
 
-/** Tokenize + parse DSL source into a Program AST. Throws DslError on failure. */
+/** Tokenize + parse DSL source into a Program AST, which keeps the source as `text`. Throws DslError on failure. */
 export function parse(src) {
-    return new Parser(tokenize(src)).parseProgram();
+    return { ...new Parser(tokenize(src)).parseProgram(), text: String(src) };
 }
 
 /** Parse a single rule (convenience for tests / one-off snippets). */
@@ -1255,20 +1299,11 @@ export function parseRule(src) {
     return program.rules[0];
 }
 
-/** Parse one effect statement on its own (`lose morale 3 cause "fire"`) into its action. Its `on_pass` list may hold effects
- *  and `emit` only: nothing else has a meaning outside a rule. */
+/** Parse one effect statement on its own (`lose morale 3 cause "fire"`) into its action. */
 export function parseEffect(src) {
     const p = new Parser(tokenize(src));
-    const at = p.peek();
-    const action = p.parseAction(() => p.atEof());
-    if (!EFFECT_ACTIONS.includes(action.action)) throw p.err('Expected an effect (lose, restore, component, set counter, apply_status, clear_status, roll_on or require_test)', at);
+    const action = p.parseEffect(() => p.atEof());
     if (!p.atEof()) throw p.err('Expected one effect and nothing after it');
-    (function check(actions) {
-        for (const a of actions) {
-            if (a.action !== 'emit' && !EFFECT_ACTIONS.includes(a.action)) throw p.err(`An effect's on_pass list may hold only effects and 'emit', not '${a.action}'`, at);
-            check(a.onPass ?? []);
-        }
-    })(action.onPass ?? []);
     return action;
 }
 

@@ -242,8 +242,13 @@ export function effectsForPhase(effects, phase, { untagged = false } = {}) {
 export function compile(src, { registers = null } = {}) {
     const program = typeof src === 'string' ? parse(src) : src;
     const regs = (registers ?? new Registers()).add(program);      // the file's own `register` blocks always count
+    for (const { effects, where } of exampleEffects(program)) checkLooseBranches([{ actions: effects }], where);
     return program.rules.flatMap((r) => compileRule(r, program.package ?? null, regs));
 }
+
+/** What the examples of a Program's keywords apply (`given apply …`) -> [{ effects: [action], where: { label, line, col } }], one for each effect. */
+const exampleEffects = (program) => (program.keywords ?? []).flatMap((k) => k.examples.flatMap((ex) => (ex.given.apply ?? []).map(({ action }) =>
+    ({ effects: [action], where: { label: `example "${ex.label}" of keyword "${k.name}"`, line: ex.line, col: ex.col } }))));
 
 /** The registers several rule files declare together (typed modifiers are checked against all of them):
  *  parse each text once, then `compile(program, { registers })`. -> { programs, registers } */
@@ -259,7 +264,7 @@ const REGISTERED_CALLS = { counter: 'counter', status: 'status' };
 const REGISTERED_VERBS = { set_counter: 'counter', apply_status: 'status', clear_status: 'status' };
 
 /**
- * Check the counter and status names a parsed Program uses, in its rules, tables and actions, against the registers of
+ * Check the counter and status names a parsed Program uses, in its rules, tables, actions and keyword examples, against the registers of
  * its whole rule set (compileRegisters). A counter must be declared. Statuses are checked only when the set declares any:
  * DH2 Conditions are not registered. For the consumers that load a whole rule set; `compile` alone does not ask.
  */
@@ -292,6 +297,7 @@ export function checkPlayNames(program, registers) {
     for (const a of program.actions ?? []) {
         visit([{ when: a.test?.modifier }, ...Object.values(a.outcomes ?? {}).map((actions) => ({ actions: actions ?? [] }))], at(`action "${a.name}"`, a));
     }
+    for (const { effects, where } of exampleEffects(program)) visit([{ actions: effects }], at(where.label, where));
 }
 
 /** File-level info: the `dsl` version pragma and `package` header (or defaults).

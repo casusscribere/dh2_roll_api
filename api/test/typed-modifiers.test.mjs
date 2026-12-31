@@ -403,3 +403,149 @@ test('in a keyword block a condition on play keeps the change out of the stat li
     assert.equal(out.current.speed, 5);
     assert.deepEqual(flat(out).map((p) => p.typed.when), [{ status: 'Crippled' }, { counter: 'hits', op: '>=', n: 2 }]);
 });
+
+// --- examples in play: given pool | status | apply | dice, expect event | pool | status | no status | fired | not fired ---
+const IN_PLAY = `register status { "Shaken", "Crippled" }
+register counter { "hits" }
+`;
+/** Run the examples written in one keyword block -> { label: failures } (an example is ok when it has none). */
+const played = (keyword, more = '', options) => Object.fromEntries(runKeywordExamples([`${IN_PLAY}${more}`, keyword], options)
+    .filter((x) => x.example !== null).map((x) => { assert.equal(x.ok, x.failures.length === 0); return [x.example, x.failures]; }));
+const STEADY = (examples, head = 'keyword "Steady"') => `${head} { modify loss("morale") -1 min 1  ${examples} }`;
+
+test('an example in play runs its effects through the kernel and checks what came of them', () => {
+    assert.deepEqual(played(STEADY(`
+        example "right" { given apply lose morale 3  expect event lose morale 2  expect pool "morale" 98 }
+        example "wrong" { given apply lose morale 3  expect event lose morale 3  expect pool "morale" 97 }
+        example "no such event" { given apply lose morale 3  expect event restore morale 3 }
+        example "in order" { given apply lose morale 3  given apply lose morale 5; expect event lose morale 4 expect event lose 2 }
+        example "one event answers one expectation" { given apply lose morale 3 expect event lose morale 2 expect event lose morale 2 }`)), {
+        right: [],
+        wrong: ['event lose morale: expected 3, got 2', 'pool "morale": expected 97, got 98'],
+        'no such event': ['event restore morale: expected 3, got none'],
+        'in order': ['event lose: expected 2 after e2, got 2, 4'],
+        'one event answers one expectation': ['event lose morale: expected 2 after e1, got 2'],
+    });
+});
+
+test('an example in play may start with a pool lowered and a status, and force its dice', () => {
+    assert.deepEqual(played(`keyword "Grim" {
+        when status("Crippled") then modify loss("morale") -2
+        on ship_change.AFTER when change.is("morale") and change.kind == "lose" and pool("morale") <= 70 then apply_status "Shaken"
+        example "above" { given apply lose morale 3  expect pool "morale" 97  expect no status "Shaken"  expect not fired }
+        example "down to it" { given pool "morale" 75  given apply lose morale 1d10  given dice "apply" 5  expect pool "morale" 70  expect status "Shaken"  expect fired }
+        example "crippled" { given pool "morale" 72  given status "Crippled"  given apply lose morale 3  expect pool "morale" 71  expect status "Crippled"  expect not fired }
+        example "all wrong" { given apply lose morale 30  expect no status "Shaken"  expect status "Crippled"  expect not fired }
+        example "did not fire" { given apply lose morale 3  expect fired }
+        example "two dice" { given apply lose morale 2d10  given dice "apply" 3  given dice "apply" 4  expect event lose morale 7 }
+    }`), {
+        above: [], 'down to it': [], crippled: [], 'two dice': [],
+        'all wrong': ['no status "Shaken": the ship has it', 'status "Crippled": the ship does not have it (it has: Shaken)', 'not fired: Grim (keyword event 1) fired'],
+        'did not fire': ['fired: no event rule of the keyword ran'],
+    });
+});
+
+test('the pools of an example in play: what the rules give, else 100, and the hull has an integrity of 100', () => {
+    const BASE = 'ship "Baseline" { on ship_build.BASE then set morale = 60 }';
+    assert.deepEqual(played(STEADY(`example "e" { given apply restore morale 5  given apply lose integrity 4 given apply lose population 2
+        expect pool "morale" 60  expect pool "integrity" 96  expect pool "population" 98 expect stat("integrity") 0 }`), BASE), { e: [] });
+});
+
+test('the ship of an example in play carries the keyword on one part, with its parameter', () => {
+    const src = `keyword "Padded" (n) { on ship_change.BEFORE when change.is("morale") then reduce change by n
+        example "two" (2) { given apply lose morale 5  expect event lose morale 3  expect fired }
+        example "broken" (2) { given apply component named("Padded") becomes damaged; given apply lose morale 5  expect event lose morale 5  expect not fired }
+        example "none given" { given apply lose morale 5  expect event lose morale 5  expect not fired } }`;
+    assert.deepEqual(played(src), { two: [], broken: [], 'none given': ['the example ship does not carry "Padded": the example gives no value for n'] });
+    assert.deepEqual(played(STEADY('example "broken" { given apply component named("Steady") becomes damaged  given apply lose morale 5  expect event lose morale 5 }')), { broken: [] });
+    assert.deepEqual(played(STEADY('example "hull" { given apply lose morale 5  expect event lose morale 4 }', 'keyword "Steady" for hull')), { hull: [] });
+});
+
+test('an example in play that cannot be checked is reported as failed, with the reason', () => {
+    const one = (body, keyword = STEADY) => { const [failures] = Object.values(played(keyword(`example "e" { ${body} }`))); return failures; };
+    assert.deepEqual(one('given apply lose morale 3  given dice "aply" 3  expect pool "morale" 98'), ['unused forced die: aply (rolled: none)']);
+    assert.deepEqual(one('given apply lose morale 1d5  given dice "apply" 3 given dice "apply" 4  expect pool "morale" 98'), ['unused forced die: apply (rolled: apply)']);
+    assert.deepEqual(one('given dice "apply" 3  expect pool "morale" 100'), ['unused forced die: apply (rolled: none)']);
+    assert.match(one('given apply lose morale 1d5  given dice "apply" 0  expect pool "morale" 98').join(), /^scenario.*apply.*1 or more/);
+    assert.deepEqual(one('given apply lose morale 3  expect pool "moral" 98'), ['pool "moral": no such pool (one of: morale, population, integrity)']);
+    assert.match(one('given pool "moral" 9  given apply lose morale 3  expect pool "morale" 98').join(), /^refused: pools has an unknown field 'moral'/);
+    assert.match(one('given pool "integrity" 101  expect pool "integrity" 101').join(), /^refused: pools.integrity: 101 is above/);
+    assert.deepEqual(one('given apply lose morale 3  expect no status "Shakn"'), ['no status "Shakn": not a registered status (known: Shaken, Crippled)']);
+    assert.deepEqual(one('given apply lose morale 3  expect status "Shakn"'), ['status "Shakn": not a registered status (known: Shaken, Crippled)']);
+    assert.match(one('given status "Shakn"  expect pool "morale" 100').join(), /^refused: statuses\[0\]\.name: "Shakn" is not a registered status/);
+    assert.match(one('given apply roll_on "Nowhere"  expect not fired').join(), /^refused: .*unknown table "Nowhere"/);
+    for (const what of ['fired', 'not fired']) {
+        assert.deepEqual(one(`given apply lose morale 3  expect ${what}`), [`${what}: the keyword has no event rule`]);
+        const upkeep = (examples) => `keyword "Slow" { on upkeep.ROUND_END then lose morale 1  ${examples} }`;
+        assert.deepEqual(one(`given apply lose morale 3  expect ${what}`, upkeep), [`${what}: the event rules of the keyword run at upkeep, which no example reaches`]);
+        const quick = (examples) => `keyword "Quick" { on ship_change.AFTER when change.is("morale") then lose population 1  ${examples} }`;
+        assert.deepEqual(one(`expect ${what}`, quick), [`${what}: nothing was applied (add: given apply …)`]);
+    }
+    assert.deepEqual(one('given apply lose morale 3  expect modify loss("morale") -1'), ['what is given in play is not checked (add: expect event, pool, status, no status, fired or not fired)']);
+});
+
+test('a finding of the kernel fails an example in play that does not expect it', () => {
+    const failures = played(STEADY(`example "unexpected" { given apply component this becomes damaged  expect pool "morale" 100 }
+        example "expected" { given apply component this becomes damaged  expect pool "morale" 100  expect finding "no_component" }`));
+    assert.deepEqual(failures, { unexpected: ['finding "no_component": {"selector":{"by":"this"}}'], expected: [] });
+});
+
+test('without a registered status, the absence of one cannot be checked', () => {
+    const run = (expect) => runKeywordExamples([STEADY(`example "e" { given apply apply_status "Dazed"  expect ${expect} }`)])[0].failures;
+    assert.deepEqual(run('status "Dazed"'), []);
+    assert.deepEqual(run('no status "Dazd"'), ['no status "Dazd": no status is registered, so the name cannot be checked (add: register status { "Dazd" })']);
+});
+
+test('an example in play runs under the rule system asked for', () => {
+    const src = `keyword "Drilled" { on ship_change.AFTER when change.kind == "test" then lose population 1
+        example "e" { given apply require_test "Command" 45 "shaken" on_pass restore morale 1; lose morale 2
+            given pool "morale" 50  given dice "test:Command" 39  expect event restore morale 1  expect event lose morale 2  expect pool "morale" 49 } }`;
+    for (const system of [undefined, 'rt1', 'rt2']) assert.deepEqual(played(src, '', { system }), { e: [] });
+    assert.match(played(src, '', { system: 'rt9' }).e.join(), /Unknown system "rt9"/);
+});
+
+test('examples in play run from parsed programs too', () => {
+    const src = `${IN_PLAY}${STEADY('example "right" { given apply lose morale 3  expect event lose morale 2 }')}`;
+    const program = parse(src);
+    compile(program);
+    assert.deepEqual(runKeywordExamples([program]), runKeywordExamples([src]));
+    assert.equal(runKeywordExamples([program])[0].ok, true);
+    delete program.text;
+    assert.deepEqual(runKeywordExamples([program])[0].failures, ['an example in play needs the text of every rule file (parse() keeps it on the program)']);
+});
+
+test('the effects of an example are checked when the rules are loaded', () => {
+    const src = (body) => `${IN_PLAY}${STEADY(`\nexample "e" { ${body}  expect pool "morale" 1 }`)}`;
+    const bad = (body, re) => {
+        assert.throws(() => runKeywordExamples([src(body)]), re, body);
+        assert.match(dispatch('POST', '/api/ship', { dsl: [src(body)] }).body.error ?? '', re, body);
+        const v = dispatch('POST', '/api/rules/validate', { rules: src(body) }).body;
+        assert.deepEqual([v.ok, v.line], [false, 4], body);
+        assert.match(v.error, re, body);
+    };
+    bad('given apply lose moral 3', /Unknown pool 'moral'/);
+    bad('given apply set counter "hist" = 1', /"hist" is not a registered counter in example "e" of keyword "Steady"/);
+    bad('given apply apply_status "Shakn"', /"Shakn" is not a registered status in example "e"/);
+    bad('given apply require_test "Command" 0 "x" on_pass set counter "hist" += 1; lose morale 1', /"hist" is not a registered counter/);
+    bad('given apply lose morale bogus', /Unknown fact 'bogus' in example "e" of keyword "Steady"/);
+    bad('given apply lose morale half(1, 2)', /half\(\)' expects 1 argument, got 2/);
+    bad('given apply lose morale 101d10', /at most 100 dice/);
+    bad('given apply cancel change', /Expected an effect/);
+    bad('given apply require_test "Command" 0 "x" on_pass cancel change', /on_pass list may hold only effects/);
+    bad('given apply modify stat("speed") 1', /Expected an effect/);
+    assert.equal(dispatch('POST', '/api/rules/validate', { rules: src('given apply lose morale 1') }).body.ok, true);
+    // a parameter is no number the effect can use: the example gives it itself
+    assert.throws(() => compile('keyword "K" (n) { modify loss("morale") n  example "e" (2) { given apply lose morale n  expect event lose morale 1 } }'), /Unknown fact 'n'/);
+});
+
+test('what an example in play may say is checked by the grammar', () => {
+    const bad = (body, re) => assert.throws(() => parse(`keyword "K" { modify loss("morale") -1 example "e" { ${body} } }`), re, body);
+    bad('given apply lose morale 1', /expects nothing/);
+    bad('expect event gain morale 1', /Unknown event kind 'gain' \(one of: lose, restore\)/);
+    bad('expect event lose moral 1', /Unknown pool 'moral'/);
+    bad('expect event lose morale', /Expected a number/);
+    bad('expect pool morale 1', /Expected a quoted pool/);
+    bad('expect no pool "morale"', /Expected 'finding' or 'status' after 'expect no'/);
+    bad('expect not status "Shaken"', /Expected 'fired'/);
+    bad('given pol "morale" 1', /Unknown given 'pol' .*pool, status, apply, dice/);
+});
