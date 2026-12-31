@@ -47,7 +47,7 @@ export function indexShipRules(registry) {
     };
     const c = one(CHECKPOINTS.SHIP_COMPONENTS);
     const params = new Map();                                 // ref -> a keyword rule that takes parameters (for the missing-value check)
-    for (const cp of Object.values(CHECKPOINTS)) if (String(cp).startsWith('ship_build.')) for (const e of registry.at(cp)) if (e.ref && e.params && !params.has(e.ref)) params.set(e.ref, e);
+    for (const cp of Object.values(CHECKPOINTS)) if (/^(ship_build|ship_change|upkeep)\./.test(cp)) for (const e of registry.at(cp)) if (e.ref && e.params && !params.has(e.ref)) params.set(e.ref, e);
     return { params, bound: c.bound, unbound: c.unbound, modifiers: one(CHECKPOINTS.SHIP_MODIFIERS), validate: one(CHECKPOINTS.SHIP_VALIDATE),
         hull: one(CHECKPOINTS.SHIP_HULL), derived: one(CHECKPOINTS.SHIP_DERIVED), base: one(CHECKPOINTS.SHIP_BASE) };
 }
@@ -93,8 +93,8 @@ function mergeToggles(...lists) {
 
 /** The values a keyword rule's parameters take on this part: part.params[ref] = [2] (in order) or { n: 2 }; else the
  *  parameter's default. No value and no default: MISSING (the rule is skipped and a finding says so). */
-const MISSING = Symbol('missing keyword parameter');
-function bindParams(eff, part) {
+export const MISSING = Symbol('missing keyword parameter');
+export function bindParams(eff, part) {
     const given = part?.params?.[eff.ref];
     const out = {};
     for (const [i, p] of eff.params.entries()) {

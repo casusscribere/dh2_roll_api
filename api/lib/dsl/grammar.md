@@ -311,7 +311,15 @@ Other pipelines use qualified ids:
   `builtin | counts_as | component_modifier | action | action_modifier` (HULL, as after `declare`), and
   `require <predicate> else "message" [kind "…"] [field <expr>]` (VALIDATE; `slot("prow,dorsal")`,
   `hull_at_least("cruiser")`, `hull_at_most("frigate")` check their names at compile time). Parameters come from
-  the carrier (`part.params[ref]`). `example "label" [(args)] { given … expect … }` blocks are tests the definition
+  the carrier (`part.params[ref]`). A play condition of a `modify` takes plain numbers only: `within(n)` and
+  `counter("hits") >= n` with a parameter are compile errors. **Event rules**, for a ship in play:
+  `on <checkpoint> [priority INT] [when <predicate>] then <action list>`, each a rule of its own named
+  `"<Name> (keyword event <n>)"`, at `ship_change.BEFORE`, `ship_change.AFTER`, `upkeep.TURN_START`, `upkeep.TURN_END`,
+  `upkeep.ROUND_START` or `upkeep.ROUND_END`. It binds to whatever carries the keyword, as any rule with a ref does (once for
+  each working part; `meta { always }`: working or not), `component this` is that part, and a parameter is a value in
+  its conditions and actions, a test's `on_pass` list included; a carrier that gives none, with no default, skips the rule (a
+  `keyword_parameter` finding). Its list ends at the block's next `on`, `when`, `meta` or `example`; no `;` goes before any
+  other statement, because an action would have to follow. `example "label" [(args)] { given … expect … }` blocks are tests the definition
   carries, run by `runKeywordExamples(sources)` (`lib/keyword-examples.mjs`).
   **`ship_build.VALIDATE`** runs the checks: rules bound by ref once per part, then
   unbound rules once — `declare finding "kind" <message> [value <expr>] [expected <expr>] [field <expr>]
@@ -363,6 +371,7 @@ Other pipelines use qualified ids:
 ```
 ship "Thin Walls" { on ship_change.AFTER when change.is("lose") and change.is("integrity") then lose population 1 cause "breach" }
 ship "Stout Hearts" { on ship_change.BEFORE when change.is("morale") and change.cause == "fire" then reduce change by 1 min 1 }
+keyword "Padded" (n) { modify stat("armour") +1  on ship_change.BEFORE when change.is("integrity") then reduce change by n min 1 }
 ```
 
 Planned per ROADMAP.md: `ship_attack.*`.

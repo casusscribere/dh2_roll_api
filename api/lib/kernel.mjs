@@ -33,7 +33,8 @@ export const MAX_RUN_EVENTS = 200;
  * `undecided` lists the typed modifiers whose condition the state of play did not answer: never counted.
  * rules = { registry, index, modifiersFor(actorKey, encounter) → modifier list, bound(actorKey, encounter) → every Effect that
  * reaches the actor }, both asked about the run's own encounter as it now stands. An Effect bound to a part of the ship may
- * carry it as `part`: the `component` scope of its rule, and what `component this` names.
+ * carry it as `part`: the `component` scope of its rule, and what `component this` names. A keyword's Effect carries the
+ * values of its parameters as `args` ({ n: 2 }).
  * Two more are optional: `registers` (Registers.toJSON(): a counter it does not list cannot be changed) and
  * `derive(run, actorKey, event)`, called when a status of an actor with a build came or went.
  * inputs = what the caller chose for this resolution ({ component: uid, seatTarget: n, … }).
@@ -136,28 +137,29 @@ function intercept(change, standing) {
 }
 
 /** What a rule, or an action run on its own, sees and writes to. `change` is the change in hand, if any. */
-function kernelContext(run, actorKey, { source, change = null, part = null }) {
+function kernelContext(run, actorKey, { source, change = null, part = null, args = null }) {
     const actor = run.encounter.actors[actorKey];
     const sourceActor = own(run.encounter.actors, source);
     const inPlay = (a) => (a?.build ? { ...shipNow(a), circumstances: circumstancesNow(run.encounter, a) } : null);
     return new RollContext({
         kernel: true, raised: [], effects: [], findings: run.findings, log: run.log, rng: run.rng, system: run.system,
-        actor, statuses: actor.statuses, circumstances: circumstancesNow(run.encounter, actor), change, part,
+        actor, statuses: actor.statuses, circumstances: circumstancesNow(run.encounter, actor), change, part, params: args,
         ship: inPlay(actor), sourceShip: inPlay(sourceActor),            // the `ship` and `source` scopes
     });
 }
 
 /**
  * Run the rules that reach the actor at a ship_change checkpoint, in priority order, on the change of an event.
- * -> { fired: qualifiedId[], raised: [{ record, by, part }], part } (`by`: the rule that raised the record; `part`: the uid of
- * the part that rule is bound to, the outer one being that of the rule that replaced the change).
+ * -> { fired: qualifiedId[], raised: [{ record, by, part, args }], replacedBy: { part, args } } (`by`: the rule that raised the
+ * record; `part`: the uid of the part that rule is bound to; `args`: the values of its keyword's parameters; `replacedBy`: those
+ * of the rule that replaced the change).
  * A rule already in `chain` is skipped; `replaced` names those in it only because they met a change that was replaced;
  * `indirect`: a table row or a test's result raised the change, not the last rule of the chain itself.
  * `afterEach(change)` runs after every rule that fired.
  */
 function runRules(run, checkpoint, actorKey, event, change, { source, chain, replaced, indirect, afterEach = () => {} }) {
     const fired = [], raised = [];
-    let replacedBy = null;
+    let replacedBy = {};
     const ctx = kernelContext(run, actorKey, { source, change });
     // Could a skipped rule have fired? Asked on copies whose dice all roll lowest, then highest, so the run's own dice
     // are not used up.
@@ -168,6 +170,7 @@ function runRules(run, checkpoint, actorKey, event, change, { source, chain, rep
         ...eff,
         when: () => {
             ctx.part = eff.part ?? null;                                     // the `component` scope
+            ctx.params = eff.args ?? null;
             if (change.cancelled || change.replacement) return false;         // the change is off: nothing left to intercept
             const id = eff.qualifiedId;
             if (!chain.includes(id)) return !eff.when || eff.when(ctx);
@@ -179,15 +182,15 @@ function runRules(run, checkpoint, actorKey, event, change, { source, chain, rep
         apply: () => {
             eff.apply(ctx);
             if (!fired.includes(eff.qualifiedId)) fired.push(eff.qualifiedId);
-            const part = eff.part?.uid ?? null;
-            for (const record of ctx.raised.splice(0)) raised.push({ record, by: eff.qualifiedId, part });
-            if (change.replacement) replacedBy = part;                       // the last rule to run: none follows a replacement
+            const from = { part: eff.part?.uid ?? null, args: eff.args ?? null };
+            for (const record of ctx.raised.splice(0)) raised.push({ record, by: eff.qualifiedId, ...from });
+            if (change.replacement) replacedBy = from;                       // the last rule to run: none follows a replacement
             afterEach(change);
         },
     }));
     runCheckpoint({ at: () => guarded }, checkpoint, ctx);
     for (const e of ctx.effects) run.log.push({ checkpoint, actor: actorKey, report: e.name, text: e.effect });
-    return { fired, raised, part: replacedBy };
+    return { fired, raised, replacedBy };
 }
 
 /** Record a new event of an effect; `fields` are those of its kind. */
@@ -211,7 +214,7 @@ export function resolveChange(run, actorKey, event, change, { apply, afterEach }
     event.cancelled = !!(change.cancelled || change.replacement);
     if (change.replacement) {
         const replacement = applyEffect(run, actorKey, change.replacement, {
-            source, parent: event.id, chain: [...chain, ...met.fired], replaced: [...replaced, ...met.fired], part: met.part, change });
+            source, parent: event.id, chain: [...chain, ...met.fired], replaced: [...replaced, ...met.fired], ...met.replacedBy, change });
         if (replacement) event.replacedBy = replacement.id;
     }
     const applied = event.cancelled ? null : apply(change);
@@ -323,7 +326,7 @@ const under = (opts, event) => ({ ...opts, parent: event.id, indirect: true, rep
 function runActions(run, actorKey, actions, event, opts, label) {
     const part = run.encounter.actors[actorKey].build?.parts?.find((p) => p.uid === opts.part) ?? null;
     for (const action of actions) {
-        const ctx = kernelContext(run, actorKey, { source: opts.source, change: opts.change, part });
+        const ctx = kernelContext(run, actorKey, { source: opts.source, change: opts.change, part, args: opts.args });
         applyAction(action, ctx, { ruleName: label });
         for (const e of ctx.effects) run.log.push({ event: event.id, actor: actorKey, report: e.name, text: e.effect });
         for (const record of ctx.raised) applyEffect(run, actorKey, record, under(opts, event));
@@ -380,18 +383,18 @@ function takeTest(run, actorKey, effect, opts) {
 }
 
 const HANDLERS = { lose: changePool, restore: changePool, status: changeStatus, clear_status: changeStatus, counter: changeCounter, table: rollOnTable, test: takeTest };
-/** Add a kind of effect: handler(run, actorKey, effect, { source, parent, chain, replaced, part, change, indirect }) -> its event, or null (see applyEffect). */
+/** Add a kind of effect: handler(run, actorKey, effect, { source, parent, chain, replaced, part, args, change, indirect }) -> its event, or null (see applyEffect). */
 export function registerEffectKind(kind, handler) { HANDLERS[kind] = handler; }
 
 /**
  * Apply one effect record to an actor, and everything it leads to.
  *   source: the key of the actor that caused it; parent: the id of the event that raised it; chain: the qualified ids
  *   of the rules that led to it, none of which fires on it; replaced: those of them that met a change since replaced;
- *   part: the uid of the part whose rule raised it (`component this`); change: the change that rule met, which the actions
+ *   part: the uid of the part whose rule raised it (`component this`); args: the values of that rule's keyword parameters; change: the change that rule met, which the actions
  *   of a table row or a passed test read as their `change` scope; indirect: a table row or a test's result raised it.
  * -> the event (also in run.events), or null when there was nothing to change: run.findings says why.
  */
-export function applyEffect(run, actorKey, effect, { source = null, parent = null, chain = [], replaced = [], part = null, change = null, indirect = false } = {}) {
+export function applyEffect(run, actorKey, effect, { source = null, parent = null, chain = [], replaced = [], part = null, args = null, change = null, indirect = false } = {}) {
     if (!own(run.encounter.actors, actorKey)) throw new Error(`Unknown actor '${actorKey}'`);
     const handler = own(HANDLERS, effect.kind);
     if (!handler) {
@@ -406,5 +409,5 @@ export function applyEffect(run, actorKey, effect, { source = null, parent = nul
         chainStopped(run, actorKey, effect, chain);
         return null;
     }
-    return handler(run, actorKey, effect, { source, parent, chain, replaced, part, change, indirect });
+    return handler(run, actorKey, effect, { source, parent, chain, replaced, part, args, change, indirect });
 }

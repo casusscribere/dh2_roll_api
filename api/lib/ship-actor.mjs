@@ -7,7 +7,7 @@
  *
  * `rulesEntry` = { registry, index, … }: a compiled rule set, as api-router.mjs keeps them.
  */
-import { buildShip, isComponentSource, sourceParts } from './ship-build.mjs';
+import { MISSING, bindParams, buildShip, isComponentSource, sourceParts } from './ship-build.mjs';
 import { effectsForPhase } from './dsl/compiler.mjs';
 import { LOSS_POOLS } from './dsl/typed-modifiers.mjs';
 import { COMPONENT_STATES, partDisabled, partState } from './dsl/vocabulary.mjs';
@@ -93,6 +93,8 @@ function rederive(run, actorKey, event) {
  * A rule bound to a part (`meta { ref }`) comes once for each part that carries it and works, with that part; one marked
  * `always` comes whether the part works or not. A ref no part carries may still be carried by a modifier source: the ship's
  * own sources always work, a component's works while its part does. Such a rule comes once.
+ * A keyword's rule brings the values of its parameters as `args`, from whatever carries the ref; it is left out where a
+ * value is missing (a finding of the derived ship says so).
  * The typed modifiers of a part that does not work are left out.
  */
 export function actorRules(rulesEntry, encounter) {
@@ -111,13 +113,17 @@ export function actorRules(rulesEntry, encounter) {
             const { build } = now.actors[key];
             const linked = sourceParts(build);
             const reaches = (e, part) => e.always || isWorking(part);
+            const bind = (e, part, carrier = part) => {
+                const args = e.params ? bindParams(e, carrier) : null;
+                return args === MISSING ? [] : [{ ...e, part, args }];
+            };
             return inPlay.flatMap((e) => {
                 if (!e.ref) return [e];
                 const carriers = (build.parts ?? []).filter((p) => p.refs?.includes(e.ref));
-                if (carriers.length) return carriers.filter((p) => reaches(e, p)).map((part) => ({ ...e, part }));
-                const sources = (build.modifierSources ?? []).filter((s) => s.refs?.includes(e.ref)).map((s) => linked.get(s) ?? s);
-                const part = sources.find((s) => reaches(e, s));             // a source of the ship itself has no state: it works
-                return part ? [{ ...e, part }] : [];
+                if (carriers.length) return carriers.filter((p) => reaches(e, p)).flatMap((part) => bind(e, part));
+                const partOf = (s) => linked.get(s) ?? s;                    // a source of the ship itself has no state: it works
+                const source = (build.modifierSources ?? []).find((s) => s.refs?.includes(e.ref) && reaches(e, partOf(s)));
+                return source ? bind(e, partOf(source), source) : [];
             });
         },
     };

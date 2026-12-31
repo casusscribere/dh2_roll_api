@@ -480,3 +480,66 @@ ship "Echo" { on ship_change.AFTER when change.is("status") then lose morale 1 }
     assert.deepEqual(speeds(), [15, 20]);
     assert.equal(ship(run).pools.morale.cur, 99);
 });
+
+// --- event rules in a keyword block ------------------------------------------
+/** The invented ship with a keyword on its plate; `n` is what the plate gives for it. */
+const plated = (n, ref = 'kw:padded') => { const b = build(); Object.assign(b.parts[2], { refs: ['inv:plate', ref], ...(n === undefined ? {} : { params: { [ref]: n } }) }); return b; };
+const PADDED = 'keyword "Padded" (n) { on ship_change.BEFORE when change.is("morale") then reduce change by n }';
+
+test('a keyword\'s event rule fires while the part that carries it works, or always when marked so', () => {
+    const lost = (meta, state) => {
+        const run = start({ ship: plated(), extra: `keyword "Padded" { ${meta} modify loss("morale") -1  on ship_change.BEFORE when change.is("morale") then reduce change by 2 }` });
+        if (state) applyEffect(run, 'a', becomes(NAMED('Invented Plate'), state));
+        return applyEffect(run, 'a', loseMorale).amount;
+    };
+    assert.equal(lost(''), 3);
+    assert.equal(lost('', 'destroyed'), 5);
+    assert.equal(lost('meta { always }', 'destroyed'), 3);
+    const bare = start({ extra: PADDED });                                       // no part carries it
+    assert.equal(applyEffect(bare, 'a', loseMorale).amount, 5);
+});
+
+test('component this in a keyword\'s event rule is the part that carries it', () => {
+    const run = start({ ship: plated(), extra: 'keyword "Padded" { on ship_change.AFTER when change.is("morale") then component this becomes damaged }' });
+    applyEffect(run, 'a', loseMorale);
+    assert.deepEqual(ship(run).components, { a3: { state: 'damaged' } });
+});
+
+test('a keyword\'s parameter in an event rule is the number its carrier gives, else the default', () => {
+    const lost = (given, extra = PADDED) => applyEffect(start({ ship: given, extra }), 'a', loseMorale).amount;
+    assert.equal(lost(plated([2])), 3);
+    assert.equal(lost(plated({ n: 4 })), 1);
+    assert.equal(lost(plated(undefined), PADDED.replace('(n)', '(n = 3)')), 2);
+
+    const two = plated([2]);
+    two.parts.push({ ...two.parts[2], uid: 'a4', params: { 'kw:padded': [1] } });
+    assert.equal(lost(two), 2);                                                  // each part with its own number
+    const gated = PADDED.replace('change.is("morale")', 'change.is("morale") and change.amount > n');
+    assert.deepEqual([lost(plated([4]), gated), lost(plated([5]), gated)], [1, 5]);
+});
+
+test('a keyword\'s event rule whose parameter has no value is skipped and reported', () => {
+    const run = start({ ship: plated(undefined), extra: PADDED });
+    assert.equal(applyEffect(run, 'a', loseMorale).amount, 5);
+    assert.deepEqual(ship(run).derived.findings.map((f) => [f.kind, f.field, f.part]), [['keyword_parameter', 'Padded', 'Invented Plate']]);
+});
+
+test('a keyword carried by a modifier source takes its parameters from the source', () => {
+    const lost = (more, state) => {
+        const run = start({ ship: { ...build(), modifierSources: [{ name: 'Orders', refs: ['kw:padded'], params: { 'kw:padded': [2] }, ...more }] }, extra: PADDED });
+        if (state) applyEffect(run, 'a', becomes(NAMED('Invented Plate'), state));
+        return applyEffect(run, 'a', loseMorale).amount;
+    };
+    assert.equal(lost({ kind: 'other' }), 3);                                    // the ship's own
+    assert.equal(lost({ kind: 'component', uid: 'a3' }), 3);                     // a component's, which has none itself
+    assert.equal(lost({ kind: 'component', uid: 'a3' }, 'damaged'), 5);
+});
+
+test('a keyword\'s parameter reaches what its rule leads to: a passed test, also one that replaced the change', () => {
+    const test = 'require_test "Command" 0 "panic" on_pass lose population n';
+    for (const rule of [`on ship_change.AFTER when change.is("morale") then ${test}`, `on ship_change.BEFORE when change.is("morale") then replace change with ${test}`]) {
+        const run = start({ ship: plated([3]), extra: `keyword "Padded" (n) { ${rule} }`, dice: [{ v: 1, sides: 100 }] });
+        applyEffect(run, 'a', loseMorale);
+        assert.equal(ship(run).pools.population.cur, 97, rule);
+    }
+});

@@ -21,6 +21,7 @@
 import { tokenize, DslError } from './tokenizer.mjs';
 import { TARGET_KINDS, RECEIVER_KINDS, REGISTER_KINDS, LOSS_POOLS, COUNTER_RESETS, usesPlayConditions } from './typed-modifiers.mjs';
 import { COMPONENT_STATES } from './vocabulary.mjs';
+import { CHECKPOINTS } from '../pipeline.mjs';
 
 // Canonical rule kinds (dsl 3 — the v1 aliases status/generic/rule were removed;
 // tools/migrate-dsl.mjs rewrites old text).
@@ -39,6 +40,9 @@ const ACTION_BODY_KEYWORDS = new Set(['type', 'attack', 'subtype', 'granted', 'm
 export const CURRENT_DSL_VERSION = 3;
 /** Rule phases a `meta { phase "…" }` may declare (see the meta clause below). */
 export const RULE_PHASES = Object.freeze(['BUILD', 'DERIVE', 'PLAY']);
+/** Where an event rule in a `keyword` block may run. */
+const KEYWORD_CHECKPOINTS = [CHECKPOINTS.SHIP_CHANGE_BEFORE, CHECKPOINTS.SHIP_CHANGE_AFTER, CHECKPOINTS.UPKEEP_TURN_START, CHECKPOINTS.UPKEEP_TURN_END,
+    CHECKPOINTS.UPKEEP_ROUND_START, CHECKPOINTS.UPKEEP_ROUND_END];
 /** The ship stats a rule may write with `set <stat> …` (the stat-line slots). */
 const SHIP_STAT_SLOTS = new Set(['speed', 'manoeuvrability', 'detection', 'armour', 'shields', 'turrets', 'integrity', 'morale', 'population']);
 /** The flags `component <selector> gains | loses` may name. */
@@ -166,6 +170,8 @@ class Parser {
     //                                           -> "<Name> (keyword built-ins | component modifiers | actions)" at ship_build.HULL
     //   require <predicate> else "message" [kind "…"] [field <expr>]   |   finding "kind" <message> …  (as after `declare`)
     //                                           -> "<Name> (keyword check)" at ship_build.VALIDATE (a finding when it fails)
+    //   on <pipeline.CHECKPOINT> [priority n] [when <predicate>] then <action list>   (KEYWORD_CHECKPOINTS)
+    //                                           -> "<Name> (keyword event <n>)" at that checkpoint, one rule each
     // `when <predicate> then a; b` gates the statements joined by ';'. A parameter is a number the carrier supplies
     // (part.params[ref] = [2] or { n: 2 }); inside the block its name is a value.
     parseKeyword() {
@@ -204,7 +210,7 @@ class Parser {
         this.params = new Map(params.map((x) => [x.name, x]));
         const holder = { meta: null, branches: [] };
         const groups = { stats: [], modifiers: [], builtins: [], componentModifiers: [], actions: [], check: [] };
-        const examples = [];
+        const examples = [], events = [];
         const HULL_GROUP = { builtin: 'builtins', counts_as: 'builtins', component_modifier: 'componentModifiers', action: 'actions', action_modifier: 'actions' };
         const and = (l, r) => (l && r ? { type: 'Logical', op: 'and', left: l, right: r } : l ?? r);
         const add = (group, when, action) => {
@@ -235,17 +241,31 @@ class Parser {
                 }
                 groups.check.push({ when: and(when, { type: 'Unary', op: 'not', operand: pred }),
                     actions: [{ type: 'Action', action: 'declare_finding', kind: fkind, message: { type: 'String', value: `${name}: ${message}` }, value: null, expected: null, field, source: name }] });
-            } else throw this.err(`Unexpected '${t.value ?? t.type}' in keyword body (expected modify | note | builtin | counts_as | component_modifier | action | action_modifier | require | finding | when | meta | example)`);
+            } else if (this.isKw('on')) throw this.err("An 'on' rule in a keyword body has a condition of its own (on <checkpoint> when … then …)");
+            else throw this.err(`Unexpected '${t.value ?? t.type}' in keyword body (expected modify | note | builtin | counts_as | component_modifier | action | action_modifier | require | finding | on | when | meta | example)`);
+        };
+        // An event rule's list ends where the block's next clause opens.
+        const atEnd = () => this.atClauseKeyword() || this.isKw('meta') || this.isKw('example');
+        const eventRule = () => {
+            const { line, col } = this.next(), at = this.peek();
+            const on = this.parseCheckpointName();
+            if (!KEYWORD_CHECKPOINTS.includes(on)) throw this.err(`A keyword's event rule cannot run at '${on}' (one of: ${KEYWORD_CHECKPOINTS.join(', ')})`, at);
+            const priority = this.isKw('priority') ? this.parsePriority() : null;
+            let when = null;
+            if (this.isKw('when')) { this.next(); when = this.parsePredicate(); }
+            this.expectKw('then');
+            events.push({ on, priority, branches: [{ when, actions: this.parseActionList(atEnd) }], line, col });
         };
         while (!this.isPunct('}')) {
             if (this.atEof()) throw this.err("Unterminated keyword (expected '}')");
             if (this.isKw('meta')) this.parseClause(holder);
             else if (this.isKw('example')) examples.push(this.parseExample(params));
+            else if (this.isKw('on')) eventRule();
             else {
                 let when = null;
                 if (this.isKw('when')) { this.next(); when = this.parsePredicate(); this.expectKw('then'); }
                 statement(when);
-                while (this.isPunct(';')) { this.next(); if (this.isPunct('}')) break; statement(when); }
+                while (this.isPunct(';')) { this.next(); if (this.isPunct('}') || this.isKw('on')) break; statement(when); }
             }
         }
         this.next();
@@ -261,6 +281,10 @@ class Parser {
         if (groups.stats.length) rules.push(mk('stats', 'ship_build.COMPONENTS', ['DERIVE'], groups.stats));
         if (groups.modifiers.length) rules.push(mk('modifiers', 'ship_build.MODIFIERS', ['PLAY'], groups.modifiers));
         if (groups.check.length) rules.push(mk('check', 'ship_build.VALIDATE', ['BUILD'], groups.check));
+        events.forEach(({ on, priority, branches, line, col }, i) => {
+            const rule = mk(`event ${i + 1}`, on, ['PLAY'], branches);
+            rules.push({ ...rule, priority, line, col, meta: { ...rule.meta, ...(holder.meta?.always ? { always: true } : {}) } });
+        });
         if (!rules.length) throw new DslError(`Keyword "${name}" does nothing (add a statement, or a note "…")`, kw.line, kw.col);
         return { type: 'Keyword', name, kind, params, ref, examples, rules, line: kw.line, col: kw.col };
     }
@@ -611,23 +635,33 @@ class Parser {
         return rule;
     }
 
+    // The checkpoint after `on`. Namespaced pipelines (Phase 3): `on test.MODIFIERS`. A bare name belongs to the default
+    // `attack` pipeline; an explicit `attack.` prefix is accepted and normalised away by the compiler.
+    parseCheckpointName() {
+        const cp = this.peek();
+        if (cp.type !== 'ident') throw this.err('Expected a checkpoint name after on');
+        this.next();
+        if (!(this.isPunct('.') && this.peek(1)?.type === 'ident')) return cp.value;
+        this.next();
+        return `${cp.value}.${this.next().value}`;
+    }
+
+    // priority <INT>, with the parser at `priority`
+    parsePriority() {
+        this.next();
+        const n = this.peek();
+        if (n.type !== 'number') throw this.err('Expected an integer after priority');
+        this.next();
+        return n.value;
+    }
+
     // Rule-level clauses (`on`, `priority`) and `when …? then …` branches.
     parseClause(rule) {
         const t = this.peek();
         if (this.isKw('on')) {
             this.next();
-            const cp = this.peek();
-            if (cp.type !== 'ident') throw this.err('Expected a checkpoint name after on');
-            this.next();
+            const name = this.parseCheckpointName();
             if (rule.on) throw this.err("Duplicate 'on' clause", t);
-            // Namespaced pipelines (Phase 3): `on test.MODIFIERS`. A bare name
-            // belongs to the default `attack` pipeline; an explicit `attack.`
-            // prefix is accepted and normalised away by the compiler.
-            let name = cp.value;
-            if (this.isPunct('.') && this.peek(1)?.type === 'ident') {
-                this.next();
-                name = `${name}.${this.next().value}`;
-            }
             rule.on = name;
         } else if (this.isKw('replaces')) {
             // replaces "<package>/<rule-id>" — layered-registry override (Phase 3):
@@ -636,11 +670,7 @@ class Parser {
             this.next();
             (rule.replaces ??= []).push(this.expectString('a qualified rule id (e.g. "dh2.core.mechanics/jam")'));
         } else if (this.isKw('priority')) {
-            this.next();
-            const n = this.peek();
-            if (n.type !== 'number') throw this.err('Expected an integer after priority');
-            this.next();
-            rule.priority = n.value;
+            rule.priority = this.parsePriority();
         } else if (this.isKw('meta')) {
             // meta { page <INT> [ref "…"] [source "…"] [phase "…"]… [always] } — rule-level provenance.
             // `source` overrides the package's source book for this rule. `phase`

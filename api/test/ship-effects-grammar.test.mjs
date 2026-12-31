@@ -301,10 +301,81 @@ test('meta { always } marks the compiled effect', () => {
     assert.equal(compile(rule('lose morale 1'))[0].always, false);
 });
 
+// --- event rules in a keyword block ------------------------------------------
+const KEYWORD_CHECKPOINTS = ['ship_change.BEFORE', 'ship_change.AFTER', 'upkeep.TURN_START', 'upkeep.TURN_END', 'upkeep.ROUND_START', 'upkeep.ROUND_END'];
+
+test('an event rule in a keyword block compiles beside its modifiers, bound to the same ref', () => {
+    const effects = compile(`keyword "Baffled Hull" {
+        modify loss("morale") -1
+        on ship_change.BEFORE when change.is("component") and chance(50) then cancel change
+    }`);
+    assert.deepEqual(effects.map((e) => [e.name, e.checkpoint, e.ref, e.phases, e.keyword]), [
+        ['Baffled Hull (keyword modifiers)', 'ship_build.MODIFIERS', 'kw:baffled-hull', ['PLAY'], 'Baffled Hull'],
+        ['Baffled Hull (keyword event 1)', 'ship_change.BEFORE', 'kw:baffled-hull', ['PLAY'], 'Baffled Hull'],
+    ]);
+    const meets = (kind, roll) => effects[1].when(context({ change: { kind } }, [{ v: roll, sides: 100 }]));
+    assert.deepEqual([meets('component', 50), meets('component', 51), meets('lose', 50)], [true, false, false]);
+});
+
+test('a keyword may hold several event rules, each with its own checkpoint and priority', () => {
+    for (const on of KEYWORD_CHECKPOINTS) assert.equal(compile(`keyword "K" { on ${on} then lose morale 1 }`)[0].checkpoint, on);
+    const effects = compile(`keyword "K" { meta { ref "inv:k" }
+        on ship_change.BEFORE priority 5 when change.is("morale") then lose population 1; reduce change by 1;
+        on upkeep.ROUND_END then require_test "Command" 0 "panic" on_pass lose morale 1; restore morale 1
+        when aboard then modify loss("morale") -1
+        on ship_change.AFTER then lose morale 2;
+        example "plain" { expect modify loss("morale") -1 }
+        on upkeep.TURN_START then lose morale 3;
+        meta { ref "inv:last" } }`);
+    assert.deepEqual(effects.map((e) => [e.id, e.checkpoint, e.priority, e.ref]), [
+        ['k-keyword-modifiers', 'ship_build.MODIFIERS', 0, 'inv:last'],
+        ['k-keyword-event-1', 'ship_change.BEFORE', 5, 'inv:last'],
+        ['k-keyword-event-2', 'upkeep.ROUND_END', 0, 'inv:last'],
+        ['k-keyword-event-3', 'ship_change.AFTER', 0, 'inv:last'],
+        ['k-keyword-event-4', 'upkeep.TURN_START', 0, 'inv:last'],
+    ]);
+});
+
+test('a keyword\'s event rule belongs at a ship_change or upkeep checkpoint', () => {
+    for (const on of ['ship_build.DERIVED', 'MODIFIERS', 'ship_change.DURING']) {
+        refused(() => parse(`keyword "K" { on ${on} then lose morale 1 }`), new RegExp(`'${on}'.*${KEYWORD_CHECKPOINTS.join(', ')}`));
+    }
+    refused(() => parse('keyword "K" { on ship_change.AFTER when change.is("lose") lose morale 1 }'), /^Expected 'then'/);
+    refused(() => parse('keyword "K" { on ship_change.AFTER priority high then lose morale 1 }'), /^Expected an integer after priority$/);
+    refused(() => parse('keyword "K" { lose morale 1 }'), /in keyword body \(expected .*\bon\b/);
+});
+
+test('always in a keyword\'s meta marks its event rules', () => {
+    const always = (meta) => compile(`keyword "K" { ${meta} modify loss("morale") -1  on ship_change.AFTER then lose morale 1 }`).map((e) => e.always);
+    assert.deepEqual(always('meta { phase "PLAY" always }'), [false, true]);
+    assert.deepEqual(always(''), [false, false]);
+});
+
+test('an event rule in a keyword block passes the same load-time checks as any other', () => {
+    const declared = 'register counter { "hits" } register status { "Shaken" }\n';
+    const keyword = (body) => `${declared}keyword "K" (n) { on ship_change.AFTER ${body} }`;
+    const where = 'rule "K \\(keyword event 1\\)"';
+    assert.deepEqual(loadErrors(keyword('when counter("hits") >= n then apply_status "Shaken"; set counter "hits" += n')), [null, null]);
+    for (const [body, message] of [
+        ['then lose moral 1', "Unknown pool 'moral'"],
+        ['when pool("moral") < 5 then lose morale 1', 'unknown name "moral" in ' + where],
+        ['then require_test "Command" 0 "panic" on_pass lose morale pool("moral")', 'unknown name "moral" in ' + where],
+        ['when nonsense then lose morale 1', "Unknown fact 'nonsense' in " + where],
+        ['then set counter "hist" += 1', '"hist" is not a registered counter in ' + where],
+        ['when counter("hist") >= 1 then lose morale 1', '"hist" is not a registered counter in ' + where],
+        ['then apply_status "Shakne"', '"Shakne" is not a registered status in ' + where],
+        ['then cancel change', "'cancel change' may be used only in a rule at ship_change.BEFORE, not in " + where],
+        ['then modify stat("speed") +1', "'modify' belongs at ship_build.MODIFIERS"],
+    ]) {
+        for (const e of loadErrors(keyword(body))) assert.match(e ?? '', new RegExp(message), body);
+    }
+    for (const e of loadErrors('keyword "K" { on ship_change.BEFORE then require_test "Command" 0 "panic" on_pass cancel change }')) assert.match(e, /'cancel change' may be used only/);
+});
+
 // --- docs --------------------------------------------------------------------
 test('every new verb, scoped fact and scoped function is in the reference', () => {
     const syntax = DSL_DOCS.actions.map((a) => a.syntax).join('\n');
-    for (const verb of ['lose <pool>', 'restore <pool>', 'component <selector>', 'set counter', 'cancel change', 'reduce change by', 'set change =', 'replace change with']) {
+    for (const verb of ['lose <pool>', 'restore <pool>', 'component <selector>', 'set counter', 'cancel change', 'reduce change by', 'set change =', 'replace change with', 'on <checkpoint> [priority n]']) {
         assert.ok(syntax.includes(verb), verb);
     }
     const scoped = DSL_DOCS.scopes.scopedOnly.map((f) => f.name);
