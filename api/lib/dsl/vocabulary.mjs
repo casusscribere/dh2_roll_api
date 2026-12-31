@@ -204,7 +204,7 @@ export const FACT_DEFS = [
         change: (c) => num(c.change?.amount) } },
     { name: 'cause', type: 'string', summary: 'ship_change: the cause a loss names (`lose morale 2 cause "fire"`); "" if none. Scope: change.', scopes: {
         change: (c) => String(c.change?.cause ?? '') } },
-    { name: 'to', type: 'string', summary: 'ship_change: what the change leads to: the component\'s new state ("damaged"), or the name of the status; "" if neither. Scope: change.', scopes: {
+    { name: 'to', type: 'string', summary: 'ship_change: what the change leads to: the component\'s new state ("damaged"), or the name of the status or counter; "" if none of these. A status and a counter may share a name, so test change.kind too: change.kind == "counter" and change.to == "hits". Scope: change.', scopes: {
         change: (c) => String(c.change?.to ?? '') } },
     { name: 'flag', type: 'string', summary: 'ship_change: the component flag that changes ("on_fire", "depressurised", "disabled"); "" if none. Scope: change.', scopes: {
         change: (c) => String(c.change?.flag ?? '') } },
@@ -296,6 +296,8 @@ function shipConditions(ship) {
     if (!out.includes('Fire Aboard') && (ship?.parts ?? []).some((p) => p.onFire)) out.push('Fire Aboard');
     return out;
 }
+/** The structured conditions in force: those of the context or its actor, or in ship_build those of a ship in play. */
+const statusesOf = (c) => c.statuses ?? c.actor?.statuses ?? c.ship?.statuses;
 /** Did the change in hand move this pool (before and after known) in a way `test` accepts? */
 const moved = (c, pool, test) => c.change?.pool === pool && typeof c.change.before === 'number' && typeof c.change.after === 'number'
     && test(c.change.before, c.change.after);
@@ -346,11 +348,11 @@ const FUNCTION_DEFS_RAW = [
     { name: 'action_subtype', params: [str('Name')], returns: 'bool', summary: 'The current action carries the named subtype (declared via `subtype`/`attack` on the action). `is_attack` is shorthand for action_subtype("attack").', scopes: {
         attacker: (c, [n]) => actionHasSubtype(c.action, n) } },
     { name: 'condition_severity', params: [str('Name'), opt(val('default'))], returns: 'number', summary: 'Severity of a structured Condition in conditions[] (e.g. Crippled severity), or default.', scopes: {
-        attacker: (c, [n, d]) => findNamed(c.statuses ?? c.actor?.statuses, n)?.severity ?? num(d) } },
+        attacker: (c, [n, d]) => findNamed(statusesOf(c), n)?.severity ?? num(d) } },
     { name: 'condition_duration', params: [str('Name'), opt(val('default'))], returns: 'number', summary: 'Remaining duration (rounds) of a structured Condition in conditions[], or default.', scopes: {
-        attacker: (c, [n, d]) => findNamed(c.statuses ?? c.actor?.statuses, n)?.duration ?? num(d) } },
+        attacker: (c, [n, d]) => findNamed(statusesOf(c), n)?.duration ?? num(d) } },
     { name: 'condition_location', params: [str('Name')], returns: 'string', summary: 'Hit location a structured Condition in conditions[] is bound to, or "".', scopes: {
-        attacker: (c, [n]) => findNamed(c.statuses ?? c.actor?.statuses, n)?.location ?? '' } },
+        attacker: (c, [n]) => findNamed(statusesOf(c), n)?.location ?? '' } },
     { name: 'tens', params: [val('n')], returns: 'number', summary: 'The tens digit of n, i.e. floor(n / 10).', scopes: {
         attacker: (c, [n]) => Math.floor(num(n) / 10) } },
     { name: 'is_natural', params: [val('n')], returns: 'bool', summary: 'True if the d100 roll equals n exactly.', scopes: {

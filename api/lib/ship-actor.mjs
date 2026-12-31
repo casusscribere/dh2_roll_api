@@ -60,7 +60,7 @@ export function deriveActor(actor, rulesEntry, system = 'dh2') {
     const built = (ship) => buildShip(rulesEntry.registry, ship, { index: rulesEntry.index, system });
     const now = shipNow(actor);
     const { current, modifiers = [], facts, findings } = built(now);
-    const { nominal } = built({ ...now, damaged: actor.build.damaged, conditions: actor.build.conditions });
+    const { nominal } = built({ ...now, damaged: actor.build.damaged, conditions: actor.build.conditions, statuses: [] });
     const linked = sourceParts(actor.build);
     for (const src of actor.build.modifierSources ?? []) {
         if (!isComponentSource(src) || linked.has(src)) continue;

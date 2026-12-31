@@ -58,6 +58,7 @@ function depthUnder(run, parent) {
  *   damaged: the types and the names of the damaged and destroyed parts, lower case, after what the build lists itself
  *   toggles: the build's switches, under those set in play
  *   conditions: those the build lists, then the names of the statuses gained in play
+ *   statuses: those statuses, with their severity, duration and location
  */
 export function shipNow(actor) {
     const { build } = actor;
@@ -67,6 +68,7 @@ export function shipNow(actor) {
     return {
         ...build, toggles: { ...build.toggles, ...actor.toggles },
         conditions: [...(build.conditions ?? []), ...(actor.statuses ?? []).map((s) => s.name)],
+        statuses: actor.statuses ?? [],
         damaged: [...new Set(damaged.filter(Boolean).map((x) => String(x).trim().toLowerCase()))],
     };
 }
@@ -133,10 +135,11 @@ function kernelContext(run, actorKey, { source, change = null, part = null }) {
  * Run the rules that reach the actor at a ship_change checkpoint, in priority order.
  * -> { fired: qualifiedId[], raised: [{ record, by, part }], part } (`by`: the rule that raised the record; `part`: the uid of
  * the part that rule is bound to, the outer one being that of the rule that replaced the change).
- * A rule already in `chain` is skipped; `replaced` names those in it only because they met a change that was replaced.
+ * A rule already in `chain` is skipped; `replaced` names those in it only because they met a change that was replaced;
+ * `indirect`: a table row or a test's result raised the change, not the last rule of the chain itself.
  * `afterEach(change)` runs after every rule that fired.
  */
-function runRules(run, checkpoint, actorKey, change, { source, chain, replaced, afterEach = () => {} }) {
+function runRules(run, checkpoint, actorKey, change, { source, chain, replaced, indirect, afterEach = () => {} }) {
     const fired = [], raised = [];
     let replacedBy = null;
     const ctx = kernelContext(run, actorKey, { source, change });
@@ -153,9 +156,9 @@ function runRules(run, checkpoint, actorKey, change, { source, chain, replaced, 
             if (change.cancelled || change.replacement) return false;         // the change is off: nothing left to intercept
             const id = eff.qualifiedId;
             if (!chain.includes(id)) return !eff.when || eff.when(ctx);
-            // A rule that raised this very change is skipped in silence. One further up the chain means that rules
+            // A rule that itself raised this very change is skipped in silence. One further up the chain means that rules
             // trigger each other, which is reported. A replacement passing the rules of the change it replaces is no loop.
-            if (id !== chain.at(-1) && !replaced.includes(id) && !looped.has(id) && couldFire(eff)) {
+            if ((indirect || id !== chain.at(-1)) && !replaced.includes(id) && !looped.has(id) && couldFire(eff)) {
                 looped.add(id);
                 run.findings.push({ kind: 'chain_stopped', chain: [...chain, id] });
             }
@@ -189,8 +192,8 @@ export function recordEvent(run, actorKey, kind, fields, { source, parent }) {
  *   apply: changes the state -> the change as applied, for the AFTER rules, or null when nothing changed
  *   afterEach: runs on the change after every BEFORE rule that fired
  */
-export function resolveChange(run, actorKey, event, change, { apply, afterEach }, { source, chain, replaced }) {
-    const met = runRules(run, CHECKPOINTS.SHIP_CHANGE_BEFORE, actorKey, change, { source, chain, replaced, afterEach });
+export function resolveChange(run, actorKey, event, change, { apply, afterEach }, { source, chain, replaced, indirect }) {
+    const met = runRules(run, CHECKPOINTS.SHIP_CHANGE_BEFORE, actorKey, change, { source, chain, replaced, indirect, afterEach });
     event.rules = met.fired;
     let raised = met.raised.map((r) => ({ ...r, change }));
     event.cancelled = !!(change.cancelled || change.replacement);
@@ -201,7 +204,7 @@ export function resolveChange(run, actorKey, event, change, { apply, afterEach }
     }
     const applied = event.cancelled ? null : apply(change);
     if (applied) {
-        const then = runRules(run, CHECKPOINTS.SHIP_CHANGE_AFTER, actorKey, applied, { source, chain, replaced });
+        const then = runRules(run, CHECKPOINTS.SHIP_CHANGE_AFTER, actorKey, applied, { source, chain, replaced, indirect });
         event.rules = [...event.rules, ...then.fired];
         raised = [...raised, ...then.raised.map((r) => ({ ...r, change: applied }))];
     }
@@ -249,8 +252,9 @@ function changePool(run, actorKey, effect, opts) {
     return resolveChange(run, actorKey, event, change, { apply, afterEach: (c) => intercept(c, standing) }, opts);
 }
 
+const STATUS_FIELDS = ['name', 'severity', 'duration', 'location'];
 /** `apply_status` and `clear_status`. A status is one entry per name (whole name, spelling-blind): applied again, it takes
- *  the values of the later application, and is not gained anew, so no AFTER rule runs. `had` on the event: whether the
+ *  the values of the later application (the ship is derived again if they differ), and is not gained anew, so no AFTER rule runs. `had` on the event: whether the
  *  actor had the status before. */
 function changeStatus(run, actorKey, effect, opts) {
     const actor = run.encounter.actors[actorKey];
@@ -262,15 +266,15 @@ function changeStatus(run, actorKey, effect, opts) {
     const gaining = kind === 'status';
     const entry = { name, severity: effect.value ?? null, duration: effect.duration ?? null, ...(effect.location != null ? { location: effect.location } : {}) };
     const at = actor.statuses.findIndex((s) => normName(s.name) === normName(name));
-    const had = at >= 0;
+    const had = at >= 0, old = actor.statuses[at];
     const event = recordEvent(run, actorKey, kind, { ...(gaining ? { ...entry, reason: effect.reason ?? null } : { name }), had }, opts);
     const change = { kind, to: name };
     const apply = () => {
         if (!had && gaining) actor.statuses.push(entry);
         else if (had) actor.statuses.splice(at, 1, ...(gaining ? [entry] : []));
-        if (gaining === had) return null;                                    // gained again, or nothing to clear
-        if (actor.build) run.rules.derive?.(run, actorKey, event);
-        return { ...change };
+        const changed = gaining ? !had || STATUS_FIELDS.some((f) => (old[f] ?? null) !== (entry[f] ?? null)) : had;
+        if (changed && actor.build) run.rules.derive?.(run, actorKey, event);
+        return gaining === had ? null : { ...change };                       // gained again, or nothing to clear
     };
     return resolveChange(run, actorKey, event, change, { apply }, opts);
 }
@@ -289,7 +293,7 @@ function changeCounter(run, actorKey, effect, opts) {
     }
     const before = own(counters, name) ?? 0;
     const event = recordEvent(run, actorKey, 'counter', { name, before, after: before }, opts);
-    const change = { kind: 'counter' };
+    const change = { kind: 'counter', to: name };
     const apply = () => {
         event.after = effect.op === '+=' ? before + value : value;
         counters[name] = event.after;
@@ -297,6 +301,10 @@ function changeCounter(run, actorKey, effect, opts) {
     };
     return resolveChange(run, actorKey, event, change, { apply }, opts);
 }
+
+/** The options for what a table row or a test's result leads to. No rule in the chain raised it itself, so one that is
+ *  skipped on it is always reported, also when it is there because of a change since replaced. */
+const under = (opts, event) => ({ ...opts, parent: event.id, indirect: true, replaced: [] });
 
 /** Run an action list on its own (a table row's, a passed test's), one action after the other, what it raises applied
  *  as children of the event. `label` names the dice it rolls. */
@@ -306,7 +314,7 @@ function runActions(run, actorKey, actions, event, opts, label) {
         const ctx = kernelContext(run, actorKey, { source: opts.source, change: opts.change, part });
         applyAction(action, ctx, { ruleName: label });
         for (const e of ctx.effects) run.log.push({ event: event.id, actor: actorKey, report: e.name, text: e.effect });
-        for (const record of ctx.raised) applyEffect(run, actorKey, record, { ...opts, parent: event.id });
+        for (const record of ctx.raised) applyEffect(run, actorKey, record, under(opts, event));
     }
 }
 
@@ -324,7 +332,8 @@ function rollOnTable(run, actorKey, effect, opts) {
     const { roll, text, statuses, actions } = resolveTable(table, run.rng, modifier, { row });
     const event = recordEvent(run, actorKey, 'table', { table: table.name, roll, modifier, text, ...(effect.area != null ? { area: effect.area } : {}),
         ...(undecided.length ? { undecided } : {}) }, opts);
-    for (const name of statuses) applyEffect(run, actorKey, { kind: 'status', name }, { ...opts, parent: event.id });
+    if (row === null && !table.rows.some((r) => r.text === text)) run.findings.push({ kind: 'no_matching_row', actor: actorKey, table: table.name, roll });
+    for (const name of statuses) applyEffect(run, actorKey, { kind: 'status', name }, under(opts, event));
     runActions(run, actorKey, actions, event, opts, `table:${table.name}`);
     return event;
 }
@@ -337,35 +346,43 @@ function takeTest(run, actorKey, effect, opts) {
         return null;
     }
     const target = run.inputs.seatTarget ?? run.encounter.actors[actorKey].seats?.crew?.crew_rating ?? 0;
+    if (!Number.isFinite(target)) {
+        run.findings.push({ kind: 'bad_amount', actor: actorKey, skill, field: 'target', amount: target });
+        return null;
+    }
     const [ship, crew] = ['ship', 'crew'].map((receiver) => typedModifiers(run, actorKey, { kind: 'test', name: skill, receiver }, opts.source));
     const undecided = [...ship.undecided, ...crew.undecided];
     const t = rollTest({ target, modifiers: { declared, ship: sumOf(ship.entries), crew: sumOf(crew.entries) }, system: run.system, label: `test:${skill}` }, run.rng);
     const event = recordEvent(run, actorKey, 'test', { skill, roll: t.roll, target: t.target, modifiers: t.modifiers, modifiedTarget: t.modifiedTarget,
         success: t.success, dos: t.dos, dof: t.dof, outcome: t.success ? null : effect.onFail ?? null, ...(undecided.length ? { undecided } : {}) }, opts);
-    const under = { ...opts, parent: event.id };
+    const unsupported = (followUp) => run.findings.push({ kind: 'unsupported_follow_up', actor: actorKey, skill, followUp });
+    if (effect.avoidsHit) unsupported('avoids_hit');                         // there is no hit to avoid
     if (t.success) runActions(run, actorKey, effect.onPass ?? [], event, opts, `on_pass:${skill}`);
     else {
-        if (effect.onFailRollTable) applyEffect(run, actorKey, { kind: 'table', table: effect.onFailRollTable }, under);
-        if (effect.onFailApply) applyEffect(run, actorKey, { kind: 'status', ...effect.onFailApply }, under);
+        if (effect.onFailRollTable) applyEffect(run, actorKey, { kind: 'table', table: effect.onFailRollTable }, under(opts, event));
+        if (effect.onFailApply) applyEffect(run, actorKey, { kind: 'status', ...effect.onFailApply }, under(opts, event));
         // which pool `=> damage` would hit is a rule, and the clause names none
-        if (effect.onFailDamage) run.findings.push({ kind: 'unsupported_follow_up', actor: actorKey, skill, followUp: 'damage' });
+        if (effect.onFailDamage) unsupported('damage');
     }
     return event;
 }
 
 const HANDLERS = { lose: changePool, restore: changePool, status: changeStatus, clear_status: changeStatus, counter: changeCounter, table: rollOnTable, test: takeTest };
-/** Add a kind of effect: handler(run, actorKey, effect, { source, parent, chain, replaced, part, change }) -> its event, or null (see applyEffect). */
+/** Add a kind of effect: handler(run, actorKey, effect, { source, parent, chain, replaced, part, change, indirect }) -> its event, or null (see applyEffect). */
 export function registerEffectKind(kind, handler) { HANDLERS[kind] = handler; }
+
+/** What an effect record is about, for a finding. */
+const effectName = (e) => e.name ?? e.pool ?? e.table ?? e.characteristic ?? e.selector?.name ?? e.selector?.type ?? e.selector?.by ?? null;
 
 /**
  * Apply one effect record to an actor, and everything it leads to.
  *   source: the key of the actor that caused it; parent: the id of the event that raised it; chain: the qualified ids
  *   of the rules that led to it, none of which fires on it; replaced: those of them that met a change since replaced;
  *   part: the uid of the part whose rule raised it (`component this`); change: the change that rule met, which the actions
- *   of a table row or a passed test read as their `change` scope.
+ *   of a table row or a passed test read as their `change` scope; indirect: a table row or a test's result raised it.
  * -> the event (also in run.events), or null when there was nothing to change: run.findings says why.
  */
-export function applyEffect(run, actorKey, effect, { source = null, parent = null, chain = [], replaced = [], part = null, change = null } = {}) {
+export function applyEffect(run, actorKey, effect, { source = null, parent = null, chain = [], replaced = [], part = null, change = null, indirect = false } = {}) {
     if (!own(run.encounter.actors, actorKey)) throw new Error(`Unknown actor '${actorKey}'`);
     const handler = own(HANDLERS, effect.kind);
     if (!handler) {
@@ -377,8 +394,12 @@ export function applyEffect(run, actorKey, effect, { source = null, parent = nul
         return null;
     }
     if (depthUnder(run, parent) >= MAX_CHAIN_DEPTH) {
-        run.findings.push({ kind: 'chain_stopped', chain: [...chain] });
+        // once for each thing refused: a table that branches into itself is refused hundreds of times
+        const refused = { actor: actorKey, effect: effect.kind, name: effectName(effect) };
+        if (!run.findings.some((f) => f.kind === 'chain_stopped' && Object.entries(refused).every(([k, v]) => f[k] === v))) {
+            run.findings.push({ kind: 'chain_stopped', chain: [...chain], ...refused });
+        }
         return null;
     }
-    return handler(run, actorKey, effect, { source, parent, chain, replaced, part, change });
+    return handler(run, actorKey, effect, { source, parent, chain, replaced, part, change, indirect });
 }

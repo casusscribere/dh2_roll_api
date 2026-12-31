@@ -331,7 +331,7 @@ Other pipelines use qualified ids:
   `set change = n`, `replace change with …`); an AFTER rule raises further effects. Within one `then` list, `set change`
   acts before every `reduce change`, whatever order they are written in; to reduce first, use two rules with priorities.
   Scope `change`: `change.kind`, `change.pool`, `change.amount`, `change.cause`, `change.to` (the component's new
-  state, or the status's name), `change.flag`, `change.gained` (true when the flag is raised, false when
+  state, or the name of the status or counter: `change.kind == "counter" and change.to == "hits"`), `change.flag`, `change.gained` (true when the flag is raised, false when
   it is cleared and for any other change), and `change.is("lose" | "restore" | "component" | "status" | <pool>)`.
   Scope `component`, in a rule bound to a component (`meta { ref "…" }`): that component; the rule runs once for each
   component of the ship that carries the ref and works (`meta { always }`: works or not). A ref that only a source of the
@@ -342,10 +342,10 @@ Other pipelines use qualified ids:
   units), `relation.arc`, `relation.facing`; each is null when it is not known. `relation.range <= 5` counts null as
   0 and is then true; `relation.range >= 1 and relation.range <= 5` is false.
   A status gained is also a condition of the ship (`has_condition("Shaken")`), in play and when its stats are derived
-  again. Applied a second time it takes the later values and is not gained anew: no AFTER rule runs. `roll_on` applies
+  again, where `condition_severity("Shaken")` reads its severity. Applied a second time it takes the later values and is not gained anew: no AFTER rule runs. `roll_on` applies
   the rolled row's statuses and `then` list; `require_test` rolls against the crew (or the seat chosen), then applies its
   follow-up or its `on_pass` list. Those lists read the `change` and `component` scopes of the rule that led to them.
-  `=> damage` has no meaning for a ship: it is reported, not applied.
+  `=> damage` and `avoids_hit` have no meaning for a ship: they are reported, not applied.
   Functions on the ship itself: `pool("morale")`, `below("morale", 70)` (70 or less), `counter("name")`, and
   `crossed_below("morale", 70)` / `crossed_above("morale", 70)`, true only when this change moved the pool across 70.
 

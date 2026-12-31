@@ -184,7 +184,7 @@ test('a chain of different rules stops at the maximum depth', () => {
     const run = start(Array.from({ length: 12 }, (_, i) => after(`Step ${i}`, `lose morale 1 cause "s${i + 1}"`, `change.cause == "s${i}"`)).join(''));
     applyEffect(run, 'a', lose('morale', 1, 's0'));
     assert.equal(run.events.length, 8);
-    assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: Array.from({ length: 8 }, (_, i) => `step-${i}`) }]);
+    assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: Array.from({ length: 8 }, (_, i) => `step-${i}`), actor: 'a', effect: 'lose', name: 'morale' }]);
     assert.equal(cur(run, 'morale'), 92);
 });
 
@@ -469,4 +469,60 @@ test('a test rolls under its own label', () => {
 test('a test\'s damage follow-up has no meaning for an actor with pools: a finding, and no die', () => {
     const { run } = demand('require_test "Command" 0 "panic" => damage 1d10', { dice: [d100(80)] });
     assert.deepEqual(run.findings, [{ kind: 'unsupported_follow_up', actor: 'a', skill: 'Command', followUp: 'damage' }]);
+});
+
+// --- loops, gaps and clauses that would otherwise pass in silence ----------------
+test('a loop through a test or a table is reported; a rule that raises its own change directly is not', () => {
+    const TOLL = 'roll_table "Toll" { die 1d5 1-5: "Cracks" then lose integrity 1 }\n';
+    for (const [then, dice] of [
+        ['require_test "Command" 0 "panic" on_pass lose integrity 1', [d100(20)]],
+        ['require_test "Command" 0 "panic" => roll_on "Toll"', [d100(80), die(1, 5)]],
+        ['roll_on "Toll"', [die(1, 5)]],
+    ]) {
+        const run = start(TOLL + after('Alarm', then, 'change.is("integrity")'), { doc: crewed(), dice });
+        applyEffect(run, 'a', lose('integrity', 3));
+        assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: ['alarm', 'alarm'] }], then);
+        assert.equal(cur(run, 'integrity'), 36);
+    }
+    const replaced = start(TOLL + before('Swap', 'replace change with roll_on "Toll"', 'change.is("integrity")'), { dice: [die(1, 5)] });
+    applyEffect(replaced, 'a', lose('integrity', 3));
+    assert.deepEqual(replaced.findings, [{ kind: 'chain_stopped', chain: ['swap', 'swap'] }]);
+
+    const direct = start(after('Alarm', 'lose integrity 1', 'change.is("integrity")'));
+    applyEffect(direct, 'a', lose('integrity', 3));
+    assert.deepEqual([direct.findings, cur(direct, 'integrity')], [[], 36]);
+});
+
+test('a branching table loop is reported once, by the name of what was refused', () => {
+    const run = start('roll_table "Loop" { die 1d5 1-5: "Again" then roll_on "Loop"; roll_on "Loop" }', { dice: Array.from({ length: 200 }, () => die(1, 5)) });
+    applyEffect(run, 'a', onTable({ table: 'Loop' }));
+    assert.deepEqual(run.findings, [{ kind: 'chain_stopped', chain: [], actor: 'a', effect: 'table', name: 'Loop' }, { kind: 'event_limit', limit: 200 }]);
+});
+
+test('a target that is no number is a finding, and nothing is rolled', () => {
+    for (const seatTarget of ['x', NaN, '55']) {
+        const { run } = demand('require_test "Command" 0 "panic" => apply_status "Shaken"', { inputs: { seatTarget } });    // no dice: a roll would throw
+        assert.deepEqual(run.findings, [{ kind: 'bad_amount', actor: 'a', skill: 'Command', field: 'target', amount: seatTarget }]);
+        assert.deepEqual([run.events.length, statuses(run)], [1, []]);
+    }
+});
+
+test('a roll that no row covers is a finding', () => {
+    const run = start('roll_table "Gaps" { die 1d5 1-2: "Quiet" 5: "Loud" }', { dice: [die(3, 5)] });
+    const e = applyEffect(run, 'a', onTable({ table: 'Gaps' }));
+    assert.deepEqual([e.roll, run.findings], [3, [{ kind: 'no_matching_row', actor: 'a', table: 'Gaps', roll: 3 }]]);
+});
+
+test('a rule tells one counter from another by change.to', () => {
+    const run = start('register counter { "hits", "heat" }\n' + before('Cooled', 'cancel change', 'change.kind == "counter" and change.to == "heat"'));
+    applyEffect(run, 'a', counter('heat', '+=', 1));
+    applyEffect(run, 'a', counter('hits', '+=', 1));
+    assert.deepEqual(run.encounter.actors.a.counters, { hits: 1 });
+    assert.deepEqual(run.events.map((e) => e.cancelled), [true, false]);
+});
+
+test('avoids_hit has no meaning for a ship\'s test: a finding', () => {
+    const { run, e } = demand('require_test "Command" 0 "panic" avoids_hit', { dice: [d100(20)] });
+    assert.equal(e.success, true);
+    assert.deepEqual(run.findings, [{ kind: 'unsupported_follow_up', actor: 'a', skill: 'Command', followUp: 'avoids_hit' }]);
 });

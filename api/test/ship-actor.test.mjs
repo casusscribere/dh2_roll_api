@@ -415,3 +415,19 @@ component "Fuse" { meta { ref "inv:shield" } on ship_change.AFTER when change.is
     applyEffect(failed, 'a', loseMorale);
     assert.deepEqual(ship(failed).components, { a2: { state: 'damaged' } });
 });
+
+test('derivation reads a status\'s severity, and follows a later application', () => {
+    const fast = build();
+    fast.hull.stats.speed = 17;                                                  // and 3 from the engine: 20
+    const run = start({ ship: fast, extra: `
+ship "Limp" { on ship_build.DERIVED when has_condition("Lamed") then set speed += 0 - condition_severity("Lamed", 9) }
+ship "Echo" { on ship_change.AFTER when change.is("status") then lose morale 1 }` });
+    const speeds = () => [ship(run).derived.current.speed, ship(run).derived.nominal.speed];
+    const lame = (value) => applyEffect(run, 'a', { kind: 'status', name: 'Lamed', value, duration: null });
+    assert.deepEqual(speeds(), [20, 20]);
+    lame(2);
+    assert.deepEqual(speeds(), [18, 20]);
+    assert.deepEqual(lame(5).rules, []);                                         // changed, but not gained anew
+    assert.deepEqual(speeds(), [15, 20]);
+    assert.equal(ship(run).pools.morale.cur, 99);
+});
