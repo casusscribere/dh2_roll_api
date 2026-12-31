@@ -24,6 +24,8 @@ export const SCENARIO_SCHEMA = 'ship-scenario/1';
 export const MAX_SCENARIO_STEPS = 200;
 /** A run ends at the step that takes it past this many events in all. */
 export const MAX_SCENARIO_EVENTS = 20000;
+/** A run ends at the step whose paths have led through this many objects of the encounter, all steps counted. */
+export const MAX_PATH_VISITS = 100000;
 /** The most entries of one list of an `expect`, and the most paths; the longest path; the most failures reported for a step. */
 const MAX_EXPECTED = 200;
 const MAX_PATH = 200;
@@ -37,20 +39,25 @@ const LISTS = ['events', 'fired', 'not_fired', 'findings'];
 
 const isObject = (x) => x !== null && typeof x === 'object';
 const cut = (text, most = 100) => (text.length > most ? `${text.slice(0, most)}…` : text);
+/** Object.keys, listed once for each object: `lists` is the WeakMap of a run. One wide object may be compared, or shown, many times. */
+function keysOf(x, lists) {
+    if (!lists.has(x)) lists.set(x, Object.keys(x));
+    return lists.get(x);
+}
 /** The start of a value as JSON: little more than `room` characters of it are ever written. */
-function jsonStart(x, room) {
+function jsonStart(x, room, lists) {
     if (typeof x === 'string') return JSON.stringify(x.slice(0, room + 1));
     if (!isObject(x)) return JSON.stringify(x) ?? String(x);
     const [open, close] = Array.isArray(x) ? '[]' : '{}';
     let out = open;
-    for (const key of Object.keys(x)) {
+    for (const key of keysOf(x, lists)) {
         if (out.length > room) break;
-        out += `${out === open ? '' : ','}${Array.isArray(x) ? '' : `${jsonStart(key, room)}:`}`;
-        out += jsonStart(x[key], Math.max(0, room - out.length));
+        out += `${out === open ? '' : ','}${Array.isArray(x) ? '' : `${jsonStart(key, room, lists)}:`}`;
+        out += jsonStart(x[key], Math.max(0, room - out.length), lists);
     }
     return out + close;
 }
-const show = (x) => cut(jsonStart(x, 200), 200);
+const show = (x, lists = new WeakMap()) => cut(jsonStart(x, 200, lists), 200);
 
 // ---- the shape ------------------------------------------------------------------------------------------------------
 /** A list or an object that must hold something: an empty one would check nothing and look as if it did. */
@@ -119,35 +126,52 @@ function checkScenario(scenario) {
 
 // ---- the expectations -----------------------------------------------------------------------------------------------
 /** Is `actual` what is expected? `partly`: an object may have more fields than the expected one. */
-function matches(expected, actual, partly) {
+function matches(expected, actual, partly, lists) {
     if (!isObject(expected) || !isObject(actual)) return expected === actual;
     if (Array.isArray(expected) !== Array.isArray(actual)) return false;
-    const keys = Object.keys(expected);
-    if ((!partly || Array.isArray(expected)) && keys.length !== Object.keys(actual).length) return false;
-    return keys.every((key) => Object.hasOwn(actual, key) && matches(expected[key], actual[key], partly));
+    const keys = keysOf(expected, lists);
+    if ((!partly || Array.isArray(expected)) && keys.length !== keysOf(actual, lists).length) return false;
+    return keys.every((key) => Object.hasOwn(actual, key) && matches(expected[key], actual[key], partly, lists));
 }
 
-/** What a dotted path leads to -> { value }, or null. A key may itself hold dots (a counter "hits.prow"): the longest key that leads on is taken. */
-function valueAt(node, path) {
-    if (!isObject(node)) return null;
-    const first = path.split('.', 1)[0];
-    const keys = Array.isArray(node) ? [first].filter((key) => Object.hasOwn(node, key))         // an index, or `length`
-        : Object.keys(node).filter((key) => key === path || path.startsWith(`${key}.`)).sort((a, b) => b.length - a.length);
-    for (const key of keys) {
-        const found = key !== path ? valueAt(node[key], path.slice(key.length + 1)) : node[key] === undefined ? null : { value: node[key] };
+/**
+ * What a dotted path leads to -> { value }, or null. A key may itself hold dots (a counter "hits.prow"): the longest key that
+ * leads on is taken. The node is asked for each start of the path that ends at a dot, never for the list of its keys, which
+ * may be long. `visits.n` counts the objects gone through; at MAX_PATH_VISITS the search is given up (`visits.spent`).
+ */
+export function valueAt(node, path, visits) {
+    if (!isObject(node) || visits.spent) return null;
+    if (visits.n >= MAX_PATH_VISITS) { visits.spent = true; return null; }
+    visits.n += 1;
+    for (let end = path.length; end >= 0; end = end > 0 ? path.lastIndexOf('.', end - 1) : -1) {
+        const key = path.slice(0, end);
+        if (!Object.hasOwn(node, key)) continue;
+        const found = end < path.length ? valueAt(node[key], path.slice(end + 1), visits) : node[key] === undefined ? null : { value: node[key] };
         if (found) return found;
     }
     return null;
 }
 /** A path starts at a ship, by its key, or else at a field of the document. */
-const inEncounter = (encounter, path) => valueAt(encounter.actors, path) ?? valueAt(encounter, path);
+const inEncounter = (encounter, path, visits) => valueAt(encounter.actors, path, visits) ?? valueAt(encounter, path, visits);
 
-function eventFailures(expected, events) {
+/** The paths of an `expect`. Once the visits are spent the rest are not looked up. */
+function pathFailures(paths, encounter, { visits, lists }) {
+    const out = [];
+    for (const [path, want] of Object.entries(paths)) {
+        const at = inEncounter(encounter, path, visits);
+        if (visits.spent) break;
+        if (!at) out.push(`${path}: no such path in the encounter`);
+        else if (!matches(want, at.value, false, lists)) out.push(`${path}: expected ${show(want, lists)}, got ${show(at.value, lists)}`);
+    }
+    return out;
+}
+
+function eventFailures(expected, events, lists) {
     const out = [];
     let from = 0;
     for (const [i, want] of expected.entries()) {
-        const at = events.findIndex((e, k) => k >= from && matches(want, e, true));
-        if (at < 0) out.push(`events[${i}]: no event ${from ? `after ${events[from - 1].id} ` : ''}matches ${show(want)}`);
+        const at = events.findIndex((e, k) => k >= from && matches(want, e, true, lists));
+        if (at < 0) out.push(`events[${i}]: no event ${from ? `after ${events[from - 1].id} ` : ''}matches ${show(want, lists)}`);
         else from = at + 1;
     }
     return out;
@@ -177,21 +201,18 @@ function firedFailures(field, names, inPlay, ran) {
     });
 }
 
-/** Hold the answer of a step against what it expects. -> { failures, checked: how many expectations there were } */
-function check({ events: wanted = [], fired = [], not_fired = [], findings = [], ...paths }, { encounter, events, log, findings: found }, inPlay) {
+/** Hold the answer of a step against what it expects. `run`: { visits, lists }, kept from step to step.
+ *  -> { failures, checked: how many expectations there were } */
+function check({ events: wanted = [], fired = [], not_fired = [], findings = [], ...paths }, { encounter, events, log, findings: found }, inPlay, run) {
     const kinds = new Set(found.map((f) => f.kind)), ran = new Set(log.map((entry) => entry.rule));
     return {
         checked: wanted.length + fired.length + not_fired.length + findings.length + Object.keys(paths).length,
         failures: [
-            ...eventFailures(wanted, events),
+            ...eventFailures(wanted, events, run.lists),
             ...firedFailures('fired', fired, inPlay, ran),
             ...firedFailures('not_fired', not_fired, inPlay, ran),
             ...findings.filter((kind) => !kinds.has(kind)).map((kind) => `findings: no "${cut(kind)}" (found: ${[...kinds].join(', ') || 'none'})`),
-            ...Object.entries(paths).flatMap(([path, want]) => {
-                const at = inEncounter(encounter, path);
-                if (!at) return [`${path}: no such path in the encounter`];
-                return matches(want, at.value, false) ? [] : [`${path}: expected ${show(want)}, got ${show(at.value)}`];
-            }),
+            ...pathFailures(paths, encounter, run),
         ],
     };
 }
@@ -213,10 +234,12 @@ function requestOf(step, encounter, seed) {
 
 /**
  * Run a scenario. `rules`: DSL texts that go before the scenario's own. `detail: 'full'`: every result has its encounter.
- * -> { title, ok, expectations: how many were checked, failures: ["steps[0]: …"], setup: [result], steps: [result] }, a result being
- *    { index, ok, failures, events, findings, undecided, unused, rollTrace, encounter? }: `encounter` on the last step and on failed ones.
- * A step the engine refuses, or that takes the run past MAX_SCENARIO_EVENTS, ends the run. A scenario that checks nothing is not `ok`. What is no scenario, and ships or rules
- * the engine refuses, throw.
+ * -> { title, ok, expectations: how many were checked, noExpectations: true when there were none in the whole scenario,
+ *      pathVisits: how many objects the paths led through, failures: ["steps[0]: …"], setup: [result], steps: [result] }
+ *    a result = { index, ok, failures, events, findings, undecided, unused, rollTrace, encounter? }: `encounter` on the first
+ *    step that failed and on the last one run.
+ * A step the engine refuses, or that takes the run past MAX_SCENARIO_EVENTS or MAX_PATH_VISITS, ends the run. A scenario that
+ * checks nothing is not `ok`. What is no scenario, and ships or rules the engine refuses, throw.
  */
 export function runScenario(scenario, { rules = [], detail } = {}) {
     if (detail !== undefined && detail !== 'full') fail(`detail: unknown value ${show(detail)} ("full", or left out)`);
@@ -226,8 +249,9 @@ export function runScenario(scenario, { rules = [], detail } = {}) {
     if (begun.status !== 200) fail(begun.body.error);
     let { encounter } = begun.body;
     const inPlay = rulesInPlay(begun.body.dslKey);
-    const out = { title, ok: false, expectations: 0, failures: [], setup: [], steps: [] };
-    let total = 0;
+    const out = { title, ok: false, expectations: 0, noExpectations: false, pathVisits: 0, failures: [], setup: [], steps: [] };
+    const run = { visits: { n: 0, spent: false }, lists: new WeakMap() };
+    let total = 0, failed = false;
     const todo = ['setup', 'steps'].flatMap((list) => scenario[list].map((step, index) => ({ list, step, index })));
 
     for (const [n, { list, step, index }] of todo.entries()) {
@@ -238,21 +262,26 @@ export function runScenario(scenario, { rules = [], detail } = {}) {
         const { events, findings, undecided, unused, rollTrace } = answer;
         total += events.length;
         const over = total > MAX_SCENARIO_EVENTS;
-        const met = refused ? { failures: [`refused: ${body.error}`], checked: 0 } : check(step.expect ?? {}, answer, inPlay);
+        const met = refused ? { failures: [`refused: ${body.error}`], checked: 0 } : check(step.expect ?? {}, answer, inPlay, run);
         const failures = firstOf([
             ...(over ? [`the scenario has ${total} events, more than the ${MAX_SCENARIO_EVENTS} it may have`] : []),
+            ...(run.visits.spent ? [`the paths of the scenario led through more than the ${MAX_PATH_VISITS} nodes they may visit`] : []),
             ...met.failures, ...unused.map((label) => `unused forced die: ${cut(label)}`),
         ]);
         out.expectations += met.checked;
         out.failures.push(...failures.map((f) => `${list}[${index}]: ${f}`));
-        const shown = detail === 'full' || failures.length > 0 || n === todo.length - 1;
+        out.pathVisits = run.visits.n;
+        const stops = refused || over || run.visits.spent;
+        const shown = detail === 'full' || stops || n === todo.length - 1 || (failures.length > 0 && !failed);
+        failed ||= failures.length > 0;
         out[list].push({ index, ok: !failures.length, failures, events, findings, undecided, unused, rollTrace, ...(shown ? { encounter } : {}) });
-        if (!refused && !over) continue;
+        if (!stops) continue;
         const left = todo.length - n - 1;
         if (left) out.failures.push(left === 1 ? '1 later step was not run' : `${left} later steps were not run`);
         return out;
     }
-    if (!out.expectations) out.failures.push('the scenario has no expectations: nothing was checked');
+    out.noExpectations = !out.expectations;
+    if (out.noExpectations) out.failures.push('the scenario has no expectations: nothing was checked');
     out.ok = !out.failures.length;
     return out;
 }

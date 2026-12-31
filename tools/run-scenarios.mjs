@@ -4,8 +4,9 @@
  *   node tools/run-scenarios.mjs <dir> [--rules <file.dsl> …] [--full]
  *
  * Runs every *.json in the directory and prints one line for each, with its failures below it. The rules in the --rules
- * files go before those each scenario carries. --full also prints the encounter after every step, as JSON. Exit code: 0 when every scenario passed, 1 when one failed, checked
- * nothing or there was none to run, 2 when the call is wrong or a file cannot be read.
+ * files go before those each scenario carries. --full also prints the encounter after every step, as JSON.
+ * Exit code: 0 when every scenario passed, 1 when one failed, checked nothing or there was none to run, 2 when the call is
+ * wrong or a file cannot be read.
  */
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -39,9 +40,9 @@ for (const file of files) {
     let result;
     try { result = runScenario(JSON.parse(readFileSync(join(dir, file), 'utf8')), { rules, detail }); }
     catch (err) { result = { ok: false, failures: [err.message] }; }                // no JSON, no scenario, or rules that do not load
-    const { ok, title, expectations, failures } = result;
+    const { ok, title, expectations, noExpectations, failures } = result;
     if (ok) passed += 1;
-    console.log(`${ok ? 'PASS' : expectations === 0 && failures.length === 1 ? 'NONE' : 'FAIL'}  ${file}${title ? `: ${title}` : ''}${ok ? ` (${expectations} expectation${expectations === 1 ? '' : 's'})` : ''}`);
+    console.log(`${ok ? 'PASS' : noExpectations ? 'NONE' : 'FAIL'}  ${file}${title ? `: ${title}` : ''}${ok ? ` (${expectations} expectation${expectations === 1 ? '' : 's'})` : ''}`);
     for (const failure of failures) console.log(`      ${failure}`);
     if (detail) for (const list of ['setup', 'steps']) for (const { index, encounter } of result[list] ?? []) console.log(`      ${list}[${index}] ${JSON.stringify(encounter)}`);
 }
