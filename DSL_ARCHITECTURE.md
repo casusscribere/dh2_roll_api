@@ -267,7 +267,8 @@ answer any of them, so its state has one way in: an **effect** (`lose`, `restore
   considered, modifiers looked at, log entries, findings). A cut is a finding (`chain_stopped`, `event_limit`,
   `work_limit`), except where a rule meets only the change it made itself. Deriving a ship is work too: one cut short keeps
   its pools, and the routes that only make or edit ships refuse the request. A part of a build holds at most 100 refs
-  (`MAX_PART_REFS`), a name or a uid at most 200 characters (`MAX_NAME_LENGTH`).
+  (`MAX_PART_REFS`), a name, uid, location or ref at most 200 characters
+  (`MAX_NAME_LENGTH`).
 - **Nothing is guessed.** A modifier whose condition the state of play cannot answer (a distance nobody gave) is listed
   as `undecided` and not counted. An effect that cannot be carried out is a finding, and so is a verb that means nothing
   for a ship (`unsupported_action`; a load error where only ships are met).

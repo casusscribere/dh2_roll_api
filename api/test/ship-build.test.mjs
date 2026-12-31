@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { compile } from '../lib/dsl/compiler.mjs';
 import { Registry } from '../lib/pipeline.mjs';
-import { buildShip } from '../lib/ship-build.mjs';
+import { buildShip, builtInFindings } from '../lib/ship-build.mjs';
 
 const RULES = `
 package "test.ships" { system "rt1" }
@@ -531,4 +531,33 @@ test('a ref listed twice on one part or source counts once', () => {
     const out = buildShip(registry, { hull: { stats: { armour: 0 } }, parts: [{ name: 'P', refs: ['inv:c', 'inv:c'], working: true }],
         modifierSources: [{ name: 'P', refs: ['inv:c', 'inv:c'], kind: 'component' }] });
     assert.deepEqual([out.current.armour, out.modifiers.length, out.findings.length], [1, 1, 1]);
+});
+
+test('each built-in declared costs work before it is looked at, with the parts it is compared with', () => {
+    // one rule that declares twenty built-ins, and ten parts of the record they all name, none where it belongs
+    const registry = new Registry().addAll(compile(`hull "H" { on ship_build.HULL then ${Array(20).fill('declare builtin "inv:x" count 99 at "prow"').join('; ')} }`));
+    const ship = { hull: { stats: null }, parts: Array.from({ length: 10 }, (_, i) => ({ name: `P${i}`, ref: 'inv:x', location: 'aft', working: true })) };
+    const { facts } = buildShip(registry, ship);
+    assert.equal(facts.builtIns.length, 20);
+    const told = (max) => { const work = { n: 0, max }; return [builtInFindings(ship, facts, work).length, work.n]; };
+    assert.deepEqual(told(1e6), [40, 20 * (1 + 10 + 2)]);                          // the built-in, its ten parts, its two findings
+    assert.deepEqual([told(0), told(1), told(13), told(14)], [[0, 0], [0, 11], [2, 13], [2, 24]]);
+    assert.equal(builtInFindings(ship, facts).length, 40);
+    const cut = buildShip(registry, ship, { work: { n: 0, max: 30 } }).findings;
+    assert.deepEqual([cut.filter((f) => f.kind === 'work_limit').length, cut.filter((f) => f.kind === 'built_in').length < 10], [1, true]);
+});
+
+test('a built-in fitted in many wrong places lists only some of them, each cut short', () => {
+    const facts = { builtIns: [{ ref: 'inv:x', count: 1, at: ['prow'] }] };
+    const placed = (n, location) => builtInFindings({ parts: Array.from({ length: n }, () => ({ name: 'P', ref: 'inv:x', location })) }, facts)[0];
+    assert.match(placed(3, 'aft').message, /fitted at aft, aft, aft\.$/);
+    assert.equal(placed(3, 'aft').value, 'aft, aft, aft');
+    assert.match(placed(300, 'aft').message, /fitted at (aft, ){10}and 290 more\.$/);
+    assert.ok(JSON.stringify(placed(300, 'x'.repeat(5000))).length < 2500);
+});
+
+test('a check names a part by its place in the list when its index is no whole number', () => {
+    const registry = new Registry().addAll(compile('component "V" { meta { ref "inv:c" } on ship_build.VALIDATE then declare finding "odd" "Look" }'));
+    const at = (index) => buildShip(registry, { hull: { stats: null }, parts: [{ name: 'A', refs: [] }, { name: 'B', refs: ['inv:c'], index }] }).findings[0].partIndex;
+    assert.deepEqual([undefined, null, 7, 0, 'x', 1.5, -1, { long: 'x' }].map(at), [1, 1, 7, 0, 1, 1, 1, 1]);
 });

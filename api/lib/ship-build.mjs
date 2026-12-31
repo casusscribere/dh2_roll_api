@@ -77,6 +77,8 @@ export function addFinding(list, work, finding) {
     list.push(finding);
     return true;
 }
+/** Is this the place of a part in a list? */
+export const isPlace = (index) => Number.isSafeInteger(index) && index >= 0;
 /** A name as a message shows it: cut when it is long. */
 export const brief = (name, most = 80) => (String(name).length > most ? `${String(name).slice(0, most)}…` : name);
 
@@ -282,12 +284,12 @@ export function shipFindings(registry, ship, { index = null, system = 'rt1', fac
     const f = facts ?? ship.facts ?? shipFacts(registry, ship, { index: all, system, work });
     const ctx = new RollContext({ rng: noDice, ship, system, work, part: null, findings: [], facts: f });
     (ship.parts ?? []).forEach((part, i) => {
-        ctx.part = { ...part, index: part.index ?? i };
+        ctx.part = { ...part, index: isPlace(part.index) ? part.index : i };
         for (const ref of refsOf(part)) runEffects(idx.bound.get(ref) ?? [], ctx);
     });
     ctx.part = null;
     runEffects(idx.unbound, ctx);
-    if (own) for (const finding of builtInFindings(ship, f)) if (!addFinding(ctx.findings, work, finding)) break;
+    if (own) ctx.findings.push(...builtInFindings(ship, f, work));
     const told = new Map();                                   // a keyword that needs a number its carrier did not give: ref -> the names told
     for (const p of [...(ship.parts ?? []), ...(ship.modifierSources ?? [])]) for (const ref of refsOf(p)) {
         const eff = all.params?.get(ref);
@@ -298,30 +300,43 @@ export function shipFindings(registry, ship, { index = null, system = 'rt1', fac
         const missing = eff.params.filter((x) => x.default === null).map((x) => x.name).join(', ');
         if (!addFinding(ctx.findings, work, { kind: 'keyword_parameter',
             message: `${brief(eff.keyword ?? eff.name)}: needs a value for ${brief(missing)}; ${brief(p.name ?? 'this part')} gives none, so the rule was skipped.`,
-            value: null, expected: null, field: keyword, source: keyword, part: p.name ?? null, partIndex: p.index ?? null, rule: brief(eff.name, 240) })) return ctx.findings;
+            value: null, expected: null, field: keyword, source: keyword, part: p.name ?? null, partIndex: isPlace(p.index) ? p.index : null, rule: brief(eff.name, 240) })) return ctx.findings;
     }
     return ctx.findings;
 }
 
+/** The most places a finding lists. */
+const MAX_LISTED = 10;
 /** The automatic check every `declare builtin` brings (R1): the ship has that many of the record (by id), working,
- *  in the slots named. Engine mechanism: the rule declares WHAT the hull comes with; this counts. */
-export function builtInFindings(ship, facts) {
-    const out = [];
-    const parts = (ship.parts ?? []).filter((p) => !p.isHull);
+ *  in the slots named. Engine mechanism: the rule declares WHAT the hull comes with; this counts. Each built-in takes one
+ *  from the budget of `work`, and so does each part of its record, before it is looked at. */
+export function builtInFindings(ship, facts, work = null) {
+    const out = [], byRecord = new Map();
+    if (!facts?.builtIns?.length) return out;
+    for (const p of ship.parts ?? []) {
+        if (p.isHull) continue;
+        if (!byRecord.has(p.ref)) byRecord.set(p.ref, []);
+        byRecord.get(p.ref).push(p);
+    }
+    const addTo = (finding) => addFinding(out, work, finding);
     const disabled = (p) => p.working === false || !!p.disabled || ['unpowered', 'damaged', 'destroyed'].includes(String(p.state ?? '').toLowerCase());
-    for (const b of facts?.builtIns ?? []) {
-        const mine = parts.filter((p) => p.ref === b.ref);
+    for (const b of facts.builtIns) {
+        if (isSpent(work)) return out;
+        const mine = byRecord.get(b.ref) ?? [];
+        if (work) work.n += 1 + mine.length;
         const working = mine.filter((p) => !disabled(p)).length;
-        const label = b.name ?? mine[0]?.name ?? b.ref;
-        const who = b.source ? String(b.source).replace(/^Special rule: /, '') : 'Built in';
+        const label = brief(b.name ?? mine[0]?.name ?? b.ref, 200);
+        const who = b.source ? brief(String(b.source).replace(/^Special rule: /, '')) : 'Built in';
         if (working < b.count) {
-            out.push({ kind: 'built_in', message: `${who}: the hull comes with ${b.count} × ${label}${b.power != null ? ` (${b.power} Power each)` : ''}; this ship has ${working} working.`,
-                value: working, expected: b.count, field: label, source: null, part: null, partIndex: null, rule: b.rule ?? null });
+            addTo({ kind: 'built_in', message: `${who}: the hull comes with ${b.count} × ${label}${b.power != null ? ` (${b.power} Power each)` : ''}; this ship has ${working} working.`,
+                value: working, expected: b.count, field: label, source: null, part: null, partIndex: null, rule: b.rule ? brief(b.rule, 240) : null });
         }
         if (b.at?.length) {
             const wrong = mine.filter((p) => !b.at.includes(String(p.location ?? '').toLowerCase()));
-            if (wrong.length) out.push({ kind: 'built_in', message: `${who}: ${label} belongs in the ${b.at.join(' / ')} slot${b.at.length > 1 ? 's' : ''}; fitted at ${wrong.map((p) => p.location || '—').join(', ')}.`,
-                value: wrong.map((p) => p.location ?? null).join(', '), expected: b.at.join(','), field: `${label} slot`, source: null, part: null, partIndex: null, rule: b.rule ?? null });
+            const listed = (none) => [...wrong.slice(0, MAX_LISTED).map((p) => brief(p.location || none)),
+                ...(wrong.length > MAX_LISTED ? [`and ${wrong.length - MAX_LISTED} more`] : [])].join(', ');
+            if (wrong.length) addTo({ kind: 'built_in', message: `${who}: ${label} belongs in the ${b.at.join(' / ')} slot${b.at.length > 1 ? 's' : ''}; fitted at ${listed('—')}.`,
+                value: listed(''), expected: b.at.join(','), field: `${label} slot`, source: null, part: null, partIndex: null, rule: b.rule ? brief(b.rule, 240) : null });
         }
     }
     return out;
@@ -406,7 +421,7 @@ export function buildShip(registry, ship, { index = null, system = 'rt1', condit
     if (ship.modifierSources) Object.assign(out, shipModifiers(registry, withFacts, { index: idx, system, work }));
     if (ship.loadout) out.totals = shipTotals(ship, out.powerAdjustments ?? [], facts);
     out.findings = shipFindings(registry, ship, { index: idx, system, work, facts: ship.facts ? null : facts });
-    if (!ship.facts) for (const finding of builtInFindings(ship, facts)) if (!addFinding(out.findings, work, finding)) break;
+    if (!ship.facts) out.findings.push(...builtInFindings(ship, facts, work));
     if (isSpent(work)) out.findings.push({ kind: 'work_limit', limit: work.max });
     out.facts = facts;
     out.toggles = mergeToggles(seen, out.toggles ?? []);

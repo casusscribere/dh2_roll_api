@@ -834,3 +834,22 @@ test('a build holds at most so many refs a part, and names of at most so many ch
         assert.match(make({ name: ['X'] }, field).body.error, /name must be text/);
     }
 });
+
+test('a build is refused with an index that is no place in a list, or a location or ref too long', () => {
+    const make = (part, field) => dispatch('POST', '/api/encounter/new', { dsl: [RULES], ships: { a: { build: build({ [field]: [{ uid: 'x', name: 'X', kind: 'other', ...part }] }) } } });
+    for (const field of ['parts', 'modifierSources']) {
+        for (const index of [-1, 1.5, '3', { a: 1 }, 2 ** 53, true]) assert.match(make({ index }, field).body.error ?? '', new RegExp(`${field}\\[0\\]\\.index must be a whole number, 0 or more`), JSON.stringify(index));
+        for (const index of [undefined, null, 0, 12]) assert.equal(make({ index }, field).status, 200);
+        for (const key of ['location', 'ref']) {
+            assert.equal(make({ [key]: 'x'.repeat(MAX_NAME_LENGTH) }, field).status, 200);
+            assert.match(make({ [key]: 'x'.repeat(MAX_NAME_LENGTH + 1) }, field).body.error ?? '', new RegExp(`${field}\\[0\\]\\.${key} has 201 characters`));
+        }
+    }
+});
+
+test('derived findings of one kind on two parts of one name are told apart by their index', () => {
+    const extra = 'component "V" { meta { ref "inv:c" } on ship_build.VALIDATE then declare finding "odd" "Look" }';
+    const parts = [5, 0].map((index, i) => ({ uid: `m${i}`, name: 'Same Name', refs: ['inv:c'], index }));
+    const { findings } = apply(fresh({ extra, ship: build({ parts }) }), []);
+    assert.deepEqual(findings.map((f) => [f.kind, f.partIndex]), [['odd', 5], ['odd', 0]]);
+});

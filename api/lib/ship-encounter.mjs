@@ -17,7 +17,7 @@ import { CHECKPOINTS } from './pipeline.mjs';
 import {
     MAX_TICK_EVENTS, applyEffect, applyStatement, budgetSpent, createRun, isOpenEnded, own, recordEvent, newWork, runSpent, runUpkeep, startBudget, workSpent,
 } from './kernel.mjs';
-import { isSpent } from './ship-build.mjs';
+import { isPlace, isSpent } from './ship-build.mjs';
 import { FLAG_FIELDS, PART_FIELDS, actorRules, newShipActor, rederive } from './ship-actor.mjs';
 import { LOSS_POOLS, RELATION_ARCS, Registers } from './dsl/typed-modifiers.mjs';
 import { COMPONENT_STATES } from './dsl/vocabulary.mjs';
@@ -32,7 +32,8 @@ const BASES = ['campaign', 'book'];
 /** The most ships in one encounter, and the most effects in one request. */
 export const MAX_SHIPS = 50;
 export const MAX_EFFECTS = 200;
-/** The most refs one part or modifier source of a build may carry, and the most characters of its name and its uid. */
+/** The most refs one part or modifier source of a build may carry, and the most characters of its name, uid, location and
+ *  ref. */
 export const MAX_PART_REFS = 100;
 export const MAX_NAME_LENGTH = 200;
 
@@ -168,10 +169,13 @@ function checkBuild(build, what, entry) {
         if (!isBlank(refs)) atMost(listAt(refs, at).length, MAX_PART_REFS, at);
         if (!isBlank(refs)) refs.forEach((ref, j) => { if (typeof ref !== 'string') fail(`${at}[${j}] must be text (received ${show(ref)})`); });
     }
-    for (const field of ['parts', 'modifierSources']) for (const [i, entryOf] of (build[field] ?? []).entries()) for (const key of ['name', 'uid']) {
+    for (const field of ['parts', 'modifierSources']) for (const [i, entryOf] of (build[field] ?? []).entries()) for (const key of ['name', 'uid', 'location', 'ref']) {
         const text = entryOf[key], at = `${what}.${field}[${i}].${key}`;
-        if (key === 'name') optionalText(text, at);
+        if (key !== 'uid') optionalText(text, at);
         if (typeof text === 'string' && text.length > MAX_NAME_LENGTH) fail(`${at} has ${text.length} characters (at most ${MAX_NAME_LENGTH})`);
+    }
+    for (const field of ['parts', 'modifierSources']) for (const [i, { index }] of (build[field] ?? []).entries()) {
+        if (!isBlank(index) && !isPlace(index)) fail(`${what}.${field}[${i}].index must be a whole number, 0 or more (received ${show(index).slice(0, 80)})`);
     }
     // the engine reads a state whatever its case
     (build.parts ?? []).forEach(({ state }, i) => { if (!isBlank(state)) oneOf(typeof state === 'string' ? state.toLowerCase() : state, COMPONENT_STATES, `${what}.parts[${i}].state`); });
@@ -259,7 +263,7 @@ function derivedFindings(run) {
         if (f.kind === 'work_limit') continue;
         if (workSpent(run)) return [...told.values()];
         run.work.n += 1;
-        const part = f.uid !== undefined ? { uid: f.uid } : f.partIndex ?? { name: nameId(f.part) };
+        const part = f.uid !== undefined ? { uid: f.uid } : isPlace(f.partIndex) ? { index: nameId(f.partIndex) } : { name: nameId(f.part) };
         const key = JSON.stringify([actor, f.kind, part, ...[f.field, f.source, f.ref, f.rule].map(nameId)]);
         if (!told.has(key)) told.set(key, { ...f, actor, from: 'derived' });
     }
