@@ -20318,6 +20318,7 @@ talent "Strong Minded" tier 2 {
     list.push(finding);
     return true;
   }
+  var isPlace = (index) => Number.isSafeInteger(index) && index >= 0;
   var brief = (name, most = 80) => String(name).length > most ? `${String(name).slice(0, most)}\u2026` : name;
   var carriedRefs = (ship) => [...new Set([...ship.parts ?? [], ...ship.modifierSources ?? []].flatMap((p) => p.refs ?? []))];
   function runCarried(one2, ship, ctx) {
@@ -20484,14 +20485,12 @@ talent "Strong Minded" tier 2 {
     const f = facts ?? ship.facts ?? shipFacts(registry, ship, { index: all, system, work });
     const ctx = new RollContext({ rng: noDice, ship, system, work, part: null, findings: [], facts: f });
     (ship.parts ?? []).forEach((part, i) => {
-      ctx.part = { ...part, index: part.index ?? i };
+      ctx.part = { ...part, index: isPlace(part.index) ? part.index : i };
       for (const ref of refsOf(part)) runEffects(idx.bound.get(ref) ?? [], ctx);
     });
     ctx.part = null;
     runEffects(idx.unbound, ctx);
-    if (own2) {
-      for (const finding of builtInFindings(ship, f)) if (!addFinding(ctx.findings, work, finding)) break;
-    }
+    if (own2) ctx.findings.push(...builtInFindings(ship, f, work));
     const told = /* @__PURE__ */ new Map();
     for (const p of [...ship.parts ?? [], ...ship.modifierSources ?? []]) for (const ref of refsOf(p)) {
       const eff = all.params?.get(ref);
@@ -20508,23 +20507,32 @@ talent "Strong Minded" tier 2 {
         field: keyword,
         source: keyword,
         part: p.name ?? null,
-        partIndex: p.index ?? null,
+        partIndex: isPlace(p.index) ? p.index : null,
         rule: brief(eff.name, 240)
       })) return ctx.findings;
     }
     return ctx.findings;
   }
-  function builtInFindings(ship, facts) {
-    const out = [];
-    const parts = (ship.parts ?? []).filter((p) => !p.isHull);
+  var MAX_LISTED = 10;
+  function builtInFindings(ship, facts, work = null) {
+    const out = [], byRecord = /* @__PURE__ */ new Map();
+    if (!facts?.builtIns?.length) return out;
+    for (const p of ship.parts ?? []) {
+      if (p.isHull) continue;
+      if (!byRecord.has(p.ref)) byRecord.set(p.ref, []);
+      byRecord.get(p.ref).push(p);
+    }
+    const addTo = (finding) => addFinding(out, work, finding);
     const disabled = (p) => p.working === false || !!p.disabled || ["unpowered", "damaged", "destroyed"].includes(String(p.state ?? "").toLowerCase());
-    for (const b of facts?.builtIns ?? []) {
-      const mine = parts.filter((p) => p.ref === b.ref);
+    for (const b of facts.builtIns) {
+      if (isSpent(work)) return out;
+      const mine = byRecord.get(b.ref) ?? [];
+      if (work) work.n += 1 + mine.length;
       const working = mine.filter((p) => !disabled(p)).length;
-      const label = b.name ?? mine[0]?.name ?? b.ref;
-      const who = b.source ? String(b.source).replace(/^Special rule: /, "") : "Built in";
+      const label = brief(b.name ?? mine[0]?.name ?? b.ref, 200);
+      const who = b.source ? brief(String(b.source).replace(/^Special rule: /, "")) : "Built in";
       if (working < b.count) {
-        out.push({
+        addTo({
           kind: "built_in",
           message: `${who}: the hull comes with ${b.count} \xD7 ${label}${b.power != null ? ` (${b.power} Power each)` : ""}; this ship has ${working} working.`,
           value: working,
@@ -20533,21 +20541,25 @@ talent "Strong Minded" tier 2 {
           source: null,
           part: null,
           partIndex: null,
-          rule: b.rule ?? null
+          rule: b.rule ? brief(b.rule, 240) : null
         });
       }
       if (b.at?.length) {
         const wrong = mine.filter((p) => !b.at.includes(String(p.location ?? "").toLowerCase()));
-        if (wrong.length) out.push({
+        const listed = (none) => [
+          ...wrong.slice(0, MAX_LISTED).map((p) => brief(p.location || none)),
+          ...wrong.length > MAX_LISTED ? [`and ${wrong.length - MAX_LISTED} more`] : []
+        ].join(", ");
+        if (wrong.length) addTo({
           kind: "built_in",
-          message: `${who}: ${label} belongs in the ${b.at.join(" / ")} slot${b.at.length > 1 ? "s" : ""}; fitted at ${wrong.map((p) => p.location || "\u2014").join(", ")}.`,
-          value: wrong.map((p) => p.location ?? null).join(", "),
+          message: `${who}: ${label} belongs in the ${b.at.join(" / ")} slot${b.at.length > 1 ? "s" : ""}; fitted at ${listed("\u2014")}.`,
+          value: listed(""),
           expected: b.at.join(","),
           field: `${label} slot`,
           source: null,
           part: null,
           partIndex: null,
-          rule: b.rule ?? null
+          rule: b.rule ? brief(b.rule, 240) : null
         });
       }
     }
@@ -20649,9 +20661,7 @@ talent "Strong Minded" tier 2 {
     if (ship.modifierSources) Object.assign(out, shipModifiers(registry, withFacts, { index: idx, system, work }));
     if (ship.loadout) out.totals = shipTotals(ship, out.powerAdjustments ?? [], facts);
     out.findings = shipFindings(registry, ship, { index: idx, system, work, facts: ship.facts ? null : facts });
-    if (!ship.facts) {
-      for (const finding of builtInFindings(ship, facts)) if (!addFinding(out.findings, work, finding)) break;
-    }
+    if (!ship.facts) out.findings.push(...builtInFindings(ship, facts, work));
     if (isSpent(work)) out.findings.push({ kind: "work_limit", limit: work.max });
     out.facts = facts;
     out.toggles = mergeToggles(seen, out.toggles ?? []);
@@ -21720,10 +21730,13 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
         if (typeof ref !== "string") fail(`${at}[${j}] must be text (received ${show(ref)})`);
       });
     }
-    for (const field of ["parts", "modifierSources"]) for (const [i, entryOf] of (build[field] ?? []).entries()) for (const key of ["name", "uid"]) {
+    for (const field of ["parts", "modifierSources"]) for (const [i, entryOf] of (build[field] ?? []).entries()) for (const key of ["name", "uid", "location", "ref"]) {
       const text = entryOf[key], at = `${what}.${field}[${i}].${key}`;
-      if (key === "name") optionalText(text, at);
+      if (key !== "uid") optionalText(text, at);
       if (typeof text === "string" && text.length > MAX_NAME_LENGTH) fail(`${at} has ${text.length} characters (at most ${MAX_NAME_LENGTH})`);
+    }
+    for (const field of ["parts", "modifierSources"]) for (const [i, { index }] of (build[field] ?? []).entries()) {
+      if (!isBlank2(index) && !isPlace(index)) fail(`${what}.${field}[${i}].index must be a whole number, 0 or more (received ${show(index).slice(0, 80)})`);
     }
     (build.parts ?? []).forEach(({ state }, i) => {
       if (!isBlank2(state)) oneOf(typeof state === "string" ? state.toLowerCase() : state, COMPONENT_STATES, `${what}.parts[${i}].state`);
@@ -21796,7 +21809,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       if (f.kind === "work_limit") continue;
       if (workSpent(run)) return [...told.values()];
       run.work.n += 1;
-      const part = f.uid !== void 0 ? { uid: f.uid } : f.partIndex ?? { name: nameId(f.part) };
+      const part = f.uid !== void 0 ? { uid: f.uid } : isPlace(f.partIndex) ? { index: nameId(f.partIndex) } : { name: nameId(f.part) };
       const key = JSON.stringify([actor, f.kind, part, ...[f.field, f.source, f.ref, f.rule].map(nameId)]);
       if (!told.has(key)) told.set(key, { ...f, actor, from: "derived" });
     }
