@@ -492,3 +492,20 @@ test('a modifier item names the part it comes from, when that part has a uid', (
     assert.deepEqual(uids({ uid: 'g1', name: 'Gunnery deck' }), ['g1', 'g1']);
     assert.deepEqual(uids({ name: 'Gunnery deck' }), [undefined, undefined]);
 });
+
+test('a ship_build rule cannot roll dice: an error when it is compiled, and again if one is run', () => {
+    const refuse = (rule) => assert.throws(() => compile(rule), { name: 'DslError', message: /cannot roll dice \(rule "Odds/ });
+    refuse('ship "Odds" { on ship_build.DERIVED then set armour += 1d100 }');
+    refuse('ship "Odds" { on ship_build.BASE then set morale = 50 + 1d100 }');
+    refuse('ship "Odds" { on ship_build.COMPONENTS when chance(25) then set speed += 1 }');
+    refuse('ship "Odds" { on ship_build.COMPONENTS when 1d10 > 5 then set speed += 1 }');
+    refuse('ship "Odds" { on ship_build.MODIFIERS then modify loss("morale") -1 min 1d5 }');
+    refuse('ship "Odds" { on ship_build.VALIDATE then declare finding "odd" "Odd" value max(1, 1d5) }');
+    refuse('keyword "Odds" { modify stat("speed") = 1d5 }');
+    assert.ok(compile('keyword "Spiteful" { modify loss("morale") -1d5 }').length > 0);            // the die is data: the entry carries it
+    assert.ok(compile('ship "Fire" { on upkeep.ROUND_END when chance(50) then lose morale 1d5 }').length > 0);
+
+    const [eff] = compile('ship "Plain" { on ship_build.BASE then set speed = 1 }');
+    const registry = new Registry().add({ ...eff, apply: (ctx) => ctx.rng(6) });
+    assert.throws(() => buildShip(registry, { hull: { stats: null }, parts: [] }), /cannot roll dice/);
+});

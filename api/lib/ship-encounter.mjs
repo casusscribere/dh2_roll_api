@@ -14,7 +14,7 @@
  * `rules` in the signatures below = { dslKey, entry }: a compiled rule set and its key, as api-router.mjs keeps them.
  */
 import { CHECKPOINTS } from './pipeline.mjs';
-import { applyEffect, applyStatement, createRun, own, recordEvent, runUpkeep } from './kernel.mjs';
+import { applyEffect, applyStatement, budgetSpent, createRun, own, recordEvent, runUpkeep, startBudget } from './kernel.mjs';
 import { FLAG_FIELDS, PART_FIELDS, actorRules, newShipActor, rederive } from './ship-actor.mjs';
 import { LOSS_POOLS, RELATION_ARCS, Registers } from './dsl/typed-modifiers.mjs';
 import { COMPONENT_STATES } from './dsl/vocabulary.mjs';
@@ -26,6 +26,9 @@ import { POLICIES } from './policies.mjs';
 
 export const SHIP_ENCOUNTER_VERSION = 2;
 const BASES = ['campaign', 'book'];
+/** The most ships in one encounter, and the most effects in one request. */
+export const MAX_SHIPS = 50;
+export const MAX_EFFECTS = 200;
 
 export const isShipEncounter = (encounter) => encounter?.schemaVersion === SHIP_ENCOUNTER_VERSION || encounter?.kind === 'encounter';
 
@@ -43,6 +46,7 @@ function listAt(x, what) {
     if (!Array.isArray(x)) fail(`${what} must be an array (received ${show(x)?.slice(0, 80)})`);
     return x;
 }
+function atMost(n, most, what) { if (n > most) fail(`${what} has ${n} entries (at most ${most})`); }
 /** An object with no field outside `fields`. */
 function only(x, fields, what) {
     const extra = Object.keys(objectAt(x, what)).find((k) => !fields.includes(k));
@@ -86,14 +90,17 @@ function registeredAt(entry, kind, name, what) {
     return fail(`${what}: "${name}" is not a registered ${kind} (known: ${entry.registers[kind].map((e) => e.id).join(', ')})`);
 }
 
-/** The most circumstances an environment may list. */
+/** The most circumstances an environment, or a build, may list. */
 const MAX_CIRCUMSTANCES = 100;
+/** A list of circumstances, each kept once. */
+function circumstancesOf(given, entry, what) {
+    atMost(listAt(given, what).length, MAX_CIRCUMSTANCES, what);
+    given.forEach((c, i) => registeredAt(entry, 'circumstance', c, `${what}[${i}]`));
+    return [...new Set(given)];
+}
 function environmentOf(given, entry) {
     const { circumstances = [] } = only(given ?? {}, ['circumstances'], 'environment');
-    const n = listAt(circumstances, 'environment.circumstances').length;
-    if (n > MAX_CIRCUMSTANCES) fail(`environment.circumstances has ${n} entries (at most ${MAX_CIRCUMSTANCES})`);
-    circumstances.forEach((c, i) => registeredAt(entry, 'circumstance', c, `environment.circumstances[${i}]`));
-    return { circumstances: [...new Set(circumstances)] };
+    return { circumstances: circumstancesOf(circumstances, entry, 'environment.circumstances') };
 }
 
 function relationOf(key, given, actors) {
@@ -111,6 +118,12 @@ function relationOf(key, given, actors) {
 function seatOf(seat, holder, entry, what) {
     if (seat !== 'crew') registeredAt(entry, 'role', seat, what);
     return { crew_rating: numberAt(only(holder, ['crew_rating'], `${what}.${seat}`).crew_rating, `${what}.${seat}.crew_rating`) };
+}
+
+/** One switch of a ship. */
+function toggleOf(id, on, entry, what) {
+    registeredAt(entry, 'toggle', id, what);
+    return typeof on === 'boolean' ? on : fail(`${what}.${id} must be true or false (received ${show(on)})`);
 }
 
 /** The actor a request gives as the source of its effects, or null. */
@@ -131,33 +144,68 @@ function systemOf(system) {
     return system;
 }
 
-/** Refuse a build the engine cannot derive. */
-function checkBuild(build, what) {
+/** The key of a ship in an encounter's map of ships. */
+function shipKeyAt(key, what) {
+    if (!/^[\w-]+$/.test(key) || key === '__proto__') fail(`${what}: the key '${key}' may hold only letters, digits, '_' and '-'`);
+}
+/** Names that cannot key a part: a plain object has them already. */
+const NO_UIDS = ['__proto__', 'constructor', 'prototype'];
+
+/** Refuse a build (a copy) the engine cannot derive; its circumstances are kept once each. */
+function checkBuild(build, what, entry) {
+    for (const field of ['conditions', 'damaged']) if (!isBlank(build[field])) listAt(build[field], `${what}.${field}`).forEach((x, i) => nameAt(x, `${what}.${field}[${i}]`));
+    for (const field of ['circumstances', 'situations']) if (!isBlank(build[field])) build[field] = circumstancesOf(build[field], entry, `${what}.${field}`);
     for (const field of ['parts', 'modifierSources']) if (build[field] !== undefined) listAt(build[field], `${what}.${field}`).forEach((x, i) => objectAt(x, `${what}.${field}[${i}]`));
     const rating = build.crewRating ?? build.crew_rating;
     if (!isBlank(rating)) numberAt(rating, `${what}.crewRating`);
+    const taken = new Set();
+    for (const [i, { uid }] of (build.parts ?? []).entries()) {
+        if (isBlank(uid) || uid === '') continue;
+        const at = `${what}.parts[${i}].uid`;
+        if (NO_UIDS.includes(nameAt(uid, at))) fail(`${at}: '${uid}' cannot be a uid`);
+        if (taken.has(uid)) fail(`${at}: '${uid}' is taken`);
+        taken.add(uid);
+    }
 }
 
-/** Refuse a document the engine cannot run, with the path of what is wrong. `derived` is not looked at: it is never used. */
-function checkDocument(encounter, entry) {
-    objectAt(encounter, 'encounter');
-    if (encounter.schemaVersion !== SHIP_ENCOUNTER_VERSION || encounter.kind !== 'encounter') fail(`encounter must be a ship encounter (schemaVersion ${SHIP_ENCOUNTER_VERSION}, kind "encounter"); /api/encounter/new makes one`);
+const DOCUMENT_FIELDS = ['schemaVersion', 'kind', 'system', 'basis', 'round', 'dslKey', 'environment', 'relations', 'actors'];
+const SHIP_FIELDS = ['type', 'name', 'rules', 'build', 'derived', 'pools', 'components', 'statuses', 'counters', 'toggles', 'magazine', 'squadrons', 'seats', 'generatedUids'];
+/** Each entry of a map, as `read` makes it. */
+const mapped = (map, what, read) => Object.fromEntries(Object.entries(objectAt(map, what)).map(([key, value]) => [key, read(key, value)]));
+
+/** Check a document (a copy) all through, by the same checks `set` makes, with the path of what is wrong. What the engine
+ *  hands back always passes. `derived` is not looked at: it is never used. */
+function readDocument(encounter, entry) {
+    only(encounter, DOCUMENT_FIELDS, 'encounter');
     systemOf(encounter.system);
     oneOf(encounter.basis, BASES, 'encounter.basis');
     if (!Number.isInteger(encounter.round)) fail(`encounter.round must be a whole number (received ${show(encounter.round)})`);
-    for (const [key, actor] of Object.entries(objectAt(encounter.actors, 'encounter.actors'))) {
+    atMost(Object.keys(objectAt(encounter.actors, 'encounter.actors')).length, MAX_SHIPS, 'encounter.actors');
+    for (const [key, actor] of Object.entries(encounter.actors)) {
+        shipKeyAt(key, 'encounter.actors');
         const at = `encounter.actors.${key}`;
         if (objectAt(actor, at).type !== 'ship') fail(`${at}: only ships take part in this encounter (type ${show(actor.type)})`);
-        for (const field of ['build', 'pools', 'components', 'counters', 'toggles', 'seats']) objectAt(actor[field], `${at}.${field}`);
-        checkBuild(actor.build, `${at}.build`);
+        only(actor, SHIP_FIELDS, at);
+        nameAt(actor.name, `${at}.name`);
+        checkBuild(objectAt(actor.build, `${at}.build`), `${at}.build`, entry);
         (actor.build.parts ?? []).forEach((p, i) => nameAt(p.uid, `${at}.build.parts[${i}].uid`));
-        for (const pool of LOSS_POOLS) {
-            for (const [field, n] of Object.entries(only(actor.pools[pool], ['cur', 'max'], `${at}.pools.${pool}`))) if (n !== null) numberAt(n, `${at}.pools.${pool}.${field}`);
+        only(actor.pools, LOSS_POOLS, `${at}.pools`);
+        for (const name of LOSS_POOLS) {
+            const pool = only(actor.pools[name], ['cur', 'max'], `${at}.pools.${name}`);
+            for (const field of ['cur', 'max']) if (pool[field] !== null) numberAt(pool[field], `${at}.pools.${name}.${field}`);
         }
-        listAt(actor.statuses, `${at}.statuses`).forEach((s, i) => nameAt(s?.name, `${at}.statuses[${i}].name`));
+        actor.components = mapped(actor.components, `${at}.components`, (uid, state) => {
+            partAt(actor, uid, `${at}.components`);
+            return componentEdit(objectAt(state, `${at}.components.${uid}`), `${at}.components.${uid}`);
+        });
+        actor.statuses = statusList(actor.statuses, entry, `${at}.statuses`);
+        actor.counters = mapped(actor.counters, `${at}.counters`, (id, n) => numberAt(n, `${at}.counters.${id}`));
+        actor.toggles = mapped(actor.toggles, `${at}.toggles`, (id, on) => toggleOf(id, on, entry, `${at}.toggles`));
+        actor.seats = mapped(actor.seats, `${at}.seats`, (seat, holder) => seatOf(seat, holder, entry, `${at}.seats`));
+        listAt(actor.generatedUids ?? [], `${at}.generatedUids`);
     }
-    environmentOf(encounter.environment, entry);
-    for (const [key, relation] of Object.entries(objectAt(encounter.relations ?? {}, 'encounter.relations'))) relationOf(key, relation, encounter.actors);
+    encounter.environment = environmentOf(encounter.environment, entry);
+    encounter.relations = mapped(encounter.relations ?? {}, 'encounter.relations', (key, relation) => relationOf(key, relation, encounter.actors));
 }
 
 /**
@@ -166,10 +214,9 @@ function checkDocument(encounter, entry) {
  * with a `pool_capped` event.
  */
 function runOver(encounter, { dslKey, entry }, options = {}) {
-    checkDocument(encounter, entry);
+    if (encounter?.schemaVersion !== SHIP_ENCOUNTER_VERSION || encounter.kind !== 'encounter') fail(`encounter must be a ship encounter (schemaVersion ${SHIP_ENCOUNTER_VERSION}, kind "encounter"); /api/encounter/new makes one`);
     const run = createRun({ ...options, encounter, rules: actorRules(entry, encounter), system: encounter.system });
-    run.encounter.environment = environmentOf(run.encounter.environment, entry);
-    run.encounter.relations ??= {};
+    readDocument(run.encounter, entry);
     run.encounter.dslKey = dslKey;
     for (const key of Object.keys(run.encounter.actors)) {
         run.encounter.actors[key].derived = null;
@@ -184,14 +231,14 @@ const resultOf = ({ encounter, events, findings, undecided, log, rng }) =>
 
 // ---- new ------------------------------------------------------------------------------------------------------------
 /** A copy of a build whose parts all have a uid: one without gets `p1`, `p2`, …, passing over those taken. -> { build, generated: { uid: part name } } */
-function withUids(given, what) {
+function withUids(given, what, entry) {
     const build = structuredClone(objectAt(given, what));
-    checkBuild(build, what);
+    checkBuild(build, what, entry);
     const taken = new Set((build.parts ?? []).map((p) => p.uid));
     const generated = {};
     let n = 0;
     for (const part of build.parts ?? []) {
-        if (part.uid) { nameAt(part.uid, `${what}.parts: the uid of '${part.name ?? ''}'`); continue; }
+        if (part.uid) continue;
         do n += 1; while (taken.has(`p${n}`));
         part.uid = `p${n}`;
         generated[part.uid] = part.name ?? null;
@@ -208,14 +255,16 @@ export function newShipEncounter(body, { dslKey, entry }) {
     const environment = environmentOf(body.environment, entry);
     const ships = Object.entries(objectAt(body.ships, 'ships'));
     if (!ships.length) fail('ships must name at least one ship');
+    atMost(ships.length, MAX_SHIPS, 'ships');
     const encounter = { schemaVersion: SHIP_ENCOUNTER_VERSION, kind: 'encounter', system, basis, round: 1, dslKey, environment, relations: {}, actors: {} };
     const generatedUids = {};
     for (const [key, ship] of ships) {
-        if (!/^[\w-]+$/.test(key) || key === '__proto__') fail(`ships: the key '${key}' may hold only letters, digits, '_' and '-'`);
+        shipKeyAt(key, 'ships');
         only(ship, ['name', 'build', 'seats'], `ships.${key}`);
-        const { build, generated } = withUids(ship.build, `ships.${key}.build`);
+        const { build, generated } = withUids(ship.build, `ships.${key}.build`, entry);
         const name = isBlank(ship.name) ? key : nameAt(ship.name, `ships.${key}.name`);
         encounter.actors[key] = newShipActor(build, entry, { name, system, houseRules: basis === 'campaign', environment });
+        encounter.actors[key].generatedUids = Object.keys(generated);
         editMap(encounter.actors[key].seats, ship.seats ?? {}, `ships.${key}.seats`, (seat, holder) => seatOf(seat, holder, entry, `ships.${key}.seats`));
         if (Object.keys(generated).length) generatedUids[key] = generated;
     }
@@ -328,12 +377,17 @@ const APPLY_FIELDS = ['encounter', 'actor', 'source', 'relation', 'effects', 'in
 /** POST /api/encounter/apply -> { encounter, events, findings, undecided, log, rollTrace, unused } */
 export function applyToShip(body, rules, rng) {
     only(body, APPLY_FIELDS, 'the request');
+    atMost(listAt(body.effects, 'effects').length, MAX_EFFECTS, 'effects');
     const run = runOver(body.encounter, rules, { rng });
     run.inputs = inputsOf(body.inputs, actorAt(run.encounter, body.actor));
     const source = sourceOf(body.source, run.encounter);
     run.relation = relationGiven(body.relation, source, body.actor);
-    const effects = listAt(body.effects, 'effects').map((e, i) => readEffect(e, `effects[${i}]`, rules.entry));
-    for (const apply of effects) apply(run, body.actor, { source });
+    const effects = body.effects.map((e, i) => readEffect(e, `effects[${i}]`, rules.entry));
+    startBudget(run);
+    for (const apply of effects) {
+        if (budgetSpent(run)) break;
+        apply(run, body.actor, { source });
+    }
     return resultOf(run);
 }
 
@@ -359,12 +413,13 @@ function componentEdit(given, what) {
     return out;
 }
 
-function statusList(given, entry) {
+function statusList(given, entry, what = 'statuses') {
     const seen = new Set();
-    return listAt(given, 'statuses').map((s, i) => {
-        const at = `statuses[${i}]`;
+    return listAt(given, what).map((s, i) => {
+        const at = `${what}[${i}]`;
         const { name, severity = null, duration = null, location, decay } = only(s, ['name', 'severity', 'duration', 'location', 'decay'], at);
-        statusAt({ name, duration, location }, at, entry);
+        statusAt({ name, location }, at, entry);
+        optionalNumber(duration, `${at}.duration`);
         optionalNumber(severity, `${at}.severity`);
         optionalNumber(decay, `${at}.decay`, 0);
         if (seen.has(normName(name))) fail(`${at}: "${name}" is listed twice`);
@@ -373,14 +428,16 @@ function statusList(given, entry) {
     });
 }
 
-/** Give a ship another build. Its state in play stays, for the components that are still there. -> the uids generated */
+/** Give a ship another build. Its state in play stays, for the components whose uid the caller gave in both. -> the uids generated */
 function replaceBuild(run, key, given, entry) {
     const actor = run.encounter.actors[key];
-    const { build, generated } = withUids(given, 'build');
+    const { build, generated } = withUids(given, 'build', entry);
     const { system, basis, environment } = run.encounter;
     const fresh = newShipActor(build, entry, { name: actor.name, system, houseRules: basis === 'campaign', environment });
     actor.build = fresh.build;
-    const aboard = new Set((build.parts ?? []).map((p) => p.uid));
+    // a uid made up for one build says nothing about the part that has it in another
+    const aboard = new Set((build.parts ?? []).map((p) => p.uid).filter((uid) => !Object.hasOwn(generated, uid) && !actor.generatedUids?.includes(uid)));
+    actor.generatedUids = Object.keys(generated);
     actor.components = Object.fromEntries(Object.entries(actor.components).filter(([uid]) => aboard.has(uid)));
     // a pool the old build did not have starts full; one the new build does not have is gone
     for (const pool of LOSS_POOLS) if (actor.pools[pool].cur === null || fresh.pools[pool].max === null) actor.pools[pool] = fresh.pools[pool];
@@ -411,10 +468,7 @@ export function setShipEncounter(body, rules) {
     const actor = given('actor') ? actorAt(encounter, body.actor) : null;
     if (edits.some((field) => field !== 'seats' && field !== 'pools')) stale.add(body.actor);
     if (given('build')) generated = replaceBuild(run, body.actor, body.build, entry);
-    if (given('toggles')) editMap(actor.toggles, body.toggles, 'toggles', (id, on) => {
-        registeredAt(entry, 'toggle', id, 'toggles');
-        return typeof on === 'boolean' ? on : fail(`toggles.${id} must be true, false or null (received ${show(on)})`);
-    });
+    if (given('toggles')) editMap(actor.toggles, body.toggles, 'toggles', (id, on) => toggleOf(id, on, entry, 'toggles'));
     if (given('components')) for (const [uid, edit] of Object.entries(objectAt(body.components, 'components'))) {
         partAt(actor, uid, 'components');
         actor.components[uid] = { ...own(actor.components, uid), ...componentEdit(edit, `components.${uid}`) };

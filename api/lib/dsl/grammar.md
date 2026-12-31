@@ -416,6 +416,9 @@ authoritative, always-current list lives in `lib/dsl/docs.mjs`, served at
 
 **`chance(n)` rolls a die.** It rolls a d100 with the engine RNG and is true when
 the roll is `n` or less; the die shows in the roll trace with the label `chance`.
+A `ship_build.*` rule may not roll: a ship is derived again on every call and must come
+out the same. `chance` or a dice literal there is a load-time error; only the value of
+a `modify` may be a die, which the entry carries and play rolls.
 Every evaluation rolls again, and `and` / `or` skip the roll when their left side
 already decides:
 

@@ -4,8 +4,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { dispatch, MAX_SHIP_ENTRIES, _SHIP_RULES } from '../lib/api-router.mjs';
-import { EFFECT_RECORDS } from '../lib/ship-encounter.mjs';
-import { effectKinds } from '../lib/kernel.mjs';
+import { EFFECT_RECORDS, MAX_SHIPS } from '../lib/ship-encounter.mjs';
+import { effectKinds, MAX_RUN_EVENTS } from '../lib/kernel.mjs';
 
 const RULES = `
 package "test.encounter" { system "rt2" }
@@ -200,6 +200,8 @@ test('apply refuses an unknown actor, input, field and document', () => {
     bad({ encounter: { ...encounter, schemaVersion: 1 } }, /must be a ship encounter/);
     bad({ encounter: { ...encounter, actors: { a: { type: 'character' } } } }, /encounter\.actors\.a: only ships/);
     bad({ encounter: { ...encounter, actors: { a: { ...encounter.actors.a, pools: {} } } } }, /actors\.a\.pools\.morale must be an object/);
+    for (const dsl of ['garbage {', [7], {}, null]) bad({ dsl }, /dsl must be an array of rule texts/);
+    refused('new', { dsl: 'garbage {', dslKey: encounter.dslKey, ships: { a: { build: build() } } }, /dsl must be an array of rule texts/);
 });
 
 test('a forced die that is never rolled is listed as unused', () => {
@@ -307,6 +309,76 @@ test('the dice of one effect, and of one request, have a limit', () => {
     refused('apply', { encounter, actor: 'a', effects: Array(101).fill('lose morale 100d6') }, /more than 10000 dice/);
 });
 
+test('the state of play in a document is checked as `set` checks it, on every route', () => {
+    const encounter = fresh({ extra: 'register counter { "hits" }\nregister status { "Lamed" }\nregister toggle { "silent" }\nregister role { "helm" }\nregister circumstance { "fog" }\n' });
+    const bad = (change, match) => {
+        const doc = structuredClone(encounter);
+        change(doc.actors.a, doc);
+        for (const [route, more] of [['apply', { actor: 'a', effects: [] }], ['set', {}], ['tick', {}]]) refused(route, { encounter: doc, ...more }, match);
+    };
+    bad((a) => { a.counters = { hits: 'x' }; }, /encounter\.actors\.a\.counters\.hits must be a number/);
+    bad((a) => { a.components = { zz: { state: 'damaged' } }; }, /encounter\.actors\.a\.components: .*no component "zz"/);
+    bad((a) => { a.components = { a1: { state: 'bent' } }; }, /actors\.a\.components\.a1\.state: unknown value "bent"/);
+    bad((a) => { a.components = { a1: { foo: 1 } }; }, /actors\.a\.components\.a1 has an unknown field 'foo'/);
+    bad((a) => { a.components = { a1: 'x' }; }, /actors\.a\.components\.a1 must be an object/);
+    bad((a) => { a.components = { a1: null }; }, /actors\.a\.components\.a1 must be an object/);
+    bad((a) => { a.pools.hull = { cur: 1, max: 1 }; }, /actors\.a\.pools has an unknown field 'hull'/);
+    bad((a) => { a.pools.morale = { cur: 'x', max: 100 }; }, /actors\.a\.pools\.morale\.cur must be a number/);
+    bad((a) => { a.pools.morale = { cur: 5 }; }, /actors\.a\.pools\.morale\.max must be a number/);
+    bad((a) => { a.statuses = [{ name: 'Lamed', duration: '1' }]; }, /actors\.a\.statuses\[0\]\.duration must be a number/);
+    bad((a) => { a.statuses = [{ name: 'Lamed', severity: 'x' }]; }, /actors\.a\.statuses\[0\]\.severity must be a number/);
+    bad((a) => { a.statuses = [{ name: 'Lamed', onPass: [] }]; }, /actors\.a\.statuses\[0\] has an unknown field 'onPass'/);
+    bad((a) => { a.toggles = { silent: 'yes' }; }, /actors\.a\.toggles\.silent must be true or false/);
+    bad((a) => { a.seats = { helm: 40 }; }, /actors\.a\.seats\.helm must be an object/);
+    bad((a) => { a.ledger = {}; }, /encounter\.actors\.a has an unknown field 'ledger'/);
+    bad((a, doc) => { doc.weather = 1; }, /encounter has an unknown field 'weather'/);
+    bad((a) => { a.build.conditions = 'x'; }, /actors\.a\.build\.conditions must be an array/);
+    bad((a) => { a.build.parts[1].uid = 'a1'; }, /build\.parts\[1\]\.uid: 'a1' is taken/);
+    for (const uid of ['__proto__', 'constructor', 'prototype']) bad((a) => { a.build.parts[0].uid = uid; }, new RegExp(`parts\\[0\\]\\.uid: '${uid}' cannot be a uid`));
+});
+
+test('the lists of a build are lists of names; its circumstances are held to the environment\'s limits', () => {
+    const extra = 'register circumstance { "fog" }\n';
+    const bad = (more, match) => refused('new', { dsl: [RULES + extra], ships: { a: { build: build(more) } } }, match);
+    bad({ conditions: 'x' }, /ships\.a\.build\.conditions must be an array/);
+    bad({ damaged: 5 }, /ships\.a\.build\.damaged must be an array/);
+    bad({ damaged: [5] }, /ships\.a\.build\.damaged\[0\] must be a name/);
+    for (const field of ['circumstances', 'situations']) {
+        bad({ [field]: 7 }, new RegExp(`ships\\.a\\.build\\.${field} must be an array`));
+        bad({ [field]: Array(101).fill('fog') }, new RegExp(`build\\.${field} has 101 entries \\(at most 100\\)`));
+        bad({ [field]: ['fgo'] }, /"fgo" is not a registered circumstance/);
+        assert.deepEqual(fresh({ extra, ship: build({ [field]: ['fog', 'fog'] }) }).actors.a.build[field], ['fog']);
+    }
+    bad({ parts: [{ uid: 'constructor', name: 'X' }] }, /parts\[0\]\.uid: 'constructor' cannot be a uid/);
+});
+
+test('every document the engine hands back is one it takes: a rule cannot leave a status that is no status', () => {
+    const extra = 'ship "Odd" { on upkeep.ROUND_END then apply_status "Loud" value "very"; apply_status "There" location true; apply_status "Brief" duration 0; apply_status "Fine" value 2 }\n';
+    const { encounter, findings } = ok('tick', { encounter: fresh({ extra }) });
+    assert.deepEqual(encounter.actors.a.statuses.map((s) => s.name), ['Brief', 'Fine']);
+    assert.deepEqual(findings[0], { kind: 'bad_amount', actor: 'a', status: 'Loud', field: 'severity', amount: 'very' });
+    assert.deepEqual(findings[1], { kind: 'bad_amount', actor: 'a', status: 'There', field: 'location', amount: true });
+    assert.deepEqual(ok('tick', { encounter }).encounter.actors.a.statuses.map((s) => s.name), ['Brief', 'Fine']);
+});
+
+test('a ship is derived the same each time: a build rule cannot roll', () => {
+    const load = (rule) => refused('new', { dsl: [RULES + rule], ships: { a: { build: build() } } }, /cannot roll dice \(rule "Odds"\)/);
+    load('ship "Odds" { on ship_build.DERIVED then set armour += 1d100 }');
+    load('ship "Odds" { on ship_build.BASE then set morale = 1d100 }');
+    const encounter = fresh();
+    const [one, two, three] = [1, 2, 3].map(() => apply(encounter, [], { seed: 1 }).encounter.actors.a.derived);
+    assert.deepEqual([two, three], [one, one]);
+});
+
+test('an apply takes at most 200 effects, and stops at the event limit with a finding', () => {
+    const encounter = fresh({ extra: CHAIN });
+    refused('apply', { encounter, actor: 'a', effects: Array(201).fill('lose morale 0') }, /effects has 201 entries \(at most 200\)/);
+    assert.equal(apply(encounter, Array(200).fill('lose morale 0')).findings.length, 0);
+    const out = apply(encounter, Array(200).fill('lose integrity 1'));
+    assert.equal(out.events.length, MAX_RUN_EVENTS);
+    assert.deepEqual(out.findings, [{ kind: 'event_limit', limit: MAX_RUN_EVENTS }]);
+});
+
 // --- set -------------------------------------------------------------------------
 const set = (encounter, more) => ok('set', { encounter, ...more });
 
@@ -325,7 +397,7 @@ test('set edits a component, derives the ship again, and shows a pool the edit b
 });
 
 test('set edits statuses, toggles and the environment, and derivation follows each', () => {
-    const extra = `register circumstance { "fog" }\nregister toggle { "silent" }\nregister status { "Lamed" }
+    const extra = `register circumstance { "fog", "own" }\nregister toggle { "silent" }\nregister status { "Lamed" }
 ship "Limp" { on ship_build.DERIVED when has_condition("Lamed") then set speed += 0 - condition_severity("Lamed") }
 ship "Quiet" { on ship_build.DERIVED when toggle("silent", false) then set detection += 1 }
 ship "Blind" { on ship_build.DERIVED when has_circumstance("murk") then set detection += 0 - 3 }
@@ -374,6 +446,16 @@ test('set gives a ship another build and keeps its state in play', () => {
     assert.deepEqual(hulk.pools.integrity, { cur: null, max: null });
 });
 
+test('a part whose uid was made up does not hand its damage to a part of another build', () => {
+    const parts = (...names) => names.map((name) => (name.includes(':') ? { uid: name.split(':')[0], name: name.split(':')[1], refs: [] } : { name, refs: [] }));
+    const encounter = fresh({ ship: build({ parts: parts('Pump', 'k:Kept') }) });
+    assert.deepEqual(encounter.actors.a.generatedUids, ['p1']);
+    const hurt = set(encounter, { actor: 'a', components: { p1: { state: 'damaged' }, k: { onFire: true } } }).encounter;
+    const swap = (...names) => set(hurt, { actor: 'a', build: build({ parts: parts(...names) }) }).encounter.actors.a;
+    assert.deepEqual([swap('Lamp', 'k:Kept').components, swap('Lamp', 'k:Kept').generatedUids], [{ k: { onFire: true } }, ['p1']]);
+    assert.deepEqual([swap('p1:Lamp').components, swap('p1:Lamp').generatedUids], [{}, []]);       // made up in the one, given in the other
+});
+
 test('set refuses what is not there, and names it', () => {
     const encounter = fresh({ extra: 'register circumstance { "fog" }\nregister toggle { "silent" }\nregister role { "helm" }\nregister status { "Lamed" }\n' });
     const bad = (more, match) => refused('set', { encounter, actor: 'a', ...more }, match);
@@ -388,7 +470,7 @@ test('set refuses what is not there, and names it', () => {
     bad({ components: { a1: { state: 'bent' } } }, /state: unknown value "bent"/);
     bad({ components: { a1: { burning: true } } }, /unknown field 'burning'/);
     bad({ toggles: { silnt: true } }, /"silnt" is not a registered toggle/);
-    bad({ toggles: { silent: 1 } }, /toggles\.silent must be true, false or null/);
+    bad({ toggles: { silent: 1 } }, /toggles\.silent must be true or false/);
     bad({ seats: { hlm: { crew_rating: 3 } } }, /"hlm" is not a registered role/);
     bad({ seats: { crew: { rating: 3 } } }, /unknown field 'rating'/);
     bad({ statuses: [{ name: 'Lame' }] }, /"Lame" is not a registered status/);
@@ -430,6 +512,30 @@ test('a tick runs all four upkeep checkpoints, once a ship each, in order', () =
     assert.deepEqual(events.filter((e) => e.kind !== 'counter').map((e) => [e.actor, e.amount ?? e.kind]),
         [['a', 1], ['b', 1], ['a', 2], ['b', 2], ['a', 'expired'], ['a', 3], ['b', 3], ['a', 4], ['b', 4]]);
     assert.deepEqual([encounter.actors.a.counters.step, encounter.actors.b.counters.step], [4, 4]);
+});
+
+test('each ship has an event budget of its own at each step of a tick', () => {
+    const steps = ['ROUND_END', 'TURN_END', 'ROUND_START', 'TURN_START'];
+    const all = `register counter { "step" }\n` + steps.map((s) => `ship "At ${s}" { on upkeep.${s} then set counter "step" += 1; lose morale 1; lose population 1 }\n`).join('');
+    const fleet = Object.fromEntries(Array.from({ length: MAX_SHIPS }, (_, i) => [`s${i}`, { build: build() }]));
+    const { encounter } = ok('new', { dsl: [RULES + all], ships: fleet });
+    const out = ok('tick', { encounter });
+    assert.deepEqual(new Set(Object.values(out.encounter.actors).map((a) => JSON.stringify([a.counters.step, a.pools.morale.cur]))), new Set(['[4,96]']));
+    assert.deepEqual([out.events.length, out.findings], [MAX_SHIPS * 12, []]);
+    assert.ok(out.log.every((l) => l.actor in fleet));
+    assert.equal(out.log.filter((l) => l.actor === 's49' && l.effect).length, 4);
+    refused('new', { dsl: [RULES], ships: { ...fleet, more: { build: build() } } }, /ships has 51 entries \(at most 50\)/);
+    refused('tick', { encounter: { ...encounter, actors: { ...encounter.actors, more: encounter.actors.s0 } } }, /encounter\.actors has 51 entries \(at most 50\)/);
+
+    const runaway = `roll_table "Swarm" { die 1d5 1-5: "More" then ${Array(9).fill('lose morale 0').join('; ')}; roll_on "Swarm"; roll_on "Swarm" }
+ship "Wild" { on upkeep.ROUND_END when has_condition("Wild") then roll_on "Swarm" }
+ship "Calm" { on upkeep.ROUND_END when not has_condition("Wild") then lose morale 1 }
+ship "Late" { on upkeep.TURN_END then lose population 1 }\n`;
+    const wild = set(fresh({ extra: runaway }), { actor: 'a', statuses: [{ name: 'Wild' }] }).encounter;
+    const ran = ok('tick', { encounter: wild });
+    assert.equal(ran.events.filter((e) => e.actor === 'a').length, MAX_RUN_EVENTS + 1);
+    assert.deepEqual(ran.findings.filter((f) => f.kind === 'event_limit'), [{ kind: 'event_limit', limit: MAX_RUN_EVENTS, actor: 'a', checkpoint: 'upkeep.ROUND_END' }]);
+    assert.deepEqual([cur(ran.encounter, 'morale', 'b'), cur(ran.encounter, 'population'), cur(ran.encounter, 'population', 'b')], [99, 99, 99]);
 });
 
 test('a status applied during a tick starts to count down at the next', () => {

@@ -25,7 +25,8 @@ import { MAX_DICE, d } from './dice.mjs';
 
 /** A chain holds at most this many changes, the first included. */
 export const MAX_CHAIN_DEPTH = 8;
-/** A run applies no further effect once it has this many events, however widely its chains branch. */
+/** A run applies no further effect once it has this many events, however widely its chains branch. In a tick each ship has
+ *  as many at each checkpoint (`startBudget`). */
 export const MAX_RUN_EVENTS = 200;
 
 /**
@@ -42,7 +43,17 @@ export const MAX_RUN_EVENTS = 200;
  * relation the encounter declares, for this run only.
  */
 export function createRun({ encounter, rules, rng = Math.random, system = 'dh2', inputs = {}, relation = null }) {
-    return { encounter: structuredClone(encounter), events: [], log: [], findings: [], undecided: [], rng, system, rules, inputs, relation };
+    return { encounter: structuredClone(encounter), events: [], log: [], findings: [], undecided: [], rng, system, rules, inputs, relation, budget: { from: 0, where: {} } };
+}
+
+/** Count the events of a run from here: another MAX_RUN_EVENTS may follow. `where` ({ actor, checkpoint }) goes on the finding. */
+export function startBudget(run, where = {}) { run.budget = { from: run.events.length, where }; }
+/** Are the run's events used up? If so a finding says it, once for each budget. */
+export function budgetSpent(run) {
+    if (run.events.length - run.budget.from < MAX_RUN_EVENTS) return false;
+    if (!run.budget.told) run.findings.push({ kind: 'event_limit', limit: MAX_RUN_EVENTS, ...run.budget.where });
+    run.budget.told = true;
+    return true;
 }
 
 const isAmount = (n) => Number.isFinite(n) && n >= 0;
@@ -52,7 +63,7 @@ export const own = (table, key) => (table && Object.hasOwn(table, key) ? table[k
 /** How many changes led to the one whose parent is this event. */
 function depthUnder(run, parent) {
     let depth = 0;
-    for (let id = parent; id !== null; id = run.events.find((e) => e.id === id)?.parent ?? null) depth += 1;
+    for (let id = parent; id !== null; id = run.events[id.slice(1) - 1]?.parent ?? null) depth += 1;     // e7 is the seventh
     return depth;
 }
 
@@ -201,14 +212,17 @@ function runRules(run, checkpoint, actorKey, event, change, { source, chain, rep
             afterEach(change);
         },
     }));
+    const logged = run.log.length;
     runCheckpoint({ at: () => guarded }, checkpoint, ctx);
+    for (const entry of run.log.slice(logged)) entry.actor = actorKey;
     for (const e of ctx.effects) run.log.push({ checkpoint, actor: actorKey, report: e.name, text: e.effect });
     return { fired, raised, replacedBy };
 }
 
 /** Run the rules that reach the actor at an upkeep checkpoint, all on the state as the phase found it, then apply what they
- *  raised, in order. `source`: the key of the actor their effects count as coming from, if any. */
+ *  raised, in order, with an event budget of its own. `source`: the key of the actor their effects count as coming from, if any. */
 export function runUpkeep(run, checkpoint, actorKey, { source = null } = {}) {
+    startBudget(run, { actor: actorKey, checkpoint });
     const { raised } = runRules(run, checkpoint, actorKey, null, null, { source, chain: [], replaced: [], indirect: false });
     for (const { record, by, ...from } of raised) applyEffect(run, actorKey, record, { source, chain: [by], ...from });
 }
@@ -307,6 +321,12 @@ function changeStatus(run, actorKey, effect, opts) {
     }
     const gaining = kind === 'status';
     const entry = { name, severity: effect.value ?? null, duration: effect.duration ?? null, ...(effect.location != null ? { location: effect.location } : {}) };
+    // a rule may compute these from anything; what is no number would never count down, and no route would take it back
+    const bad = (field) => !Number.isFinite(entry[field]) && !(field === 'location' && typeof entry[field] === 'string');
+    for (const field of ['severity', 'duration', 'location']) if ((entry[field] ?? null) !== null && bad(field)) {
+        run.findings.push({ kind: 'bad_amount', actor: actorKey, status: name, field, amount: entry[field] });
+        return null;
+    }
     const at = actor.statuses.findIndex((s) => normName(s.name) === normName(name));
     const had = at >= 0, old = actor.statuses[at];
     const event = recordEvent(run, actorKey, kind, { ...(gaining ? { ...entry, reason: effect.reason ?? null } : { name }), had }, opts);
@@ -446,10 +466,7 @@ export function applyEffect(run, actorKey, effect, { source = null, parent = nul
         run.findings.push({ kind: 'unknown_effect', actor: actorKey, effect: effect.kind });
         return null;
     }
-    if (run.events.length >= MAX_RUN_EVENTS) {
-        if (!run.findings.some((f) => f.kind === 'event_limit')) run.findings.push({ kind: 'event_limit', limit: MAX_RUN_EVENTS });
-        return null;
-    }
+    if (budgetSpent(run)) return null;
     if (depthUnder(run, parent) >= MAX_CHAIN_DEPTH) {
         chainStopped(run, actorKey, effect, chain);
         return null;

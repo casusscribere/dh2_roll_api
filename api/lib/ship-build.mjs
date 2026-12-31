@@ -31,6 +31,9 @@ import { emptyShipFacts } from './dsl/vocabulary.mjs';
 import { evalCondition } from './dsl/typed-modifiers.mjs';
 export { evalCondition, selectModifiers } from './dsl/typed-modifiers.mjs';
 
+/** The rng of every context here: the compiler refuses a ship_build rule that rolls, and this stops one that got past it. */
+const noDice = () => { throw new Error('A ship_build rule cannot roll dice'); };
+
 const BASE_STATS = ['speed', 'manoeuvrability', 'detection', 'armour', 'turrets', 'integrity'];
 
 /** Index a registry's COMPONENTS effects by their `meta { ref }` (bound) — unbound ones run for every part. */
@@ -71,7 +74,7 @@ function runCarried(one, ship, ctx) {
  */
 export function shipFacts(registry, ship, { index = null, system = 'rt1' } = {}) {
     const idx = (index ?? indexShipRules(registry)).hull;
-    const ctx = new RollContext({ ship, system, part: null, shipFactsOut: emptyShipFacts() });
+    const ctx = new RollContext({ rng: noDice, ship, system, part: null, shipFactsOut: emptyShipFacts() });
     runEffects(idx.unbound, ctx);
     const holders = [...(ship.parts ?? []), ...(ship.modifierSources ?? [])];
     for (const ref of carriedRefs(ship)) {
@@ -203,7 +206,7 @@ export function shipModifiers(registry, ship, { index = null, system = 'rt1' } =
     const seen = [];
     const from = sourceParts(ship);
     for (const src of ship.modifierSources ?? []) {
-        const ctx = new RollContext({ ship, system, part: src, declaredModifiers: [], facts, togglesSeen: seen });
+        const ctx = new RollContext({ rng: noDice, ship, system, part: src, declaredModifiers: [], facts, togglesSeen: seen });
         runEffects(idx.unbound, ctx);
         for (const ref of src.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
         const items = ctx.declaredModifiers;
@@ -243,7 +246,7 @@ export function shipFindings(registry, ship, { index = null, system = 'rt1', fac
     const idx = all.validate;
     const own = !ship.facts && !facts;                       // facts from this ship's own parts: check its built-ins too
     const f = facts ?? ship.facts ?? shipFacts(registry, ship, { index: all, system });
-    const ctx = new RollContext({ ship, system, part: null, findings: [], facts: f });
+    const ctx = new RollContext({ rng: noDice, ship, system, part: null, findings: [], facts: f });
     (ship.parts ?? []).forEach((part, i) => {
         ctx.part = { ...part, index: part.index ?? i };
         for (const ref of part.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
@@ -332,7 +335,7 @@ export function buildShip(registry, ship, { index = null, system = 'rt1', condit
     const base = { shields: null, morale: null, population: null };
     for (const k of BASE_STATS) base[k] = stats && typeof stats[k] === 'number' ? stats[k] : null;
 
-    const ctx = new RollContext({ ship, system, shipStats: base, shipContributions: [], shipFolded: false, part: null,
+    const ctx = new RollContext({ rng: noDice, ship, system, shipStats: base, shipContributions: [], shipFolded: false, part: null,
         collectConditional: conditional, facts, togglesSeen: seen });
     runCarried(idx.base, ship, ctx);                          // e.g. Morale and Crew Population start at 100
     // BASE contributions with no part are the base itself
@@ -349,7 +352,7 @@ export function buildShip(registry, ship, { index = null, system = 'rt1', condit
     ctx.collectConditional = false;
     const contributions = ctx.shipContributions;
     const derived = (line) => {
-        const d = new RollContext({ ship, system, shipStats: { ...line }, shipContributions: [], shipFolded: true, part: null,
+        const d = new RollContext({ rng: noDice, ship, system, shipStats: { ...line }, shipContributions: [], shipFolded: true, part: null,
             shipCounted: line._counted ?? [], facts, togglesSeen: seen });
         runCarried(idx.derived, ship, d);
         return d.shipStats;

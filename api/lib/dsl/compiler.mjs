@@ -145,6 +145,10 @@ function checkLooseBranches(branches, where) {
     checkBranches(branches, where);
 }
 
+/** Does an AST roll a die when it is evaluated? The die a `modify` carries is data ({ count, sides }), no such node. */
+const rollsDice = (x) => !!x && typeof x === 'object'
+    && (x.type === 'Dice' || (x.type === 'Call' && x.name === 'chance') || Object.values(x).some(rollsDice));
+
 /**
  * Compile one Rule AST node into an array of Effects — one per `when … then …`
  * branch. All branches of a rule share the same `ruleId` (so the UI can toggle
@@ -157,6 +161,11 @@ export function compileRule(rule, pkg = null, registers = NO_REGISTERS) {
     const checkpoint = rule.on?.startsWith('attack.') ? rule.on.slice('attack.'.length) : rule.on;
     if (!KNOWN_CHECKPOINTS.has(checkpoint)) {
         throw new DslError(`Unknown checkpoint '${rule.on}' in rule "${rule.name}"`, rule.line, rule.col);
+    }
+
+    // A ship is derived from its build again and again, and must come out the same each time.
+    if (checkpoint.startsWith('ship_build.') && rollsDice(rule.branches)) {
+        throw new DslError(`A rule at ${rule.on} cannot roll dice (rule "${rule.name}"): only \`modify …\` may carry a die, as its value`, rule.line, rule.col);
     }
 
     // Typed modifiers (`modify`, `note`): a branch that uses them uses nothing else; its play conditions (aboard,

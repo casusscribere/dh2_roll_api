@@ -168,9 +168,14 @@ function shipRoute(body) {
     return { dslKey, ...r };
 }
 
+/** The encounter routes take `dsl` as an array of texts or not at all; anything else is no request for the cached rules. */
+function checkDsl({ dsl }) {
+    if (dsl !== undefined && !(Array.isArray(dsl) && dsl.every((text) => typeof text === 'string'))) throw new Error('dsl must be an array of rule texts');
+}
 /** The rule set of a ship encounter, for a request that carries one: the rules it sends again (`dsl`), else those its
  *  document names. The ships' sizes are checked first. -> { dslKey, entry } */
 function encounterRules(body) {
+    checkDsl(body);
     for (const [key, actor] of Object.entries(body.encounter?.actors ?? {})) checkShipSize(actor?.build, `encounter.actors.${key}.build`);
     checkShipSize(body.build, 'build');
     const [dslKey, entry] = shipRules({ dsl: body.dsl, dslKey: body.encounter?.dslKey });
@@ -310,6 +315,7 @@ const POST = {
     },
     // Ship encounters (version 2 documents, ship-encounter.mjs): make one, apply effects through the kernel, edit it.
     '/api/encounter/new': (body) => {
+        checkDsl(body);
         for (const [key, ship] of Object.entries(body.ships ?? {})) checkShipSize(ship?.build, `ships.${key}.build`);
         const [dslKey, entry] = shipRules(body);
         return newShipEncounter(body, { dslKey, entry });
