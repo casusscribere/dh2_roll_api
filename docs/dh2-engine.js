@@ -1368,7 +1368,7 @@
     { name: "cause", type: "string", summary: 'ship_change: the cause a loss names (`lose morale 2 cause "fire"`); "" if none. Scope: change.', scopes: {
       change: (c) => String(c.change?.cause ?? "")
     } },
-    { name: "to", type: "string", summary: `ship_change: what the change leads to: the component's new state ("damaged"), or the name of the status or counter; "" if none of these. A status and a counter may share a name, so test change.kind too: change.kind == "counter" and change.to == "hits". Scope: change.`, scopes: {
+    { name: "to", type: "string", summary: `ship_change: what the change leads to: the component's new state ("damaged") or the flag it gains ("on_fire"), or the name of the status or counter; "" if none of these. A status and a counter may share a name, so test change.kind too: change.kind == "counter" and change.to == "hits". Scope: change.`, scopes: {
       change: (c) => String(c.change?.to ?? "")
     } },
     { name: "flag", type: "string", summary: 'ship_change: the component flag that changes ("on_fire", "depressurised", "disabled"); "" if none. Scope: change.', scopes: {
@@ -1845,6 +1845,24 @@
       }
     }
   };
+  var EFFECT_ACTIONS = ["lose", "restore", "component", "set_counter", "apply_status", "clear_status", "roll_on", "require_test"];
+  var SHIP_ONLY_ACTIONS = /* @__PURE__ */ new Set(["lose", "restore", "component", "set_counter"]);
+  var INTERCEPTS = { cancel_change: "cancel change", reduce_change: "reduce change", set_change: "set change", replace_change: "replace change" };
+  var SHIP_ACTIONS2 = /* @__PURE__ */ new Set([...EFFECT_ACTIONS, ...Object.keys(INTERCEPTS), "emit", "declare_finding", "suppress"]);
+  function verbOf(a) {
+    if (a.action === "set_slot") return `set ${a.slot}`;
+    if (a.action === "set_flag") return `flag ${a.flag}`;
+    return /^(add|set|cancel)_modifier$|^set_counter$|^declare_/.test(a.action) ? a.action.replace("_", " ") : INTERCEPTS[a.action] ?? a.action;
+  }
+  function shipInstead(a) {
+    if (a.action === "declare_damage") {
+      const { type, value, count, sides } = a.value ?? {};
+      return `lose integrity ${type === "Number" ? value : type === "Dice" ? `${count}d${sides}` : "n"}`;
+    }
+    if (a.action === "set_slot") return SHIP_STATS2.includes(a.slot) ? `modify stat("${a.slot}") +n (at ship_build.MODIFIERS)` : null;
+    if (/^(add|set|cancel|declare)_modifier$/.test(a.action)) return "modify <what> +n (at ship_build.MODIFIERS) or reduce change by n (at ship_change.BEFORE)";
+    return null;
+  }
   var SLOT_DOCS = Object.entries(SLOT_DEFS).map(([name, s]) => ({
     name,
     modes: s.modes,
@@ -1952,7 +1970,6 @@
   var COMPONENT_FLAGS = ["on_fire", "depressurised", "disabled"];
   var BARE_SELECTORS = ["chosen", "this", "struck"];
   var NAMED_SELECTORS = { named: "name", of_type: "type" };
-  var EFFECT_ACTIONS = ["lose", "restore", "component", "set_counter", "apply_status", "clear_status", "roll_on", "require_test"];
   var COMPARE_OPS = /* @__PURE__ */ new Set(["==", "!=", ">=", "<=", ">", "<"]);
   var written = (t) => t.type === "string" ? `"${t.value.replace(/[\\"]/g, "\\$&")}"` : t.type === "dice" ? `${t.count}d${t.sides}` : String(t.value);
   var Parser = class {
@@ -2190,8 +2207,10 @@
       };
       while (!this.isPunct("}")) {
         if (this.atEof()) throw this.err("Unterminated keyword (expected '}')");
-        if (this.isKw("meta")) this.parseClause(holder);
-        else if (this.isKw("example")) examples.push(this.parseExample(params));
+        if (this.isKw("meta")) {
+          if (holder.meta) throw this.err(`Keyword "${name}" has a second 'meta' block: write everything in one`);
+          this.parseClause(holder);
+        } else if (this.isKw("example")) examples.push(this.parseExample(params));
         else if (this.isKw("on")) eventRule();
         else {
           let when = null;
@@ -3625,6 +3644,11 @@
   function applyAction(action, ctx, meta = {}) {
     var _a, _b, _c;
     ctx.rollLabel = meta.ruleName ?? action.name ?? action.action;
+    if (ctx.kernel && !SHIP_ACTIONS2.has(action.action)) {
+      const instead = shipInstead(action);
+      ctx.findings.push({ kind: "unsupported_action", actor: ctx.actorKey, action: verbOf(action), rule: meta.ruleName ?? null, ...instead ? { instead } : {} });
+      return;
+    }
     if (ctx.kernel && KERNEL_VERBS.has(action.action)) {
       ctx.raised.push(effectRecord(action, ctx));
       return;
@@ -3858,7 +3882,9 @@
   var KNOWN_CHECKPOINTS = new Set(Object.values(CHECKPOINTS));
   var NO_REGISTERS = new Registers();
   var TYPED = /* @__PURE__ */ new Set(["modify", "note"]);
-  var INTERCEPTS = { cancel_change: "cancel change", reduce_change: "reduce change", set_change: "set change", replace_change: "replace change" };
+  var isShipChange = (checkpoint) => checkpoint.startsWith("ship_change.");
+  var isInPlay = (checkpoint) => isShipChange(checkpoint) || checkpoint.startsWith("upkeep.");
+  var ASK_INSTEAD = { status: 'has_condition("\u2026")', arc: 'relation.arc == "\u2026"', within: "relation.range <= n" };
   var slug = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   var ARG_LISTS = Object.fromEntries(FUNCTION_DEFS.filter((d2) => d2.params.some((p) => p.oneOf)).map((d2) => [d2.name, d2.params.map((p) => p.oneOf ? { names: p.oneOf, single: !!p.single } : null)]));
   var SIGNATURES = Object.fromEntries(FUNCTION_DEFS.map((d2) => [d2.name, d2.signature]));
@@ -3888,6 +3914,19 @@
   var refuseIntercept = (a, label, where) => {
     throw new DslError(`'${INTERCEPTS[a.action]}' may be used only in a rule at ship_change.BEFORE, not in ${label}`, where.line, where.col);
   };
+  function checkVerbs(rule, checkpoint, actions) {
+    const inRule = `rule "${rule.name}" (at ${rule.on})`;
+    const onlyShips = isShipChange(checkpoint) || checkpoint === CHECKPOINTS.UPKEEP_ROUND_START || rule.keyword && isInPlay(checkpoint);
+    for (const a of actions) {
+      if (onlyShips && !SHIP_ACTIONS2.has(a.action)) {
+        const instead = shipInstead(a);
+        throw new DslError(`'${verbOf(a)}' has no meaning for a ship in play, in ${inRule}${instead ? `: write ${instead}` : ""}`, rule.line, rule.col);
+      }
+      if (SHIP_ONLY_ACTIONS.has(a.action) && !isInPlay(checkpoint)) {
+        throw new DslError(`'${verbOf(a)}' changes a ship in play: it may be used only in a rule at ship_change.* or upkeep.*, not in ${inRule}`, rule.line, rule.col);
+      }
+    }
+  }
   function checkBranches(branches, where) {
     const names = { facts: /* @__PURE__ */ new Set(), calls: /* @__PURE__ */ new Set(), scopedFacts: /* @__PURE__ */ new Set(), scopedCalls: /* @__PURE__ */ new Set(), callNodes: [] };
     for (const br of branches) {
@@ -3898,7 +3937,9 @@
       if (!(f in FACTS)) throw new DslError(`Unknown fact '${f}' in ${where.label}`, where.line, where.col);
     }
     for (const c of names.calls) {
-      if (!(c in FUNCTIONS)) throw new DslError(`Unknown function '${c}()' in ${where.label}`, where.line, where.col);
+      if (c in FUNCTIONS) continue;
+      const instead = where.inPlay && Object.hasOwn(ASK_INSTEAD, c) ? `: ${c}() belongs to the condition of a \`modify\`; here, ask ${ASK_INSTEAD[c]}` : "";
+      throw new DslError(`Unknown function '${c}()' in ${where.label}${instead}`, where.line, where.col);
     }
     for (const sf of names.scopedFacts) {
       const [scope, f] = sf.split(".");
@@ -3949,7 +3990,7 @@
       const intercept2 = withNested(br.actions).find((a) => INTERCEPTS[a.action]);
       if (intercept2) refuseIntercept(intercept2, where.label, where);
     }
-    checkBranches(branches, where);
+    checkBranches(branches, { ...where, inPlay: true });
   }
   var rollsDice = (x) => !!x && typeof x === "object" && (x.type === "Dice" || x.type === "Call" && x.name === "chance" || Object.values(x).some(rollsDice));
   function compileRule(rule, pkg = null, registers = NO_REGISTERS) {
@@ -3969,6 +4010,7 @@
       if (late) refuseIntercept(late, `an on_pass list in rule "${rule.name}"`, rule);
       const intercept2 = br.actions.find((a) => INTERCEPTS[a.action]);
       if (intercept2 && checkpoint !== CHECKPOINTS.SHIP_CHANGE_BEFORE) refuseIntercept(intercept2, `rule "${rule.name}" (at ${rule.on})`, rule);
+      checkVerbs(rule, checkpoint, withNested(br.actions).filter((a) => !TYPED.has(a.action)));
       if (!typed.length || br._typed) continue;
       if (checkpoint !== CHECKPOINTS.SHIP_MODIFIERS) throw new DslError(`'${typed[0].action}' belongs at ship_build.MODIFIERS, not '${rule.on}', in rule "${rule.name}"`, rule.line, rule.col);
       if (typed.length !== br.actions.length) throw new DslError(`A branch that uses 'modify' or 'note' may hold nothing else in rule "${rule.name}" (put other actions in their own 'then')`, rule.line, rule.col);
@@ -3981,7 +4023,7 @@
       }
       br._typed = true;
     }
-    checkBranches(rule.branches, { label: `rule "${rule.name}"`, line: rule.line, col: rule.col });
+    checkBranches(rule.branches, { label: `rule "${rule.name}"`, line: rule.line, col: rule.col, inPlay: isInPlay(checkpoint) });
     const ruleId = slug(rule.name);
     const meta = { penKey: ruleId.replace(/-/g, " "), ruleName: rule.name };
     const multi = rule.branches.length > 1;
@@ -4036,7 +4078,13 @@
   }
   var REGISTERED_CALLS = { counter: "counter", status: "status" };
   var REGISTERED_VERBS = { set_counter: "counter", apply_status: "status", clear_status: "status" };
-  function checkPlayNames(program, registers) {
+  var SHIP_CONDITIONS = ["Crippled", "Fire Aboard"].map(normName);
+  function checkPlayNames(program, registers, { tables = [] } = {}) {
+    const known = new Set(tables.map((name) => name.toLowerCase()));
+    const checkTable = (name, where) => {
+      if (!name || !known.size || known.has(name.toLowerCase())) return;
+      throw new DslError(`"${name}" is not a roll_table of this rule set in ${where} (known: ${tables.slice(0, 12).join(", ")}${tables.length > 12 ? ", \u2026" : ""})`, where.line, where.col);
+    };
     const at = (label, { line, col }) => ({ line, col, toString: () => label });
     const check2 = (kind, name, where) => {
       if (kind === "counter" || registers.kinds.get(kind).size) checkRegistered(registers, kind, name, where);
@@ -4050,6 +4098,10 @@
         for (const a of withNested(br.actions ?? [])) {
           if (Object.hasOwn(REGISTERED_VERBS, a.action)) check2(REGISTERED_VERBS[a.action], a.name, where);
           if (a.onFailApply) check2("status", a.onFailApply.name, where);
+          if (a.action === "lose" && a.cause) check2("loss_cause", a.cause, where);
+          if (a.action === "require_test") check2("skill", a.characteristic, where);
+          if (a.action === "roll_on") checkTable(a.table, where);
+          checkTable(a.onFailRollTable, where);
           for (const c of conditionAtoms(a.condition)) {
             if (c.counter) check2("counter", c.counter, where);
             if (c.status) check2("status", c.status, where);
@@ -4057,12 +4109,14 @@
         }
         for (const { name, scope, args } of names.callNodes) {
           if (!scope && Object.hasOwn(REGISTERED_CALLS, name) && args[0]?.type === "String") check2(REGISTERED_CALLS[name], args[0].value, where);
+          if (!scope && name === "has_condition" && args[0]?.type === "String" && !SHIP_CONDITIONS.includes(normName(args[0].value))) check2("status", args[0].value, where);
         }
       }
     };
     for (const r of program.rules) visit(r.branches, at(`rule "${r.name}"`, r));
     for (const t of program.tables ?? []) visit(t.rows, at(`table "${t.name}"`, t));
     for (const a of program.actions ?? []) {
+      for (const { skill } of [a.test, a.test?.opposed].filter(Boolean)) check2("skill", skill, at(`action "${a.name}"`, a));
       visit([{ when: a.test?.modifier }, ...Object.values(a.outcomes ?? {}).map((actions) => ({ actions: actions ?? [] }))], at(`action "${a.name}"`, a));
     }
     for (const { effects, where } of exampleEffects(program)) visit([{ actions: effects }], at(where.label, where));
@@ -19971,7 +20025,7 @@ talent "Strong Minded" tier 2 {
     const errors = [], warnings = [];
     const ledger = doc.xp?.ledger ?? [];
     const fullyTyped = ledger.length > 0 && ledger.every((e) => LEDGER_KINDS.includes(e.kind));
-    const report = (msg) => (fullyTyped ? errors : warnings).push(msg);
+    const report2 = (msg) => (fullyTyped ? errors : warnings).push(msg);
     const { total, spent, remaining } = xpSummary(doc);
     if (remaining < 0) errors.push(`overspent: ledger total ${spent} exceeds earned XP ${total}`);
     const expChar = {}, expSkill = /* @__PURE__ */ new Map();
@@ -19989,15 +20043,15 @@ talent "Strong Minded" tier 2 {
     }
     for (const [key, exp] of Object.entries(expChar)) {
       const got = doc.characteristics?.[key]?.advances ?? 0;
-      if (got !== exp) report(`characteristic ${key}: ledger implies ${exp} advances, doc has ${got}`);
+      if (got !== exp) report2(`characteristic ${key}: ledger implies ${exp} advances, doc has ${got}`);
     }
     for (const [label, { got, exp }] of expSkill) {
-      if (got !== exp) report(`skill ${label}: ledger implies ${exp} advances, doc has ${got}`);
+      if (got !== exp) report2(`skill ${label}: ledger implies ${exp} advances, doc has ${got}`);
     }
     for (const e of ledger) {
       if (e.kind !== "talent") continue;
       const held = (doc.talents ?? []).some((t) => norm2(entryName2(t)) === norm2(e.name));
-      if (!held) report(`ledger buys talent "${e.name}" but the doc does not hold it`);
+      if (!held) report2(`ledger buys talent "${e.name}" but the doc does not hold it`);
     }
     const granted = originGrantedTalents(doc, pack);
     const bought = new Set(ledger.filter((e) => e.kind === "talent").map((e) => norm2(e.name)));
@@ -20248,21 +20302,29 @@ talent "Strong Minded" tier 2 {
       base: one2(CHECKPOINTS.SHIP_BASE)
     };
   }
+  var refsOf = (holder) => new Set([holder.refs ?? []].flat());
+  function byRef(holders) {
+    const out = /* @__PURE__ */ new Map();
+    for (const holder of holders) for (const ref of refsOf(holder)) {
+      if (!out.has(ref)) out.set(ref, []);
+      out.get(ref).push(holder);
+    }
+    return out;
+  }
   var carriedRefs = (ship) => [...new Set([...ship.parts ?? [], ...ship.modifierSources ?? []].flatMap((p) => p.refs ?? []))];
   function runCarried(one2, ship, ctx) {
     const list = [...one2.unbound, ...new Set(carriedRefs(ship).flatMap((ref) => one2.bound.get(ref) ?? []))];
     list.sort((a, b) => a.priority - b.priority || a._seq - b._seq);
     runEffects(list, ctx);
   }
-  function shipFacts(registry, ship, { index = null, system = "rt1" } = {}) {
+  function shipFacts(registry, ship, { index = null, system = "rt1", work = null } = {}) {
     const idx = (index ?? indexShipRules(registry)).hull;
-    const ctx = new RollContext({ rng: noDice, ship, system, part: null, shipFactsOut: emptyShipFacts() });
+    const ctx = new RollContext({ rng: noDice, ship, system, work, part: null, shipFactsOut: emptyShipFacts() });
     runEffects(idx.unbound, ctx);
-    const holders = [...ship.parts ?? [], ...ship.modifierSources ?? []];
-    for (const ref of carriedRefs(ship)) {
+    for (const [ref, [holder]] of byRef([...ship.parts ?? [], ...ship.modifierSources ?? []])) {
       const effects = idx.bound.get(ref);
       if (!effects) continue;
-      ctx.part = holders.find((p) => (p.refs ?? []).includes(ref)) ?? null;
+      ctx.part = holder;
       runEffects(effects, ctx);
     }
     const facts = ctx.shipFactsOut;
@@ -20287,6 +20349,7 @@ talent "Strong Minded" tier 2 {
     return out;
   }
   function runEffects(effects, ctx) {
+    if (ctx.work) ctx.work.n += effects.length;
     for (const eff of effects) {
       ctx.params = eff.params ? bindParams(eff, ctx.part) : null;
       if (ctx.params === MISSING) continue;
@@ -20328,15 +20391,21 @@ talent "Strong Minded" tier 2 {
   var isComponentSource = (src) => !!(src.uid || src.fromComponent || src.kind === "component");
   function sourceParts(ship) {
     const plain = (name) => String(name ?? "").replace(/^component:/i, "").trim().toLowerCase();
+    const sources = (ship.modifierSources ?? []).filter(isComponentSource);
+    const byNameToo = sources.some((src) => !src.uid);
     const byUid = /* @__PURE__ */ new Map(), byName2 = /* @__PURE__ */ new Map(), out = /* @__PURE__ */ new Map(), nth = /* @__PURE__ */ new Map();
     for (const p of ship.parts ?? []) {
       if (p.uid && !byUid.has(p.uid)) byUid.set(p.uid, p);
-      if (p.isHull) continue;
+      if (p.isHull || !byNameToo) continue;
       const name = plain(p.name);
       if (!byName2.has(name)) byName2.set(name, []);
       byName2.get(name).push(p);
     }
-    for (const src of (ship.modifierSources ?? []).filter(isComponentSource)) {
+    for (const src of sources) {
+      if (!byNameToo) {
+        if (byUid.has(src.uid)) out.set(src, byUid.get(src.uid));
+        continue;
+      }
       const key = JSON.stringify([plain(src.name), src.refs ?? [], src.text ?? null]);
       const n = nth.get(key) ?? 0;
       nth.set(key, n + 1);
@@ -20345,15 +20414,15 @@ talent "Strong Minded" tier 2 {
     }
     return out;
   }
-  function shipModifiers(registry, ship, { index = null, system = "rt1" } = {}) {
+  function shipModifiers(registry, ship, { index = null, system = "rt1", work = null } = {}) {
     const idx = (index ?? indexShipRules(registry)).modifiers;
     const policy = policyFor(system).ship;
     const list = [];
-    const facts = ship.facts ?? shipFacts(registry, ship, { index, system });
+    const facts = ship.facts ?? shipFacts(registry, ship, { index, system, work });
     const seen = [];
     const from = sourceParts(ship);
     for (const src of ship.modifierSources ?? []) {
-      const ctx = new RollContext({ rng: noDice, ship, system, part: src, declaredModifiers: [], facts, togglesSeen: seen });
+      const ctx = new RollContext({ rng: noDice, ship, system, work, part: src, declaredModifiers: [], facts, togglesSeen: seen });
       runEffects(idx.unbound, ctx);
       for (const ref of src.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
       const items = ctx.declaredModifiers;
@@ -20398,12 +20467,12 @@ talent "Strong Minded" tier 2 {
     }
     return { modifiers: list, tally, powerAdjustments, facts, toggles: mergeToggles(facts.toggles, seen) };
   }
-  function shipFindings(registry, ship, { index = null, system = "rt1", facts = null } = {}) {
+  function shipFindings(registry, ship, { index = null, system = "rt1", facts = null, work = null } = {}) {
     const all = index ?? indexShipRules(registry);
     const idx = all.validate;
     const own2 = !ship.facts && !facts;
-    const f = facts ?? ship.facts ?? shipFacts(registry, ship, { index: all, system });
-    const ctx = new RollContext({ rng: noDice, ship, system, part: null, findings: [], facts: f });
+    const f = facts ?? ship.facts ?? shipFacts(registry, ship, { index: all, system, work });
+    const ctx = new RollContext({ rng: noDice, ship, system, work, part: null, findings: [], facts: f });
     (ship.parts ?? []).forEach((part, i) => {
       ctx.part = { ...part, index: part.index ?? i };
       for (const ref of part.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
@@ -20504,9 +20573,9 @@ talent "Strong Minded" tier 2 {
       ...adjustments.length ? { component_adjustments: adjustments } : {}
     };
   }
-  function buildShip(registry, ship, { index = null, system = "rt1", conditional = false } = {}) {
+  function buildShip(registry, ship, { index = null, system = "rt1", conditional = false, work = null } = {}) {
     const idx = index ?? indexShipRules(registry);
-    const facts = ship.facts ?? shipFacts(registry, ship, { index: idx, system });
+    const facts = ship.facts ?? shipFacts(registry, ship, { index: idx, system, work });
     const seen = [...facts.toggles ?? []];
     const stats = ship.hull?.stats ?? null;
     const base = { shields: null, morale: null, population: null };
@@ -20515,6 +20584,7 @@ talent "Strong Minded" tier 2 {
       rng: noDice,
       ship,
       system,
+      work,
       shipStats: base,
       shipContributions: [],
       shipFolded: false,
@@ -20541,6 +20611,7 @@ talent "Strong Minded" tier 2 {
         rng: noDice,
         ship,
         system,
+        work,
         shipStats: { ...line },
         shipContributions: [],
         shipFolded: true,
@@ -20560,9 +20631,9 @@ talent "Strong Minded" tier 2 {
       log: ctx.log
     };
     const withFacts = ship.facts ? ship : { ...ship, facts };
-    if (ship.modifierSources) Object.assign(out, shipModifiers(registry, withFacts, { index: idx, system }));
+    if (ship.modifierSources) Object.assign(out, shipModifiers(registry, withFacts, { index: idx, system, work }));
     if (ship.loadout) out.totals = shipTotals(ship, out.powerAdjustments ?? [], facts);
-    out.findings = shipFindings(registry, ship, { index: idx, system, facts: ship.facts ? null : facts });
+    out.findings = shipFindings(registry, ship, { index: idx, system, work, facts: ship.facts ? null : facts });
     if (!ship.facts) out.findings.push(...builtInFindings(ship, facts));
     out.facts = facts;
     out.toggles = mergeToggles(seen, out.toggles ?? []);
@@ -20649,7 +20720,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       { name: "ship_build.MODIFIERS", group: "Ship build pipeline", summary: 'Once per modifier source (a rules text on the ship, with the component scope bound to the source): `declare modifier "target" n [core "stat"] [set n] [text "\u2026"]` adds entries to the ship\'s modifier list. shipModifiers() then tallies them and finds the Power adjustments per the system policy (POLICIES.rt1).', use: `"+10 to Ballistic Skill Tests", "the ship suffers \u22122 Power" (Wolf in Sheep's Clothing).` },
       { name: "ship_build.VALIDATE", group: "Ship build pipeline", summary: 'The checks: bound rules once per part carrying their ref (component scope), then unbound rules once for the ship. `declare finding "kind" <message> [value <expr>] [expected <expr>]` reports a problem; the consumer overlays the GM\'s decision.', use: "Lances in the prow on frigates; hull-class eligibility; weapon capacity; a missing essential; two Past Histories." },
       { name: "ship_change.BEFORE", group: "Ship change pipeline", summary: "One change to a ship in play is known and not yet applied. Rules read the `change` scope and may intercept it: `cancel change`, `reduce change by n [min n]`, `set change = n`, `replace change with <effect>`. These verbs are a load-time error anywhere else.", use: "Armour against a kind of loss, immunity to a status." },
-      { name: "ship_change.AFTER", group: "Ship change pipeline", summary: "The change is applied. Rules raise further effects (lose, restore, component, set counter, apply_status, roll_on, require_test); crossed_below / crossed_above tell whether this change moved a pool across a value.", use: "A Hull Integrity loss that also costs crew; a status gained when Morale falls to 70." },
+      { name: "ship_change.AFTER", group: "Ship change pipeline", summary: "The change is applied. Rules raise further effects (lose, restore, component, set counter, apply_status, roll_on, require_test); crossed_below / crossed_above tell whether this change moved a pool across a value. Besides those effects a ship rule may use emit, declare finding, suppress and (at BEFORE) the intercepts; any other verb is a load-time error here and at upkeep.ROUND_START, and an `unsupported_action` finding where a character's rules run too (the other upkeep checkpoints, table rows, on_pass / on_fail lists).", use: "A Hull Integrity loss that also costs crew; a status gained when Morale falls to 70." },
       { name: "power.EFFECT", group: "Power pipeline", summary: "The power resolves: success/DoS, opposed_won/opposed_dos for opposed powers, effective_psy_rating final. `set rider_dice += \u2026` rolls d10s of direct damage afterwards.", use: "Force weapon rider (+1d10 Energy per DoS on an opposed win, p.145)." }
     ],
     // Read-only variables usable in `when` predicates and action expressions.
@@ -20672,7 +20743,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     actions: [
       { syntax: "set <slot> (= | +=) <expr>", at: "per slot", summary: "THE generic mutation (Stage 3): write a registered slot \u2014 see the slots table. The specific set-verbs below (set pen, add_die, reduce_unnatural_toughness, \u2026) are sugar for this." },
       { syntax: "flag <name>", at: "per flag", summary: "THE generic boolean state (Stage 3): raise a registered flag \u2014 see the flags table. prevent_parry/cannot_parry/detonate/fail/keep_highest are sugar for this." },
-      { syntax: "declare test|status|table_roll|armour_damage|damage|event \u2026", at: "ON_HIT, POST_ROLL, upkeep.*, \u2026", summary: 'THE generic declaration namespace (Stage 3): alternative surface syntax for require_test / apply_status / roll_on / corrode / emit \u2014 plus `declare damage <expr> [, "reason"]` (Phase 4): direct damage against the actor, used by upkeep ticks (On Fire\'s 1d10/round).' },
+      { syntax: "declare test|status|table_roll|armour_damage|damage|event \u2026", at: "ON_HIT, POST_ROLL, upkeep.*, \u2026", summary: 'THE generic declaration namespace (Stage 3): alternative surface syntax for require_test / apply_status / roll_on / corrode / emit \u2014 plus `declare damage <expr> [, "reason"]` (Phase 4): direct damage against the actor, used by upkeep ticks (On Fire\'s 1d10/round). `declare damage` is for a character: a ship loses integrity.' },
       { syntax: "require_test \u2026 => damage <expr>", at: "ON_HIT, upkeep.*", summary: "On-fail damage follow-up (Phase 4): the expression (e.g. 1d10) rolls ONLY when the test fails \u2014 Toxified's end-of-turn Toughness test." },
       { syntax: 'require_test "Char" <expr> "text" avoids_hit', at: "ON_HIT", summary: "INVERTED stakes (Phase 5): a PASSED test negates the hit entirely (wounds voided) \u2014 Spray's Challenging (+0) Agility test." },
       { syntax: "require_test \u2026 [=> \u2026] on_pass <action>; <action> \u2026", at: "ON_HIT, upkeep.*", summary: "What a PASSED test does. It comes last, and its list runs to the end of the clause. The declared test carries the list as `onPass` for the caller to run: a ship in play runs it, the attack flows and the upkeep tick do not. `modify` and `note` are refused in it." },
@@ -20681,7 +20752,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       { syntax: 'declare builtin "<record id>" [count <expr>] [at "prow,port,\u2026"] [power <expr>] [space <expr>] [locked] [name "\u2026"] [text "\u2026"]', at: "ship_build.HULL", summary: "A component the hull comes with (its Space already in the hull's; power: per item). Matched on the record id, never the name. Brings an automatic check (kind built_in): that many working, in the slots named." },
       { syntax: 'declare counts_as "<hull class>" [for "<component type>"] [text "\u2026"]', at: "ship_build.HULL", summary: 'The ship may use components of another hull class (all parts, or one type: Outfitted for War, "cruiser" for "Void Shields"). Read by class_granted() in the hull-class checks.' },
       { syntax: 'modify <target> [+|-]<expr | dice> [for crew | role("id") | squadrons | allies(n) | enemies(n) | ships[(n)] | other_ships[(n)]] [per degree] [min <expr>] [arc "prow"] [group "\u2026"] [label "\u2026"] [text "\u2026"]', at: "ship_build.MODIFIERS", summary: 'A TYPED entry of the ship\'s modifier list. The target says what kind of number changes, with names from fixed lists and registers: stat("armour"), test("Skill"[, "Specialisation"]), action("ship action id"), attack("bs|damage|range|hits|crit|strength"[, "weapon type"]), achievement("objective"), loss("morale|population|integrity"[, "cause"]), table("id"), and incoming(<target>) for the same number on tests made against this ship. A wrong name is a compile error. In a branch that only modifies, the play conditions in `when` \u2014 aboard, in("circumstance"), toggle("id"), undamaged("bridge"), status("Name"), below("morale", 70), counter("name") >= 2 (any comparison with a plain number), arc("prow|port|starboard|aft") and within(5) (void units to the other ship) \u2014 are not tested while the ship is built: they are stored on the entry (typed.when) and tested when a roll is made (evalCondition / selectModifiers in lib/ship-build.mjs), which lists an entry apart as undecided when the state does not hold the answer; build-time facts joined with `and` still gate the branch. A die (1d5) is carried, never rolled. A stat() entry with no condition and no receiver counts in the tally like `declare modifier \u2026 core`. The entry also carries the older display fields (group, core, gate, toggle, receivers, against, action).' },
-      { syntax: 'keyword "Name" [(p [= default], \u2026)] [for hull | component | ship] { [meta {\u2026}] <statements> [on <checkpoint> [priority n] [when <predicate>] then <actions>] [example \u2026] }', at: "top level", summary: 'ONE definition of a keyword, bound to every part that carries it (meta ref; default "kw:<name-slug>"). It expands to ordinary rules, one per checkpoint: `modify` / `note` -> "<Name> (keyword modifiers)" at ship_build.MODIFIERS; a plain `modify stat("x") \xB1n` or `= n` (no play condition, receiver, arc or die) ALSO -> "<Name> (keyword stats)" at ship_build.COMPONENTS, so one statement feeds the stat line and the list; `builtin | counts_as | component_modifier | action | action_modifier \u2026` (as after `declare`) -> ship_build.HULL; `require <predicate> else "message" [kind "\u2026"] [field <expr>]` -> "<Name> (keyword check)" at ship_build.VALIDATE (a finding when it fails; `finding "kind" <message> \u2026` states a check in full, as after `declare`; slot("prow,dorsal"), hull_at_least("cruiser") and hull_at_most("frigate") check their names at compile time). `when <predicate> then a; b` gates the statements joined by ";". A parameter is a number the carrier supplies (part.params[ref] = [2] or { n: 2 }); a missing value with no default skips the rule and reports a keyword_parameter finding. `on <checkpoint> [priority n] [when <predicate>] then <actions>` is an event rule for a ship in play -> "<Name> (keyword event <n>)" at ship_change.BEFORE | ship_change.AFTER | upkeep.TURN_START | upkeep.TURN_END | upkeep.ROUND_START | upkeep.ROUND_END; it runs once for each working part that carries the keyword (meta { always }: working or not), `component this` is that part, and a parameter is a value in it (reduce change by n). In the play conditions of a `modify` a parameter cannot stand for the number. `example "label" [(args)] { given category|hull_class|faction|location|craftsmanship|type "\u2026" | variable n | house_rules | in "circumstance" | toggle "id" on|off | part "<record id>" [count n] [at "slot"]   expect stat("x") n | modify <target> n [for \u2026] | finding ["kind"] | no finding | builtin "<record id>" [count n] }` is a test the definition carries: runKeywordExamples(sources) (lib/keyword-examples.mjs) builds a small ship for each and reports. An example may also be played through the ship kernel: `given pool "morale" 75 | status "Crippled" | crew_rating 40, then apply <effect> | tick in the written order, dice "label" n   expect event lose|restore [<pool>] n | pool "morale" 72 | status "Shaken" | no status "Shaken" | fired | not fired` (tick: one round passes; fired: an event rule of this keyword ran). A pool the rules give no maximum starts at 100. It fails when a forced die is left over, when the kernel reports a finding it does not expect, or when an expectation cannot be checked.' },
+      { syntax: 'keyword "Name" [(p [= default], \u2026)] [for hull | component | ship] { [meta {\u2026}] <statements> [on <checkpoint> [priority n] [when <predicate>] then <actions>] [example \u2026] }', at: "top level", summary: 'ONE definition of a keyword, bound to every part that carries it (meta ref; default "kw:<name-slug>"). It expands to ordinary rules, one per checkpoint: `modify` / `note` -> "<Name> (keyword modifiers)" at ship_build.MODIFIERS; a plain `modify stat("x") \xB1n` or `= n` (no play condition, receiver, arc or die) ALSO -> "<Name> (keyword stats)" at ship_build.COMPONENTS, so one statement feeds the stat line and the list; `builtin | counts_as | component_modifier | action | action_modifier \u2026` (as after `declare`) -> ship_build.HULL; `require <predicate> else "message" [kind "\u2026"] [field <expr>]` -> "<Name> (keyword check)" at ship_build.VALIDATE (a finding when it fails; `finding "kind" <message> \u2026` states a check in full, as after `declare`; slot("prow,dorsal"), hull_at_least("cruiser") and hull_at_most("frigate") check their names at compile time). `when <predicate> then a; b` gates the statements joined by ";". A parameter is a number the carrier supplies (part.params[ref] = [2] or { n: 2 }); a missing value with no default skips the rule and reports a keyword_parameter finding. `on <checkpoint> [priority n] [when <predicate>] then <actions>` is an event rule for a ship in play -> "<Name> (keyword event <n>)" at ship_change.BEFORE | ship_change.AFTER | upkeep.TURN_START | upkeep.TURN_END | upkeep.ROUND_START | upkeep.ROUND_END; it runs once for each working part that carries the keyword (meta { always }: working or not; one meta block at most), `component this` is that part, and a parameter is a value in it (reduce change by n). In the play conditions of a `modify` a parameter cannot stand for the number. `example "label" [(args)] { given category|hull_class|faction|location|craftsmanship|type "\u2026" | variable n | house_rules | in "circumstance" | toggle "id" on|off | part "<record id>" [count n] [at "slot"]   expect stat("x") n | modify <target> n [for \u2026] | finding ["kind"] | no finding | builtin "<record id>" [count n] }` is a test the definition carries: runKeywordExamples(sources) (lib/keyword-examples.mjs) builds a small ship for each and reports. An example may also be played through the ship kernel: `given pool "morale" 75 | status "Crippled" | crew_rating 40, then apply <effect> | tick in the written order, dice "label" n   expect event lose|restore [<pool>] n | pool "morale" 72 | status "Shaken" | no status "Shaken" | fired | not fired` (tick: one round passes; fired: an event rule of this keyword ran). A pool the rules give no maximum starts at 100. It fails when a forced die is left over, when the kernel reports a finding it does not expect, or when an expectation cannot be checked.' },
       { syntax: 'note "<text>" [label "\u2026"] [group "\u2026"]', at: "ship_build.MODIFIERS", summary: "Prose the ship sheet shows and nothing computes (a shown entry with no number)." },
       { syntax: 'register <kind> { "id" [as "Label"] [default on|off] [reset round|never], \u2026 }', at: "top level", summary: 'The names typed modifiers may use. Kinds: skill, ship_action, objective, circumstance, toggle, table, weapon_type, loss_cause, role, counter, status. `reset` belongs to counters: back to 0 each round, or never (the default). Declarations of one kind merge across files (POST /api/ship checks every file against all of them and returns them as `registers`). A counter must be declared to be used; status names are checked once any status is declared, and the name in a typed modifier\'s status("\u2026") condition always.' },
       { syntax: 'declare component_modifier type "<type>" | ref "<record id>" power_generated|power|space|capacity_percent <expr> [text "\u2026"]', at: "ship_build.HULL", summary: "A change to other components' numbers: power_generated (only parts that generate Power), power, space \u2014 counted in shipTotals (component_adjustments) \u2014 or capacity_percent (the consumer's torpedo magazine)." },
@@ -20689,10 +20760,10 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       { syntax: 'declare action_modifier "<action>" <field> <expr> [text "\u2026"]', at: "ship_build.HULL", summary: "A bonus to a ship action's procedure (POLICIES.rt1.ship.actions, POST /api/ship/action): Extended Repairs hull_integrity 2 (Easy to Repair), test n." },
       { syntax: 'declare finding "kind" <message-expr> [value <expr>] [expected <expr>] [field <expr>] [source "citation"]', at: "ship_build.VALIDATE", summary: `Report a check the ship fails (field: what it is about, e.g. the location; source: the rule's citation) (slot, eligibility, capacity, essential_missing, complication_limit, \u2026): the message may join text and facts with +, e.g. ship.hull_record + " has " + capacity_at("prow") + " prow weapon slot(s)".` },
       { syntax: 'declare modifier "target" <expr> [core "stat"] [set <expr>] [text "sentence"] [group "\u2026"] [arc "prow|port|starboard|aft"] [min <expr>] [action "\u2026"] [gate "circumstance"] [toggle "label"] [trigger "\u2026"] [receivers "\u2026"] [range <expr>] [duration <expr>] [component "type"] [against] [shown]', at: "ship_build.MODIFIERS", summary: `An entry of the ship's modifier list: what it modifies, by how much, the ship stat it counts toward (core), a value it provides (set), and the sentence it comes from. Consecutive entries with one sentence form one line. The other clauses (GM 2026-12-21) say where and when it applies and travel on the entry: group (the modifier group: Ship stats, Crew tests, Morale damage, \u2026), arc (an arc-only stat: totals as armour_prow \u2026), min (its own minimum, e.g. Morale damage "to a minimum of 1"), action (a Voidship Extended Action, Manoeuvre or Ramming/Boarding action), gate (a circumstance that must hold where it is applied, e.g. "Aboard"), toggle (offered as an opt-in toggle; GM can override), trigger (the programmatic condition that exposes the toggle, e.g. "Crippled"), receivers / range / duration (an aura on others), component (a component type it modifies), against (applies to tests made against this ship), shown (shown on the ship sheet, no number). An entry with action, gate, toggle, trigger, receivers, component, against or shown is situational: listed, never added to the stat tally.` },
-      { syntax: 'lose <pool> <expr> [cause "\u2026"]', at: "ship_change.AFTER, upkeep.*", summary: 'A ship in play loses points from a pool: integrity, population or morale. `cause` names why ("fire"), for typed modifiers and for change.cause. Like the four effects below it, it raises one record for the ship kernel to apply; the attack, test and power flows do not read it.' },
+      { syntax: 'lose <pool> <expr> [cause "\u2026"]', at: "ship_change.AFTER, upkeep.*", summary: 'A ship in play loses points from a pool: integrity, population or morale. `cause` names why ("fire"), for typed modifiers and for change.cause. Like the four effects below it, it raises one record for the ship kernel to apply; the attack, test and power flows do not read it, so lose, restore, component and set counter are a load-time error in their rules. Once the rules hold a `register loss_cause`, `cause` must be one of the names registered.' },
       { syntax: "restore <pool> <expr>", at: "ship_change.AFTER, upkeep.*", summary: "A ship in play regains points in a pool." },
       { syntax: "component <selector> becomes intact|unpowered|damaged|destroyed", at: "ship_change.AFTER, upkeep.*", summary: `Sets a component's state. The selector is chosen (the caller's input), this (the component the rule is bound to), struck (the one that was hit), random ["type"] (rolled over the working ones), named("\u2026") or of_type("\u2026") (the first whose whole name or type matches, case-blind). None matching is a finding and changes nothing.` },
-      { syntax: "component <selector> gains|loses on_fire|depressurised|disabled", at: "ship_change.AFTER, upkeep.*", summary: "Raises or lowers a component's flag, with the same selectors. A rule tells the two apart by change.gained." },
+      { syntax: "component <selector> gains|loses on_fire|depressurised|disabled", at: "ship_change.AFTER, upkeep.*", summary: `Raises or lowers a component's flag, with the same selectors. A rule tells the two apart by change.gained; change.to is the name of the flag gained, and "" when one is lost.` },
       { syntax: 'set counter "name" (= | +=) <expr>', at: "ship_change.AFTER, upkeep.*", summary: 'Sets or adds to one of the ship\'s counters, declared with `register counter`; counter("name") reads it. A ship_change rule tells counters apart by change.kind == "counter" and change.to == "name".' },
       { syntax: "cancel change", at: "ship_change.BEFORE", summary: "The change in hand does not happen." },
       { syntax: "reduce change by <expr> [min <expr>]", at: "ship_change.BEFORE", summary: "Lowers the change in hand; `min` is the least that remains after this reduction. In one `then` list it acts after any `set change`, whatever the written order." },
@@ -20887,22 +20958,64 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
   var MAX_CHAIN_DEPTH = 8;
   var MAX_RUN_EVENTS = 200;
   var MAX_TICK_EVENTS = 5e3;
-  function createRun({ encounter, rules, rng = Math.random, system = "dh2", inputs = {}, relation = null, maxEvents = Infinity }) {
-    return { maxEvents, encounter: structuredClone(encounter), events: [], log: [], findings: [], undecided: [], rng, system, rules, inputs, relation, budget: { from: 0, where: {} } };
+  var MAX_RUN_WORK = 1e6;
+  var newWork = (max = MAX_RUN_WORK) => ({ n: 0, max });
+  function createRun({
+    encounter,
+    rules,
+    rng = Math.random,
+    system = "dh2",
+    inputs = {},
+    relation = null,
+    maxEvents = Infinity,
+    work = newWork()
+  }) {
+    return {
+      maxEvents,
+      work,
+      stopped: false,
+      encounter: structuredClone(encounter),
+      events: [],
+      log: [],
+      findings: [],
+      undecided: [],
+      rng,
+      system,
+      rules,
+      inputs,
+      relation,
+      budget: { from: 0, where: {} },
+      chainsStopped: /* @__PURE__ */ new Set()
+    };
+  }
+  function workSpent(run) {
+    if (run.work.n < run.work.max) return false;
+    if (!run.stopped) run.findings.push({ kind: "work_limit", limit: run.work.max, ...run.budget.where });
+    run.stopped = true;
+    return true;
+  }
+  function spend(run, units = 1) {
+    run.work.n += units;
+    return !workSpent(run);
+  }
+  function report(run, finding) {
+    run.findings.push(finding);
+    spend(run);
   }
   function startBudget(run, where = {}) {
     run.budget = { from: run.events.length, where };
   }
   function runSpent(run) {
+    if (run.stopped || workSpent(run)) return true;
     if (run.events.length < run.maxEvents) return false;
-    if (!run.stopped) run.findings.push({ kind: "event_limit", limit: run.maxEvents, scope: "tick", ...run.budget.where });
     run.stopped = true;
+    report(run, { kind: "event_limit", limit: run.maxEvents, scope: "tick", ...run.budget.where });
     return true;
   }
   function budgetSpent(run) {
     if (runSpent(run)) return true;
     if (run.events.length - run.budget.from < MAX_RUN_EVENTS) return false;
-    if (!run.budget.told) run.findings.push({ kind: "event_limit", limit: MAX_RUN_EVENTS, ...run.budget.where });
+    if (!run.budget.told) report(run, { kind: "event_limit", limit: MAX_RUN_EVENTS, ...run.budget.where });
     run.budget.told = true;
     return true;
   }
@@ -20962,10 +21075,14 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
   function chainStopped(run, actorKey, effect, chain) {
     const finding = { kind: "chain_stopped", chain: [...chain], actor: actorKey, effect: effect.kind, name: effectName(effect) };
     const key = JSON.stringify(finding);
-    if (!run.findings.some((f) => f.kind === "chain_stopped" && JSON.stringify(f) === key)) run.findings.push(finding);
+    if (run.chainsStopped.has(key)) return;
+    run.chainsStopped.add(key);
+    report(run, finding);
   }
   function typedModifiers(run, actorKey, query, source) {
-    const { entries, min, undecided } = selectModifiers(run.rules.modifiersFor(actorKey, run.encounter), query, playState(run.encounter, actorKey, source, run.relation));
+    const modifiers = run.rules.modifiersFor(actorKey, run.encounter);
+    spend(run, modifiers.reduce((sum, m) => sum + (m.parsed?.length ?? 1), 0));
+    const { entries, min, undecided } = selectModifiers(modifiers, query, playState(run.encounter, actorKey, source, run.relation));
     run.undecided.push(...undecided);
     return { entries: entries.map((e) => rolledModifier(e, query.name, run.rng)), min, undecided };
   }
@@ -20984,6 +21101,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     const inPlay = (a) => a?.build ? { ...shipNow(a), circumstances: circumstancesNow(run.encounter, a) } : null;
     return new RollContext({
       kernel: true,
+      actorKey,
       raised: [],
       effects: [],
       findings: run.findings,
@@ -21008,9 +21126,12 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     let replacedBy = {};
     const ctx = kernelContext(run, actorKey, { source, change });
     const couldFire = (eff) => !eff.when || [0, 1 - Number.EPSILON].some((face) => eff.when({ ...ctx, rng: () => face }));
-    const effects = run.rules.bound(actorKey, run.encounter).filter((e) => e.checkpoint === checkpoint).sort((a, b) => a.priority - b.priority || (a._seq ?? 0) - (b._seq ?? 0));
-    const guarded = effects.map((eff) => ({
-      ...eff,
+    const reaching = run.rules.bound(actorKey, run.encounter, checkpoint);
+    const effects = Array.isArray(reaching) ? reaching.filter((e) => e.checkpoint === checkpoint).sort((a, b) => a.priority - b.priority || (a._seq ?? 0) - (b._seq ?? 0)) : reaching;
+    const guard = (eff) => ({
+      id: eff.id,
+      name: eff.name,
+      source: eff.source,
       when: () => {
         ctx.part = eff.part ?? null;
         ctx.params = eff.args ?? null;
@@ -21021,7 +21142,9 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
         return false;
       },
       apply: () => {
+        const found = run.findings.length, told = ctx.effects.length;
         eff.apply(ctx);
+        spend(run, 1 + run.findings.length - found + ctx.effects.length - told + ctx.raised.length);
         ran.push(eff.qualifiedId);
         if (!fired.includes(eff.qualifiedId)) fired.push(eff.qualifiedId);
         const from = { part: eff.part?.uid ?? null, args: eff.args ?? null };
@@ -21029,9 +21152,15 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
         if (change?.replacement) replacedBy = from;
         afterEach(change);
       }
-    }));
+    });
+    function* guarded() {
+      for (const eff of effects) {
+        if (!spend(run)) return;
+        yield guard(eff);
+      }
+    }
     const logged = run.log.length;
-    runCheckpoint({ at: () => guarded }, checkpoint, ctx);
+    runCheckpoint({ at: guarded }, checkpoint, ctx);
     run.log.slice(logged).forEach((entry, i) => {
       entry.actor = actorKey;
       entry.rule = ran[i];
@@ -21059,6 +21188,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     event.rules = met.fired;
     let raised = met.raised.map((r) => ({ ...r, change }));
     event.cancelled = !!(change.cancelled || change.replacement);
+    if (workSpent(run)) event.stopped = true;
     if (change.replacement) {
       const replacement = applyEffect(run, actorKey, change.replacement, {
         source,
@@ -21070,7 +21200,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       });
       if (replacement) event.replacedBy = replacement.id;
     }
-    const applied = event.cancelled ? null : apply(change);
+    const applied = event.cancelled || event.stopped ? null : apply(change);
     if (applied) {
       const then = runRules(run, CHECKPOINTS.SHIP_CHANGE_AFTER, actorKey, event, applied, { source, chain, replaced, indirect });
       event.rules = [...event.rules, ...then.fired];
@@ -21083,7 +21213,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     const actor = run.encounter.actors[actorKey];
     const pool = own(actor.pools, effect.pool);
     if (typeof pool?.cur !== "number") {
-      run.findings.push({ kind: "no_pool", actor: actorKey, pool: effect.pool });
+      report(run, { kind: "no_pool", actor: actorKey, pool: effect.pool });
       return null;
     }
     const losing = effect.kind === "lose";
@@ -21096,7 +21226,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       ...losing ? { cause: effect.cause ?? null } : {}
     }, opts);
     const badAmount = (amount) => {
-      run.findings.push({ kind: "bad_amount", actor: actorKey, pool: effect.pool, amount });
+      report(run, { kind: "bad_amount", actor: actorKey, pool: effect.pool, amount });
       return event;
     };
     if (!isAmount(effect.amount)) return badAmount(effect.amount);
@@ -21126,7 +21256,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     const actor = run.encounter.actors[actorKey];
     const { kind, name } = effect;
     if (typeof name !== "string" || !name.trim()) {
-      run.findings.push({ kind: "no_status_name", actor: actorKey, effect: kind });
+      report(run, { kind: "no_status_name", actor: actorKey, effect: kind });
       return null;
     }
     const gaining = kind === "status";
@@ -21134,7 +21264,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     const isText = { location: (x) => typeof x === "string", duration: isOpenEnded };
     const bad = (field) => !Number.isFinite(entry[field]) && !isText[field]?.(entry[field]);
     for (const field of ["severity", "duration", "location"]) if ((entry[field] ?? null) !== null && bad(field)) {
-      run.findings.push({ kind: "bad_amount", actor: actorKey, status: name, field, amount: entry[field] });
+      report(run, { kind: "bad_amount", actor: actorKey, status: name, field, amount: entry[field] });
       return null;
     }
     const at = actor.statuses.findIndex((s) => normName(s.name) === normName(name));
@@ -21154,11 +21284,11 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     const { counters } = run.encounter.actors[actorKey];
     const { name, value } = effect;
     if (!run.rules.registers?.counter?.some((c) => c.id === name)) {
-      run.findings.push({ kind: "no_counter", actor: actorKey, counter: name });
+      report(run, { kind: "no_counter", actor: actorKey, counter: name });
       return null;
     }
     if (!Number.isFinite(value)) {
-      run.findings.push({ kind: "bad_amount", actor: actorKey, counter: name, amount: value });
+      report(run, { kind: "bad_amount", actor: actorKey, counter: name, amount: value });
       return null;
     }
     const before = own(counters, name) ?? 0;
@@ -21175,8 +21305,11 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
   function runActions(run, actorKey, actions, event, opts, label) {
     const part = run.encounter.actors[actorKey].build?.parts?.find((p) => p.uid === opts.part) ?? null;
     for (const action of actions) {
+      if (!spend(run)) return;
+      const found = run.findings.length;
       const ctx = kernelContext(run, actorKey, { source: opts.source, change: opts.change, part, args: opts.args });
       applyAction(action, ctx, { ruleName: label });
+      spend(run, run.findings.length - found + ctx.effects.length);
       for (const e of ctx.effects) run.log.push({ event: event.id, actor: actorKey, report: e.name, text: e.effect });
       for (const record of ctx.raised) applyEffect(run, actorKey, record, under(opts, event));
     }
@@ -21185,7 +21318,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     const table = run.rules.registry.table(effect.table);
     const row = effect.row ?? null, declared = effect.value ?? 0;
     const refuse = (finding) => {
-      run.findings.push({ ...finding, actor: actorKey, table: effect.table });
+      report(run, { ...finding, actor: actorKey, table: effect.table });
       return null;
     };
     if (!table) return refuse({ kind: "no_table" });
@@ -21202,7 +21335,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       ...effect.area != null ? { area: effect.area } : {},
       ...undecided.length ? { undecided } : {}
     }, opts);
-    if (row === null && !table.rows.some((r) => r.text === text)) run.findings.push({ kind: "no_matching_row", actor: actorKey, table: table.name, roll });
+    if (row === null && !table.rows.some((r) => r.text === text)) report(run, { kind: "no_matching_row", actor: actorKey, table: table.name, roll });
     for (const name of statuses) applyEffect(run, actorKey, { kind: "status", name }, under(opts, event));
     runActions(run, actorKey, actions, event, opts, `table:${table.name}`);
     return event;
@@ -21217,16 +21350,16 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
   function takeTest(run, actorKey, effect, opts) {
     const skill = effect.characteristic, declared = effect.value ?? 0;
     if (!Number.isFinite(declared)) {
-      run.findings.push({ kind: "bad_amount", actor: actorKey, skill, amount: declared });
+      report(run, { kind: "bad_amount", actor: actorKey, skill, amount: declared });
       return null;
     }
     const seat = run.inputs.seatTarget ?? run.encounter.actors[actorKey].seats?.crew?.crew_rating ?? null;
     const rated = seat === null ? crewRating(run, actorKey, opts.source) : null;
     const given = rated ? rated.rating : seat;
-    if (given === null) run.findings.push({ kind: "no_test_target", actor: actorKey, skill });
+    if (given === null) report(run, { kind: "no_test_target", actor: actorKey, skill });
     const target = given ?? 0;
     if (!Number.isFinite(target)) {
-      run.findings.push({ kind: "bad_amount", actor: actorKey, skill, field: "target", amount: target });
+      report(run, { kind: "bad_amount", actor: actorKey, skill, field: "target", amount: target });
       return null;
     }
     const [ship, crew] = ["ship", "crew"].map((receiver) => typedModifiers(run, actorKey, { kind: "test", name: skill, receiver }, opts.source));
@@ -21244,7 +21377,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       outcome: t.success ? null : effect.onFail ?? null,
       ...undecided.length ? { undecided } : {}
     }, opts);
-    const unsupported = (followUp) => run.findings.push({ kind: "unsupported_follow_up", actor: actorKey, skill, followUp });
+    const unsupported = (followUp) => report(run, { kind: "unsupported_follow_up", actor: actorKey, skill, followUp });
     if (effect.avoidsHit) unsupported("avoids_hit");
     if (t.success) runActions(run, actorKey, effect.onPass ?? [], event, opts, `on_pass:${skill}`);
     else {
@@ -21262,7 +21395,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     if (!own(run.encounter.actors, actorKey)) throw new Error(`Unknown actor '${actorKey}'`);
     const handler = own(HANDLERS, effect.kind);
     if (!handler) {
-      run.findings.push({ kind: "unknown_effect", actor: actorKey, effect: effect.kind });
+      report(run, { kind: "unknown_effect", actor: actorKey, effect: effect.kind });
       return null;
     }
     if (budgetSpent(run)) return null;
@@ -21278,7 +21411,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
   var PART_FIELDS = ["state", ...Object.values(FLAG_FIELDS)];
   var isWorking = (part) => part.working !== false && !partDisabled(part);
   var sameText = (a, b) => String(a ?? "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
-  function newShipActor(build, rulesEntry, { name, system = "dh2", houseRules, environment } = {}) {
+  function newShipActor(build, rulesEntry, { name, system = "dh2", houseRules, environment, work = null } = {}) {
     const ship = structuredClone(build);
     if (houseRules !== void 0) ship.houseRules = !!houseRules;
     const seen = /* @__PURE__ */ new Set();
@@ -21302,16 +21435,16 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       squadrons: [],
       seats: {}
     };
-    return deriveActor(actor, rulesEntry, system, circumstancesNow({ environment }, actor));
+    return deriveActor(actor, rulesEntry, system, circumstancesNow({ environment }, actor), work);
   }
-  function deriveActor(actor, rulesEntry, system = "dh2", circumstances = null) {
+  function deriveActor(actor, rulesEntry, system = "dh2", circumstances = null, work = null) {
     for (const part of actor.build.parts ?? []) {
       const entry = own(actor.components, part.uid) ?? {};
       for (const field of PART_FIELDS) if (field in entry) part[field] = entry[field];
       if (partDisabled(part)) part.working = false;
       else if ("state" in entry || "disabled" in entry) part.working = true;
     }
-    const built = (ship) => buildShip(rulesEntry.registry, ship, { index: rulesEntry.index, system });
+    const built = (ship) => buildShip(rulesEntry.registry, ship, { index: rulesEntry.index, system, work });
     const now = { ...shipNow(actor), ...circumstances ? { circumstances } : {} };
     const { current, modifiers = [], facts, findings } = built(now);
     const { nominal } = built({ ...now, damaged: actor.build.damaged, conditions: actor.build.conditions, statuses: [] });
@@ -21320,6 +21453,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       if (!isComponentSource(src) || linked.has(src)) continue;
       findings.push({ kind: "modifier_source_unlinked", message: `${src.name}: no component of this ship has that name or uid, so its modifiers always count.`, source: src.name });
     }
+    findings.push(...missingSources(actor.build, rulesEntry.index));
     actor.derived = { nominal, current, modifiers, facts, findings };
     for (const [name, pool] of Object.entries(actor.pools)) {
       if (typeof nominal[name] !== "number") continue;
@@ -21328,17 +21462,32 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     }
     return actor;
   }
+  function missingSources(build, index) {
+    const rules = index?.modifiers.bound ?? /* @__PURE__ */ new Map(), sources = byRef(build.modifierSources ?? []);
+    return [...byRef(build.parts ?? [])].filter(([ref]) => rules.has(ref) && !sources.has(ref)).flatMap(([ref, parts]) => parts.map((part) => ({
+      kind: "modifier_source_missing",
+      ref,
+      part: part.name ?? null,
+      uid: part.uid,
+      message: `${part.name ?? part.uid}: the modifiers of ${rules.get(ref)[0].keyword ?? ref} do not count, because no modifier source of this ship carries "${ref}" (add one to modifierSources, with the uid "${part.uid}").`
+    })));
+  }
   function rederive(run, actorKey, event) {
     const actor = run.encounter.actors[actorKey];
     const before = Object.entries(actor.pools).map(([pool, { cur }]) => [pool, cur]);
-    deriveActor(actor, run.rules, run.system, circumstancesNow(run.encounter, actor));
+    deriveActor(actor, run.rules, run.system, circumstancesNow(run.encounter, actor), run.work);
     for (const [pool, cur] of before) {
       const after = actor.pools[pool].cur;
       if (cur !== null && after !== cur) recordEvent(run, actorKey, "pool_capped", { pool, before: cur, after }, { source: event.source, parent: event.id });
     }
   }
   function actorRules(rulesEntry, encounter) {
-    const inPlay = effectsForPhase(rulesEntry.registry.all(), "PLAY", { untagged: true });
+    const inPlay = /* @__PURE__ */ new Map();
+    for (const checkpoint of Object.values(CHECKPOINTS)) {
+      inPlay.set(checkpoint, effectsForPhase(rulesEntry.registry.at(checkpoint), "PLAY", { untagged: true }));
+    }
+    const carriers = /* @__PURE__ */ new WeakMap();
+    const carriersOf = (build) => ({ parts: byRef(build.parts ?? []), sources: byRef(build.modifierSources ?? []), linked: sourceParts(build) });
     return {
       registry: rulesEntry.registry,
       index: rulesEntry.index,
@@ -21349,22 +21498,28 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
         const broken = new Set((build.parts ?? []).filter((p) => !isWorking(p)).map((p) => p.uid));
         return derived.modifiers.filter((m) => !m.parsed.some((x) => broken.has(x.uid)));
       },
-      bound: (key, now = encounter) => {
+      *bound(key, now, checkpoint) {
         const { build } = now.actors[key];
-        const linked = sourceParts(build);
-        const reaches = (e, part) => e.always || isWorking(part);
-        const bind = (e, part, carrier = part) => {
-          const args = e.params ? bindParams(e, carrier) : null;
-          return args === MISSING ? [] : [{ ...e, part, args }];
-        };
-        return inPlay.flatMap((e) => {
-          if (!e.ref) return [e];
-          const carriers = (build.parts ?? []).filter((p) => p.refs?.includes(e.ref));
-          if (carriers.length) return carriers.filter((p) => reaches(e, p)).flatMap((part) => bind(e, part));
-          const partOf = (s) => linked.get(s) ?? s;
-          const source = (build.modifierSources ?? []).find((s) => s.refs?.includes(e.ref) && reaches(e, partOf(s)));
-          return source ? bind(e, partOf(source), source) : [];
-        });
+        if (!carriers.has(build)) carriers.set(build, carriersOf(build));
+        const { parts, sources, linked } = carriers.get(build);
+        const partOf = (s) => linked.get(s) ?? s;
+        const working = /* @__PURE__ */ new Map();
+        const workingWith = (ref) => working.get(ref) ?? working.set(ref, parts.get(ref).filter(isWorking)).get(ref);
+        for (const e of inPlay.get(checkpoint) ?? []) {
+          if (!e.ref) {
+            yield e;
+            continue;
+          }
+          const bind = (part, carrier = part) => {
+            const args = e.params ? bindParams(e, carrier) : null;
+            return args === MISSING ? [] : [{ ...e, part, args }];
+          };
+          if (parts.has(e.ref)) for (const part of e.always ? parts.get(e.ref) : workingWith(e.ref)) yield* bind(part);
+          else {
+            const source = sources.get(e.ref)?.find((s) => e.always || isWorking(partOf(s)));
+            if (source) yield* bind(partOf(source), source);
+          }
+        }
       }
     };
   }
@@ -21393,18 +21548,18 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     const { selector, state, flag } = effect;
     const field = flag === void 0 ? "state" : own(FLAG_FIELDS, flag);
     if (!field || field === "state" && !COMPONENT_STATES.includes(state)) {
-      run.findings.push({ kind: "bad_component_change", actor: actorKey, ...flag === void 0 ? { state } : { flag } });
+      report(run, { kind: "bad_component_change", actor: actorKey, ...flag === void 0 ? { state } : { flag } });
       return null;
     }
     const part = selectPart(run, actor, selector, opts.part);
     if (!part) {
-      run.findings.push({ kind: "no_component", selector });
+      report(run, { kind: "no_component", selector });
       return null;
     }
     const from = field === "state" ? partState(part) : !!part[field];
     const to = field === "state" ? state : !!effect.on;
     const event = recordEvent(run, actorKey, "component", { uid: part.uid, name: part.name, ...flag === void 0 ? {} : { flag }, from, to }, opts);
-    const change = { kind: "component", ...flag === void 0 ? { to } : { flag, gained: to } };
+    const change = { kind: "component", ...flag === void 0 ? { to } : { flag, gained: to, to: to ? flag : "" } };
     const apply = () => {
       actor.components[part.uid] = { ...own(actor.components, part.uid), [field]: to };
       rederive(run, actorKey, event);
@@ -21588,7 +21743,15 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     return run;
   }
   var NO_EVENT = { id: null, source: null };
-  var resultOf = ({ encounter, events, findings, undecided, log, rng }) => ({ encounter, events, findings, undecided, log, rollTrace: rng.trace, unused: rng.unused() });
+  function derivedFindings({ actors }) {
+    const told = /* @__PURE__ */ new Map();
+    for (const [actor, { derived }] of Object.entries(actors)) for (const f of derived.findings) {
+      const key = JSON.stringify([actor, f.kind, f.part, f.partIndex, f.uid, f.field, f.source, f.ref, f.rule]);
+      if (!told.has(key)) told.set(key, { ...f, actor, from: "derived" });
+    }
+    return [...told.values()];
+  }
+  var resultOf = ({ encounter, events, findings, undecided, log, rng }) => ({ encounter, events, findings: [...findings, ...derivedFindings(encounter)], undecided, log, rollTrace: rng.trace, unused: rng.unused() });
   function withUids(given, what, entry) {
     const build = structuredClone(objectAt(given, what));
     checkBuild(build, what, entry);
@@ -21651,10 +21814,10 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
   }
   var SELECTORS = { chosen: [], this: [], struck: [], random: ["type"], named: ["name"], of_type: ["type"] };
   var EFFECTS = {
-    lose: { fields: ["pool", "amount", "cause"], check(e, at) {
+    lose: { fields: ["pool", "amount", "cause"], check(e, at, entry) {
       poolAt(e, at);
       numberAt(e.amount, `${at}.amount`, 0);
-      optionalText(e.cause, `${at}.cause`);
+      if (!isBlank2(e.cause)) registeredAt(entry, "loss_cause", e.cause, `${at}.cause`);
     } },
     restore: { fields: ["pool", "amount"], check(e, at) {
       poolAt(e, at);
@@ -21688,7 +21851,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       optionalNumber(e.area, `${at}.area`);
     } },
     test: { fields: ["characteristic", "value", "onFail", "onFailRollTable", "onFailApply"], check(e, at, entry) {
-      nameAt(e.characteristic, `${at}.characteristic`);
+      registeredAt(entry, "skill", e.characteristic, `${at}.characteristic`);
       optionalNumber(e.value, `${at}.value`);
       optionalText(e.onFail, `${at}.onFail`);
       if (!isBlank2(e.onFailRollTable)) tableAt(e.onFailRollTable, `${at}.onFailRollTable`, entry);
@@ -21699,18 +21862,23 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
   var STATEMENT = "apply";
   function readEffect(given, at, entry) {
     if (typeof given === "string") {
-      let action;
-      try {
-        action = parseEffect(given);
-        const rule = { type: "Rule", kind: "ship", name: STATEMENT, on: CHECKPOINTS.UPKEEP_ROUND_END, branches: [{ when: null, actions: [action] }], line: 1, col: 1 };
-        const registers = new Registers().add({ registers: Object.entries(entry.registers ?? {}).map(([kind2, entries]) => ({ kind: kind2, entries })) });
-        compileRule(rule, null, registers);
-        checkPlayNames({ rules: [rule] }, registers);
-      } catch (err) {
-        fail(`${at} (${given}): ${err.message}`);
-      }
+      const asRule = (check2) => {
+        try {
+          return check2();
+        } catch (err) {
+          return fail(`${at} (${given}): ${err.message}`);
+        }
+      };
+      const registers = new Registers().add({ registers: Object.entries(entry.registers ?? {}).map(([kind2, entries]) => ({ kind: kind2, entries })) });
+      const { action, rule } = asRule(() => {
+        const action2 = parseEffect(given);
+        const rule2 = { type: "Rule", kind: "ship", name: STATEMENT, on: CHECKPOINTS.UPKEEP_ROUND_END, branches: [{ when: null, actions: [action2] }], line: 1, col: 1 };
+        compileRule(rule2, null, registers);
+        return { action: action2, rule: rule2 };
+      });
       if (action.action === "roll_on") tableAt(action.table, at, entry, action.row);
       if (action.onFailRollTable) tableAt(action.onFailRollTable, at, entry);
+      asRule(() => checkPlayNames({ rules: [rule] }, registers, { tables: entry.registry.tables().map((t) => t.name) }));
       return (run, key, opts) => applyStatement(run, key, action, STATEMENT, opts);
     }
     const { kind } = objectAt(given, at);
@@ -21738,10 +21906,10 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     return { ...isBlank2(distance) ? {} : { range: distance }, ...isBlank2(arc) ? {} : { arc } };
   }
   var APPLY_FIELDS = ["encounter", "actor", "source", "relation", "effects", "inputs", "dsl", "forcedRolls", "seed"];
-  function applyToShip(body, rules, rng) {
+  function applyToShip(body, rules, rng, { work } = {}) {
     only(body, APPLY_FIELDS, "the request");
     atMost(listAt(body.effects, "effects").length, MAX_EFFECTS, "effects");
-    const run = runOver(body.encounter, rules, { rng });
+    const run = runOver(body.encounter, rules, { rng, work });
     run.inputs = inputsOf(body.inputs, actorAt(run.encounter, body.actor));
     const source = sourceOf(body.source, run.encounter);
     run.relation = relationGiven(body.relation, source, body.actor);
@@ -21787,7 +21955,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     const actor = run.encounter.actors[key];
     const { build, generated } = withUids(given, "build", entry);
     const { system, basis, environment } = run.encounter;
-    const fresh = newShipActor(build, entry, { name: actor.name, system, houseRules: basis === "campaign", environment });
+    const fresh = newShipActor(build, entry, { name: actor.name, system, houseRules: basis === "campaign", environment, work: run.work });
     actor.build = fresh.build;
     const aboard = new Set((build.parts ?? []).map((p) => p.uid).filter((uid) => !Object.hasOwn(generated, uid) && !actor.generatedUids?.includes(uid)));
     actor.generatedUids = Object.keys(generated);
@@ -21797,10 +21965,10 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
   }
   var ACTOR_FIELDS = ["build", "toggles", "seats", "components", "pools", "statuses"];
   var SET_FIELDS = ["encounter", "relations", "environment", "actor", ...ACTOR_FIELDS, "dsl"];
-  function setShipEncounter(body, rules) {
+  function setShipEncounter(body, rules, { work } = {}) {
     only(body, SET_FIELDS, "the request");
     const { entry } = rules;
-    const run = runOver(body.encounter, rules);
+    const run = runOver(body.encounter, rules, { work });
     const { encounter } = run;
     const given = (field) => body[field] !== void 0;
     let generated = null;
@@ -21866,10 +22034,10 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     }
   }
   var TICK_FIELDS = ["encounter", "phase", "source", "dsl", "forcedRolls", "seed"];
-  function tickShipEncounter(body, rules, rng) {
+  function tickShipEncounter(body, rules, rng, { work } = {}) {
     only(body, TICK_FIELDS, "the request");
     if (!isBlank2(body.phase) && body.phase !== "ROUND_END") fail(`phase ${show(body.phase)}: a ship encounter ticks a whole round (leave phase out, or send ROUND_END)`);
-    const run = runOver(body.encounter, rules, { rng, maxEvents: MAX_TICK_EVENTS });
+    const run = runOver(body.encounter, rules, { rng, work, maxEvents: MAX_TICK_EVENTS });
     const ships = Object.keys(run.encounter.actors);
     const source = sourceOf(body.source, run.encounter);
     const held = new Set(Object.values(run.encounter.actors).flatMap((actor) => actor.statuses));
@@ -21878,7 +22046,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     };
     step(CHECKPOINTS.UPKEEP_ROUND_END);
     step(CHECKPOINTS.UPKEEP_TURN_END);
-    if (run.stopped) return resultOf(run);
+    if (workSpent(run) || run.stopped) return resultOf(run);
     for (const key of ships) {
       ageStatuses(run, key, held);
       resetCounters(run, key);
@@ -22075,7 +22243,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     for (const { label } of rollTrace) if (own(left, label)) left[label].shift();
     for (const label of Object.keys(left)) if (!left[label].length) delete left[label];
   }
-  function runScenario(scenario, { rules = [], detail, dice = {}, rulesRan = false } = {}) {
+  function runScenario(scenario, { rules = [], detail, dice = {}, rulesRan = false, maxWork = MAX_RUN_WORK } = {}) {
     if (detail !== void 0 && detail !== "full") fail(`detail: unknown value ${show2(detail)} ("full", or left out)`);
     checkScenario(scenario);
     checkDice(dice, "dice");
@@ -22086,11 +22254,11 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     let { encounter } = begun.body;
     const inPlay = rulesInPlay(begun.body.dslKey);
     const out = { title, ok: false, expectations: 0, noExpectations: false, pathVisits: 0, failures: [], setup: [], steps: [] };
-    const run = { visits: { n: 0, spent: false }, lists: /* @__PURE__ */ new WeakMap() };
+    const run = { visits: { n: 0, spent: false }, lists: /* @__PURE__ */ new WeakMap() }, work = newWork(maxWork);
     let total = 0, failed = false;
     const todo = ["setup", "steps"].flatMap((list) => scenario[list].map((step, index) => ({ list, step, index })));
     for (const [n, { list, step, index }] of todo.entries()) {
-      const { status, body } = dispatch("POST", ...requestOf("set" in step ? step : { dice: forced, ...step }, encounter, n + 1));
+      const { status, body } = dispatch("POST", ...requestOf("set" in step ? step : { dice: forced, ...step }, encounter, n + 1), { work });
       const refused = status !== 200;
       const answer = { encounter, events: [], findings: [], undecided: [], log: [], rollTrace: [], unused: [], ...refused ? {} : body };
       ({ encounter } = answer);
@@ -22099,17 +22267,19 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       if (!step.dice) takeFaces(forced, rollTrace);
       total += events.length;
       const over = total > MAX_SCENARIO_EVENTS;
+      const overworked = work.n >= work.max;
       const met = refused ? { failures: [`refused: ${body.error}`], checked: 0 } : check(step.expect ?? {}, answer, inPlay, run);
       const failures = firstOf([
         ...over ? [`the scenario has ${total} events, more than the ${MAX_SCENARIO_EVENTS} it may have`] : [],
         ...run.visits.spent ? [`the paths of the scenario led through more than the ${MAX_PATH_VISITS} nodes they may visit`] : [],
+        ...overworked ? [`the scenario has used up the ${work.max} rules, log entries and findings its steps may take together (work_limit)`] : [],
         ...met.failures,
         ...unused.map((label) => `unused forced die: ${cut(label)}`)
       ]);
       out.expectations += met.checked;
       out.failures.push(...failures.map((f) => `${list}[${index}]: ${f}`));
       out.pathVisits = run.visits.n;
-      const stops = refused || over || run.visits.spent;
+      const stops = refused || over || overworked || run.visits.spent;
       const shown = detail === "full" || stops || n === todo.length - 1 || failures.length > 0 && !failed;
       failed || (failed = failures.length > 0);
       out[list].push({
@@ -22215,12 +22385,13 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
   function shipRules(body) {
     if (Array.isArray(body.dsl)) {
       const text = body.dsl.join("\0");
-      for (const [k, e] of SHIP_RULES) if (e.text === text) return [k, e];
+      for (const [k, e] of SHIP_RULES) if (e.text === text) return keptRules(k, e);
       const key = `${fnv(text)}-${(++shipSeq).toString(36)}`;
       const registry = new Registry();
       const { programs, registers } = compileRegisters(body.dsl.map(String));
       const effects = programs.flatMap((p) => compile(p, { registers }));
-      for (const p of programs) checkPlayNames(p, registers);
+      const tables = programs.flatMap((p) => p.tables).map((t) => t.name);
+      for (const p of programs) checkPlayNames(p, registers, { tables });
       const reps = effects.flatMap((e) => (Array.isArray(e.replaces) ? e.replaces : e.replaces ? [e.replaces] : []).map((id) => [id, e.ref ?? null]));
       const gone = (e) => reps.some(([id, ref]) => (id === e.qualifiedId || id === e.ruleId) && (ref === null || ref === e.ref));
       registry.addAll(effects.filter((e) => !gone(e)));
@@ -22231,7 +22402,12 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     }
     const hit = SHIP_RULES.get(String(body.dslKey ?? ""));
     if (!hit) throw new Error("unknown dslKey: send the rules again as dsl: [texts]");
-    return [String(body.dslKey), hit];
+    return keptRules(String(body.dslKey), hit);
+  }
+  function keptRules(key, entry) {
+    SHIP_RULES.delete(key);
+    SHIP_RULES.set(key, entry);
+    return [key, entry];
   }
   var MAX_SHIP_ENTRIES = 500;
   function checkShipSize(ship, name = "ship") {
@@ -22428,15 +22604,15 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       const [dslKey, entry] = shipRules(body);
       return newShipEncounter(body, { dslKey, entry });
     },
-    "/api/encounter/apply": (body) => applyToShip(body, encounterRules(body), rngFor(body)),
-    "/api/encounter/set": (body) => setShipEncounter(body, encounterRules(body)),
+    "/api/encounter/apply": (body, { work } = {}) => applyToShip(body, encounterRules(body), rngFor(body), { work }),
+    "/api/encounter/set": (body, { work } = {}) => setShipEncounter(body, encounterRules(body), { work }),
     // A ship encounter ticks a whole round. For any other document,
     // Phase 4: run one upkeep phase over the encounter document.
     // { encounter, phase: 'TURN_START'|'TURN_END'|'ROUND_END', actorKey?, customRules?, disabledRules? }
-    "/api/encounter/tick": (body) => {
+    "/api/encounter/tick": (body, { work } = {}) => {
       const { encounter } = body;
       if (encounter !== void 0 && (encounter === null || typeof encounter !== "object" || Array.isArray(encounter))) throw new Error(`encounter must be an object (received ${encounter === null ? "null" : typeNameOf(encounter)})`);
-      if (isShipEncounter(encounter)) return tickShipEncounter(body, encounterRules(body), rngFor(body));
+      if (isShipEncounter(encounter)) return tickShipEncounter(body, encounterRules(body), rngFor(body), { work });
       const reg = registryFor(body);
       const rng = rngFor(body);
       const out = tickEncounter(body.encounter ?? emptyEncounter(), body.phase, reg, rng, body.actorKey ?? null);
@@ -22528,7 +22704,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       const effects = compile(program, { registers });
       compileTables(program);
       compileActions(program, { fallback: body?.system });
-      checkPlayNames(program, registers);
+      checkPlayNames(program, registers, { tables: program.tables.length ? [...program.tables, ...buildRegistry().tables()].map((t) => t.name) : [] });
       return {
         status: 200,
         body: {
@@ -22562,7 +22738,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     "/api/encounter/tick",
     "/api/scenario/run"
   ]);
-  function dispatch(method, path, body = {}) {
+  function dispatch(method, path, body = {}, context = {}) {
     const verb = String(method || "GET").toUpperCase();
     if (verb === "GET") {
       const fn = GET[path];
@@ -22585,7 +22761,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       const fn = POST[path];
       if (!fn) return { status: 404, body: { error: `Unknown endpoint ${path}` } };
       try {
-        return { status: 200, body: fn(body ?? {}) };
+        return { status: 200, body: fn(body ?? {}, context) };
       } catch (err) {
         return { status: 400, body: { error: err.message } };
       }
