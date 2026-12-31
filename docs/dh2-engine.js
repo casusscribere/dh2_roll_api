@@ -1,23 +1,55 @@
 (() => {
   // api/lib/dice.mjs
+  var MAX_DICE = 100;
+  var MAX_SIDES = 1e3;
+  var MAX_ROLLS = 1e4;
   var d = (sides, rng = Math.random, label = "") => Math.floor(rng(sides, label) * sides) + 1;
-  function rollScript(forced = [], base = Math.random) {
-    if (forced !== null && forced !== void 0 && !Array.isArray(forced)) {
+  function seededRng(seed) {
+    if (!Number.isFinite(seed)) throw new Error("seed must be a finite number");
+    let a = seed >>> 0;
+    return () => {
+      a = a + 1831565813 >>> 0;
+      let t = a;
+      t = Math.imul(t ^ t >>> 15, t | 1);
+      t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  var isBlank = (f) => f === null || f === void 0 || f === "";
+  function facesByLabel(forced) {
+    if (Object.prototype.toString.call(forced) !== "[object Object]") {
       throw new Error(
-        `forcedRolls must be an array of die results (received ${typeof forced})`
+        `forcedRolls must be an array of die results or an object of results by label (received ${typeof forced})`
       );
     }
+    const numeric = Object.keys(forced).find((key) => /^\d+$/.test(key));
+    if (numeric !== void 0) {
+      throw new Error(`forcedRolls by label cannot use the number '${numeric}' as a label; use an array to force by position`);
+    }
+    return new Map(Object.entries(forced).map(([label, faces]) => [label, Array.isArray(faces) ? faces : [faces]]));
+  }
+  function rollScript(forced = [], base = Math.random) {
     forced = forced ?? [];
+    const byLabel = Array.isArray(forced) ? null : facesByLabel(forced);
+    const rolled = /* @__PURE__ */ new Map();
+    const used = /* @__PURE__ */ new Set();
     const trace = [];
     const fn = (sides = 100, label = "") => {
       const index = trace.length;
-      const f = forced[index];
-      const want = f !== null && f !== void 0 && f !== "" && Number.isFinite(+f) ? +f : null;
+      if (index >= MAX_ROLLS) throw new Error(`One request cannot roll more than ${MAX_ROLLS} dice`);
+      const nth = rolled.get(label) ?? 0;
+      rolled.set(label, nth + 1);
+      const faces = byLabel ? byLabel.get(label) : forced;
+      const at = byLabel ? nth : index;
+      const f = faces?.[at];
+      const want = !isBlank(f) && Number.isFinite(+f) ? +f : null;
+      if (want !== null) used.add(byLabel ? `${at} ${label}` : at);
       const value = want !== null ? Math.min(sides, Math.max(1, Math.floor(want))) : Math.floor(base() * sides) + 1;
       trace.push({ index, sides, label, value, forced: want !== null });
       return (value - 0.5) / sides;
     };
     fn.trace = trace;
+    fn.unused = () => byLabel ? [...byLabel].filter(([label, faces]) => faces.some((f, i) => !isBlank(f) && !used.has(`${i} ${label}`))).map(([label]) => label) : [...forced.keys()].filter((i) => !isBlank(forced[i]) && !used.has(i)).map((i) => `#${i}`);
     return fn;
   }
   function parseDamageFormula(formula) {
@@ -326,6 +358,8 @@
     // --- upkeep pipeline (Phase 4): per-actor ticks against the EncounterState.
     //     Rules read the actor's active conditions and declare damage / tests;
     //     the engine owns duration decrement, severity decay, and cooldowns. ---
+    UPKEEP_ROUND_START: "upkeep.ROUND_START",
+    // start of the round (ship encounters; tickEncounter has no such phase)
     UPKEEP_TURN_START: "upkeep.TURN_START",
     // start of the actor's turn (On Fire burns, …)
     UPKEEP_TURN_END: "upkeep.TURN_END",
@@ -349,6 +383,8 @@
     // --- ship_build pipeline (RT voidships): the first pipeline that rolls no
     //     dice. lib/ship-build.mjs owns the fold (base → set → += per stat);
     //     rules contribute stat effects per part and adjust the folded line. ---
+    SHIP_HULL: "ship_build.HULL",
+    // first: declarations (built-ins, class grants, component modifiers, actions) -> ship facts
     SHIP_BASE: "ship_build.BASE",
     // once per ship, before the parts (base values every vessel has)
     SHIP_COMPONENTS: "ship_build.COMPONENTS",
@@ -357,15 +393,22 @@
     // once per stat line, after the fold (house rules: `set armour = …`)
     SHIP_MODIFIERS: "ship_build.MODIFIERS",
     // once per modifier source (a rules text on the ship): `declare modifier …`
-    SHIP_VALIDATE: "ship_build.VALIDATE"
+    SHIP_VALIDATE: "ship_build.VALIDATE",
     // checks: once per part (bound rules) and once for the ship: `declare finding …`
+    // --- ship_change pipeline: one change to a ship in play (a pool lost or restored, a component's state, a
+    //     status). BEFORE rules may reduce, set, cancel or replace it; AFTER rules raise further effects. ---
+    SHIP_CHANGE_BEFORE: "ship_change.BEFORE",
+    // the change is known, nothing applied yet
+    SHIP_CHANGE_AFTER: "ship_change.AFTER"
+    // the change is applied (change before / after known)
   });
   var PIPELINES = Object.freeze({
     attack: Object.values(CHECKPOINTS).filter((c) => !c.includes(".")),
     test: Object.values(CHECKPOINTS).filter((c) => c.startsWith("test.")),
     upkeep: Object.values(CHECKPOINTS).filter((c) => c.startsWith("upkeep.")),
     power: Object.values(CHECKPOINTS).filter((c) => c.startsWith("power.")),
-    ship_build: Object.values(CHECKPOINTS).filter((c) => c.startsWith("ship_build."))
+    ship_build: Object.values(CHECKPOINTS).filter((c) => c.startsWith("ship_build.")),
+    ship_change: Object.values(CHECKPOINTS).filter((c) => c.startsWith("ship_change."))
   });
   var CHECKPOINT_SET = new Set(Object.values(CHECKPOINTS));
   var Registry = class {
@@ -430,6 +473,110 @@
       Object.assign(this, init);
     }
   };
+
+  // api/lib/policies.mjs
+  var PERSONAL_ACTIONS = Object.freeze(["Half", "Full", "Reaction", "Free"]);
+  var SHIP_ACTIONS = Object.freeze([...PERSONAL_ACTIONS, "Manoeuvre", "Shooting", "Extended"]);
+  var LINES = {
+    dh2: Object.freeze({
+      system: "dh2",
+      /** DH2 p.24: DoS = 1 + tens difference. */
+      degrees: (target, roll, success) => success ? 1 + getDegree(target, roll) : 1 + getDegree(roll, target),
+      modifierCap: 60,
+      /** DH2 p.139: a successful test on an Unnatural characteristic gains half its value (round up) in DoS. */
+      unnaturalDos: true,
+      ship: null,
+      actionTypes: PERSONAL_ACTIONS
+    }),
+    rt1: Object.freeze({
+      system: "rt1",
+      /** RT core: one degree for every full 10 points the roll beats (or misses) the target. */
+      /*  (RT Core "The Core Mechanic": "For each full 10 points by which the Characteristic was exceeded"). The margin,
+       *  not the tens digits: 39 vs 45 is 0 degrees, where a tens-digit count would give 1. */
+      degrees: (target, roll, success) => Math.max(0, Math.floor((success ? target - roll : roll - target) / 10)),
+      modifierCap: 60,
+      /** RT: an Unnatural characteristic multiplies its bonus; it grants no extra degrees. */
+      unnaturalDos: false,
+      ship: Object.freeze({
+        /** A modifier source counts toward the stat tally unless its stat line already includes it: a book ship's
+         *  printed stats already contain its components' effects. */
+        countsInTally: (ship, source) => !(ship.source === "book" && source.fromComponent),
+        /** Power the ship gains or loses from its rules ("the ship suffers −2 Power"): not from components, card
+         *  abilities or the printed modifier line. */
+        adjustsPower: (source, item) => item.target === "Power" && !["component", "card", "printed"].includes(source.kind),
+        /** Ship actions (R5, 2026-12-22): RT procedures, resolved with the ship's `declare action_modifier` facts
+         *  (mods: [{ field, value, source, text }]). The rules' bonuses come from the DSL; the procedure is RT's. */
+        actions: Object.freeze({
+          /** RT Core p.228 Extended Repairs: a Tech-Use Test per week, degrees of success and failure tallied.
+           *  Success (DoS > DoF): 1d5 Hull Integrity back (never above the maximum) and every damaged,
+           *  depressurised and unpowered Component restored; destroyed ones must be replaced. Bonuses:
+           *  action_modifier "Extended Repairs" hull_integrity n (Easy to Repair: +2), test n (to each Tech-Use Test). */
+          "Extended Repairs": (inp = {}, mods = [], rng = Math.random) => {
+            const weeks = Array.isArray(inp.weeks) ? inp.weeks : [];
+            const dos = weeks.length ? weeks.reduce((a, w) => a + (Number(w.dos) || 0), 0) : Number(inp.dos) || 0;
+            const dof = weeks.length ? weeks.reduce((a, w) => a + (Number(w.dof) || 0), 0) : Number(inp.dof) || 0;
+            const sum = (f) => mods.filter((m) => m.field === f).reduce((a, m) => a + (Number(m.value) || 0), 0);
+            const success = dos > dof;
+            const roll = inp.roll != null ? Math.max(1, Math.min(5, Number(inp.roll) || 1)) : 1 + Math.floor(rng() * 5);
+            const bonus = sum("hull_integrity");
+            let restored = success ? roll + bonus : 0;
+            const cur = inp.integrity != null ? Number(inp.integrity) : null;
+            const max = inp.maxIntegrity != null ? Number(inp.maxIntegrity) : null;
+            let capped = false;
+            if (success && cur != null && max != null && cur + restored > max) {
+              restored = Math.max(0, max - cur);
+              capped = true;
+            }
+            return {
+              action: "Extended Repairs",
+              success,
+              dos,
+              dof,
+              roll: success ? roll : null,
+              bonus,
+              restored,
+              capped,
+              integrity: cur != null ? cur + restored : null,
+              testModifier: sum("test"),
+              restoresComponents: success,
+              modifiers: mods,
+              text: success ? `Repairs succeed (${dos} DoS vs ${dof} DoF): +${restored} Hull Integrity (1d5 = ${roll}${bonus ? ` ${bonus > 0 ? "+" : "\u2212"} ${Math.abs(bonus)} from the ship's rules` : ""}${capped ? ", capped at the maximum" : ""}); damaged, depressurised and unpowered Components are restored.` : `Repairs fail (${dos} DoS vs ${dof} DoF): nothing is repaired.`
+            };
+          }
+        })
+      }),
+      actionTypes: SHIP_ACTIONS
+    })
+  };
+  var POLICIES = Object.freeze({
+    ...LINES,
+    rt2: Object.freeze({
+      system: "rt2",
+      degrees: LINES.dh2.degrees,
+      modifierCap: 60,
+      unnaturalDos: false,
+      ship: LINES.rt1.ship,
+      actionTypes: SHIP_ACTIONS
+    })
+  });
+  var policyFor = (system) => Object.hasOwn(POLICIES, system) ? POLICIES[system] : POLICIES.dh2;
+
+  // api/lib/tables.mjs
+  function resolveTable(table, rng, modifier = 0, { row = null } = {}) {
+    if (row != null) {
+      const wanted = String(row).toLowerCase();
+      const named = table.rows.find((r) => r.text.toLowerCase() === wanted);
+      if (!named) throw new Error(`roll_table "${table.name}" has no row "${row}"`);
+      return { table: table.name, roll: null, modifier, text: named.text, statuses: named.statuses, actions: named.actions, fixed: true };
+    }
+    let natural = 0;
+    for (let k = 0; k < table.die.count; k++) natural += d(table.die.sides, rng, table.name);
+    const roll = natural + modifier;
+    const max = table.die.count * table.die.sides;
+    const lookup = Math.min(max, Math.max(table.die.count, roll));
+    const hit = table.rows.find((r) => lookup >= r.lo && lookup <= r.hi);
+    return { table: table.name, roll, modifier, text: hit?.text ?? "(no matching row)", statuses: hit?.statuses ?? [], actions: hit?.actions ?? [], fixed: false };
+  }
 
   // api/lib/rules/_util.mjs
   var entryName = (x) => x && typeof x === "object" ? String(x.name ?? "") : String(x ?? "");
@@ -529,6 +676,7 @@
             sides += s[i];
             advance();
           }
+          if (parseInt(intPart) > MAX_DICE || parseInt(sides) > MAX_SIDES) throw new DslError(`A dice literal has at most ${MAX_DICE} dice of at most ${MAX_SIDES} sides`, startLine, startCol);
           tokens.push({ type: "dice", count: parseInt(intPart), sides: parseInt(sides), line: startLine, col: startCol });
         } else {
           tokens.push({ type: "number", value: parseInt(intPart), line: startLine, col: startCol });
@@ -566,728 +714,367 @@
     return tokens;
   }
 
-  // api/lib/dsl/parser.mjs
-  var RULE_KINDS = /* @__PURE__ */ new Set([
-    "quality",
-    "talent",
-    "trait",
-    "circumstance",
-    "condition",
-    "configuration",
-    "mechanic",
-    "miscellaneous",
-    "component",
-    "hull",
-    "ship"
-    // ship_build labels (RT voidships)
-  ]);
-  var ACTION_TYPES = /* @__PURE__ */ new Set(["Half", "Full", "Reaction", "Free"]);
-  var CURRENT_DSL_VERSION = 3;
-  var COMPARE_OPS = /* @__PURE__ */ new Set(["==", "!=", ">=", "<=", ">", "<"]);
-  var Parser = class {
-    constructor(tokens) {
-      this.toks = tokens;
-      this.pos = 0;
+  // api/lib/dsl/typed-modifiers.mjs
+  var SHIP_STATS = [
+    "speed",
+    "manoeuvrability",
+    "detection",
+    "armour",
+    "turrets",
+    "integrity",
+    "shields",
+    "morale",
+    "population",
+    "power",
+    "space",
+    "crew_rating",
+    "attack_craft_rating"
+  ];
+  var ATTACK_FIELDS = ["bs", "damage", "range", "hits", "crit", "strength"];
+  var LOSS_POOLS = ["morale", "population", "integrity"];
+  var ARCS = ["prow", "port", "starboard", "aft", "dorsal", "keel"];
+  var RELATION_ARCS = ["prow", "port", "starboard", "aft"];
+  var REGISTER_KINDS = {
+    skill: "a skill or characteristic a test() names",
+    ship_action: "a ship action an action() names",
+    objective: "an Endeavour objective type an achievement() names",
+    circumstance: "a circumstance an in() condition names",
+    toggle: "a switch a toggle() condition names",
+    table: "a rollable table a table() names",
+    weapon_type: "a ship weapon type an attack() may be limited to",
+    loss_cause: "a cause a loss() may be limited to",
+    role: "a crew role a `for role()` receiver names",
+    counter: "a number a ship keeps in play (`set counter`, counter())",
+    status: "a status a ship may have in play"
+  };
+  var COUNTER_RESETS = ["never", "round"];
+  var TARGET_KINDS = {
+    stat: { min: 1, max: 1, args: [{ fixed: SHIP_STATS, what: "ship stat" }] },
+    test: { min: 1, max: 2, args: [{ register: "skill" }, { free: "a specialisation" }] },
+    action: { min: 1, max: 1, args: [{ register: "ship_action" }] },
+    attack: { min: 1, max: 2, args: [{ fixed: ATTACK_FIELDS, what: "attack field" }, { register: "weapon_type" }] },
+    achievement: { min: 1, max: 1, args: [{ register: "objective" }] },
+    loss: { min: 1, max: 2, args: [{ fixed: LOSS_POOLS, what: "pool" }, { register: "loss_cause" }] },
+    table: { min: 1, max: 1, args: [{ register: "table" }] }
+  };
+  var RECEIVER_KINDS = {
+    ship: null,
+    crew: null,
+    squadrons: null,
+    role: { register: "role" },
+    allies: { number: true },
+    enemies: { number: true },
+    ships: { number: true, optional: true },
+    other_ships: { number: true, optional: true }
+  };
+  var DEFAULT_GROUP = {
+    stat: "Ship stats",
+    test: "Crew tests",
+    action: "Ship actions",
+    attack: "Weapon attacks",
+    achievement: "Achievement Points",
+    loss: "Losses",
+    table: "Rollable tables"
+  };
+  var titled = (s) => String(s).replace(/_/g, " ").replace(/\b[a-z]/g, (c) => c.toUpperCase());
+  var Registers = class {
+    constructor() {
+      this.kinds = new Map(Object.keys(REGISTER_KINDS).map((k) => [k, /* @__PURE__ */ new Map()]));
     }
-    peek(offset = 0) {
-      return this.toks[this.pos + offset];
-    }
-    next() {
-      return this.toks[this.pos++];
-    }
-    atEof() {
-      return this.peek().type === "eof";
-    }
-    err(message, tok = this.peek()) {
-      return new DslError(message, tok.line, tok.col);
-    }
-    isKw(value, offset = 0) {
-      const t = this.peek(offset);
-      return t.type === "ident" && t.value === value;
-    }
-    isPunct(value, offset = 0) {
-      const t = this.peek(offset);
-      return t.type === "punct" && t.value === value;
-    }
-    isOp(value, offset = 0) {
-      const t = this.peek(offset);
-      return t.type === "op" && t.value === value;
-    }
-    expectPunct(value) {
-      if (!this.isPunct(value)) throw this.err(`Expected '${value}'`);
-      return this.next();
-    }
-    expectKw(value) {
-      if (!this.isKw(value)) throw this.err(`Expected '${value}'`);
-      return this.next();
-    }
-    expectString(what = "a quoted string") {
-      const t = this.peek();
-      if (t.type !== "string") throw this.err(`Expected ${what}`);
-      return this.next().value;
-    }
-    // --- program / rule ------------------------------------------------------
-    parseProgram() {
-      const rules = [], tables = [], actions = [], packages = [], specLists2 = [];
-      let dslVersion = null;
-      while (!this.atEof()) {
-        if (this.isKw("dsl") && this.peek(1)?.type === "number") {
-          const tok = this.peek();
-          this.next();
-          const v = this.next().value;
-          if (v < CURRENT_DSL_VERSION) {
-            throw new DslError(`dsl ${v} is no longer supported (current: dsl ${CURRENT_DSL_VERSION}) \u2014 run \`node tools/migrate-dsl.mjs <file> --write\` to upgrade`, tok.line, tok.col);
-          }
-          if (dslVersion === null) dslVersion = v;
-        } else if (this.isKw("roll_table")) tables.push(this.parseTable());
-        else if (this.isKw("spec_list")) specLists2.push(this.parseSpecList());
-        else if (this.isKw("action")) actions.push(this.parseActionDecl());
-        else if (this.isKw("package")) packages.push(this.parsePackage());
-        else rules.push(this.parseRule());
+    /** Add the `register` declarations of a parsed Program (same id twice: the first label wins). */
+    add(program) {
+      for (const r of program?.registers ?? []) {
+        const m = this.kinds.get(r.kind);
+        for (const e of r.entries) if (!m.has(e.id)) m.set(e.id, {
+          id: e.id,
+          label: e.label ?? titled(e.id),
+          ...e.default !== void 0 ? { default: e.default } : {},
+          ...e.reset ? { reset: e.reset } : {}
+        });
       }
-      return { type: "Program", rules, tables, actions, specLists: specLists2, dslVersion: dslVersion ?? CURRENT_DSL_VERSION, package: packages[0] ?? null, packages };
+      return this;
     }
-    // package "dh2.core.weapon-qualities" { system "dh2"  source "Book"  [requires "pkg"]* }
-    // File-level provenance: the rule system this content belongs to, the source
-    // book, and (future — layered registries) package dependencies.
-    parsePackage() {
-      const kw = this.expectKw("package");
-      const name = this.expectString("a quoted package name");
-      this.expectPunct("{");
-      let system = null, source = null;
-      const requires = [];
-      while (!this.isPunct("}")) {
-        if (this.atEof()) throw this.err("Unterminated package (expected '}')");
-        if (this.isKw("system")) {
-          this.next();
-          system = this.expectString('a system id (e.g. "dh2")');
-        } else if (this.isKw("source")) {
-          this.next();
-          source = this.expectString("a source book name");
-        } else if (this.isKw("requires")) {
-          this.next();
-          requires.push(this.expectString("a package name"));
-        } else throw this.err("Unexpected clause in package body (expected 'system', 'source' or 'requires')");
-      }
-      this.expectPunct("}");
-      return { type: "Package", name, system, source, requires, line: kw.line, col: kw.col };
+    get(kind, id) {
+      return this.kinds.get(kind)?.get(id) ?? null;
     }
-    // action "Name" { type Half|Full|Reaction|Free  [attack] [subtype <name>]* }
-    //   `attack` is sugar for `subtype attack` — the key subtype many rules read.
-    parseActionDecl() {
-      const kw = this.expectKw("action");
-      const name = this.expectString("a quoted action name");
-      this.expectPunct("{");
-      let actionType2 = null;
-      const subtypes = [];
-      const addSub = (s) => {
-        if (!subtypes.includes(s)) subtypes.push(s);
-      };
-      while (!this.isPunct("}")) {
-        if (this.atEof()) throw this.err("Unterminated action (expected '}')");
-        if (this.isKw("type")) {
-          this.next();
-          const t = this.peek();
-          if (t.type !== "ident" || !ACTION_TYPES.has(t.value)) throw this.err("Expected an action type (Half | Full | Reaction | Free)");
-          this.next();
-          actionType2 = t.value;
-        } else if (this.isKw("attack")) {
-          this.next();
-          addSub("attack");
-        } else if (this.isKw("subtype")) {
-          this.next();
-          const t = this.peek();
-          if (t.type !== "ident" && t.type !== "string") throw this.err("Expected a subtype name after subtype");
-          this.next();
-          addSub(t.value);
-        } else {
-          throw this.err("Unexpected clause in action body (expected 'type', 'attack' or 'subtype')");
-        }
-      }
-      this.expectPunct("}");
-      if (!actionType2) throw new DslError(`Action "${name}" is missing a 'type' clause`, kw.line, kw.col);
-      return { type: "ActionDecl", name, actionType: actionType2, subtypes, line: kw.line, col: kw.col };
-    }
-    // spec_list "Name" [open] { "A", "B", … } — a SPECIALIZATION SET for a
-    // specialist talent/skill (e.g. Weapon Training's weapon groups). `open`
-    // marks lists the rulebook leaves extensible ("Other…", GM's discretion):
-    // consumers offer the options AND a write-in. Same-named declarations
-    // MERGE (union) across rule layers, so campaign DSL can add a new weapon
-    // group without restating the core list.
-    parseSpecList() {
-      const kw = this.expectKw("spec_list");
-      const name = this.expectString("a quoted specialization-set name");
-      const open = this.isKw("open") ? (this.next(), true) : false;
-      this.expectPunct("{");
-      const options = [];
-      while (!this.isPunct("}")) {
-        if (this.atEof()) throw this.err("Unterminated spec_list (expected '}')");
-        options.push(this.expectString("a quoted specialization option"));
-        if (this.isPunct(",")) this.next();
-      }
-      this.expectPunct("}");
-      if (!options.length && !open) throw this.err(`spec_list "${name}" is empty and not open \u2014 it can never be satisfied`);
-      return { type: "SpecList", name, options, open, line: kw.line, col: kw.col };
-    }
-    // roll_table "Name" { die 1d10  <lo>[-<hi>]: "text" [=> "Status", …]  … }
-    parseTable() {
-      const kw = this.expectKw("roll_table");
-      const name = this.expectString("a quoted table name");
-      this.expectPunct("{");
-      this.expectKw("die");
-      const dieTok = this.peek();
-      if (dieTok.type !== "dice") throw this.err("Expected a dice literal (e.g. 1d10) after die");
-      this.next();
-      const rows = [];
-      while (!this.isPunct("}")) {
-        if (this.atEof()) throw this.err("Unterminated roll_table (expected '}')");
-        rows.push(this.parseTableRow());
-      }
-      this.expectPunct("}");
-      return { type: "Table", name, die: { count: dieTok.count, sides: dieTok.sides }, rows, line: kw.line, col: kw.col };
-    }
-    parseTableRow() {
-      const lo = this.peek();
-      if (lo.type !== "number") throw this.err("Expected a roll value (e.g. 1 or 1-2) for a table row");
-      this.next();
-      let hi = lo.value;
-      if (this.isOp("-")) {
-        this.next();
-        const h = this.peek();
-        if (h.type !== "number") throw this.err("Expected the end of a roll range after -");
-        this.next();
-        hi = h.value;
-      }
-      this.expectPunct(":");
-      const text = this.expectString("the row outcome text");
-      const statuses = [];
-      if (this.isOp("=>")) {
-        this.next();
-        statuses.push(this.expectString("a status name"));
-        while (this.isPunct(",")) {
-          this.next();
-          statuses.push(this.expectString("a status name"));
-        }
-      }
-      if (this.isPunct(";")) this.next();
-      return { lo: lo.value, hi, text, statuses };
-    }
-    parseRule() {
-      const kindTok = this.peek();
-      if (kindTok.type !== "ident" || !RULE_KINDS.has(kindTok.value)) {
-        throw this.err("Expected a rule kind (quality | talent | trait | circumstance | condition | configuration | mechanic | miscellaneous | component | hull | ship)");
-      }
-      this.next();
-      const name = this.expectString("a quoted rule name");
-      const rule = {
-        type: "Rule",
-        kind: kindTok.value,
-        name,
-        tier: null,
-        on: null,
-        priority: null,
-        meta: null,
-        replaces: null,
-        branches: [],
-        line: kindTok.line,
-        col: kindTok.col
-      };
-      if (this.isKw("tier")) {
-        this.next();
-        const n = this.peek();
-        if (n.type !== "number") throw this.err("Expected an integer after tier");
-        this.next();
-        rule.tier = n.value;
-      }
-      this.expectPunct("{");
-      while (!this.isPunct("}")) {
-        if (this.atEof()) throw this.err("Unterminated rule body (expected '}')");
-        this.parseClause(rule);
-      }
-      this.expectPunct("}");
-      if (!rule.on) throw new DslError(`Rule "${name}" is missing an 'on <checkpoint>' clause`, rule.line, rule.col);
-      if (!rule.branches.length) throw new DslError(`Rule "${name}" is missing a 'then ...' clause`, rule.line, rule.col);
-      if (rule.branches.length === 1) {
-        rule.when = rule.branches[0].when;
-        rule.actions = rule.branches[0].actions;
-      }
-      return rule;
-    }
-    // Rule-level clauses (`on`, `priority`) and `when …? then …` branches.
-    parseClause(rule) {
-      const t = this.peek();
-      if (this.isKw("on")) {
-        this.next();
-        const cp = this.peek();
-        if (cp.type !== "ident") throw this.err("Expected a checkpoint name after on");
-        this.next();
-        if (rule.on) throw this.err("Duplicate 'on' clause", t);
-        let name = cp.value;
-        if (this.isPunct(".") && this.peek(1)?.type === "ident") {
-          this.next();
-          name = `${name}.${this.next().value}`;
-        }
-        rule.on = name;
-      } else if (this.isKw("replaces")) {
-        this.next();
-        (rule.replaces ?? (rule.replaces = [])).push(this.expectString('a qualified rule id (e.g. "dh2.core.mechanics/jam")'));
-      } else if (this.isKw("priority")) {
-        this.next();
-        const n = this.peek();
-        if (n.type !== "number") throw this.err("Expected an integer after priority");
-        this.next();
-        rule.priority = n.value;
-      } else if (this.isKw("meta")) {
-        this.next();
-        this.expectPunct("{");
-        const meta = { page: null, ref: null, source: null };
-        while (!this.isPunct("}")) {
-          if (this.atEof()) throw this.err("Unterminated meta (expected '}')");
-          if (this.isKw("page")) {
-            this.next();
-            const n = this.peek();
-            if (n.type !== "number") throw this.err("Expected a page number after page");
-            this.next();
-            meta.page = n.value;
-          } else if (this.isKw("ref")) {
-            this.next();
-            meta.ref = this.expectString("a reference string");
-          } else if (this.isKw("source")) {
-            this.next();
-            meta.source = this.expectString("a source book name");
-          } else throw this.err("Unexpected clause in meta body (expected 'page', 'ref' or 'source')");
-        }
-        this.expectPunct("}");
-        rule.meta = meta;
-      } else if (this.isKw("when")) {
-        this.next();
-        const when = this.parsePredicate();
-        if (!this.isKw("then")) throw this.err("Expected 'then' after a 'when' condition");
-        this.next();
-        rule.branches.push({ when, actions: this.parseActionList() });
-      } else if (this.isKw("then")) {
-        this.next();
-        rule.branches.push({ when: null, actions: this.parseActionList() });
-      } else {
-        throw this.err(`Unexpected '${t.value ?? t.type}' in rule body (expected on | priority | meta | replaces | when | then)`);
-      }
-    }
-    parseActionList() {
-      const actions = [this.parseAction()];
-      while (this.isPunct(";")) {
-        this.next();
-        if (this.isPunct("}") || this.atClauseKeyword()) break;
-        actions.push(this.parseAction());
-      }
-      return actions;
-    }
-    atClauseKeyword() {
-      return this.isKw("on") || this.isKw("priority") || this.isKw("when") || this.isKw("then");
-    }
-    // --- predicates (boolean) ------------------------------------------------
-    parsePredicate() {
-      return this.parseOr();
-    }
-    parseOr() {
-      let left = this.parseAnd();
-      while (this.isKw("or")) {
-        this.next();
-        left = { type: "Logical", op: "or", left, right: this.parseAnd() };
-      }
-      return left;
-    }
-    parseAnd() {
-      let left = this.parseNot();
-      while (this.isKw("and")) {
-        this.next();
-        left = { type: "Logical", op: "and", left, right: this.parseNot() };
-      }
-      return left;
-    }
-    parseNot() {
-      if (this.isKw("not")) {
-        this.next();
-        return { type: "Unary", op: "not", operand: this.parseNot() };
-      }
-      return this.parseComparison();
-    }
-    parseComparison() {
-      const left = this.parseAtomPred();
-      const t = this.peek();
-      if (t.type === "op" && COMPARE_OPS.has(t.value)) {
-        this.next();
-        return { type: "Comparison", op: t.value, left, right: this.parseValue() };
-      }
-      return left;
-    }
-    parseAtomPred() {
-      if (this.isPunct("(")) {
-        this.next();
-        const inner = this.parsePredicate();
-        this.expectPunct(")");
-        return inner;
-      }
-      return this.parseValue();
-    }
-    // --- arithmetic expressions (action values) ------------------------------
-    parseExpr() {
-      return this.parseAdd();
-    }
-    parseAdd() {
-      let left = this.parseMul();
-      while (this.isOp("+") || this.isOp("-")) {
-        const op = this.next().value;
-        left = { type: "Binary", op, left, right: this.parseMul() };
-      }
-      return left;
-    }
-    parseMul() {
-      let left = this.parseUnary();
-      while (this.isOp("*") || this.isOp("/")) {
-        const op = this.next().value;
-        left = { type: "Binary", op, left, right: this.parseUnary() };
-      }
-      return left;
-    }
-    parseUnary() {
-      if (this.isOp("-")) {
-        this.next();
-        return { type: "Unary", op: "neg", operand: this.parseUnary() };
-      }
-      return this.parseFactor();
-    }
-    parseFactor() {
-      if (this.isPunct("(")) {
-        this.next();
-        const e = this.parseExpr();
-        this.expectPunct(")");
-        return e;
-      }
-      return this.parseValue();
-    }
-    // --- shared value/atom ---------------------------------------------------
-    parseValue() {
-      const t = this.peek();
-      if (t.type === "number") {
-        this.next();
-        return { type: "Number", value: t.value };
-      }
-      if (t.type === "string") {
-        this.next();
-        return { type: "String", value: t.value };
-      }
-      if (t.type === "dice") {
-        this.next();
-        return { type: "Dice", count: t.count, sides: t.sides };
-      }
-      if (t.type === "ident") {
-        if (t.value === "true" || t.value === "false") {
-          this.next();
-          return { type: "Boolean", value: t.value === "true" };
-        }
-        this.next();
-        let scope = null, name = t.value;
-        if (this.isPunct(".") && this.peek(1)?.type === "ident") {
-          this.next();
-          scope = name;
-          name = this.next().value;
-        }
-        if (this.isPunct("(")) {
-          this.next();
-          const args = [];
-          if (!this.isPunct(")")) {
-            args.push(this.parseExpr());
-            while (this.isPunct(",")) {
-              this.next();
-              args.push(this.parseExpr());
-            }
-          }
-          this.expectPunct(")");
-          return scope ? { type: "Call", scope, name, args } : { type: "Call", name, args };
-        }
-        return scope ? { type: "Identifier", scope, name } : { type: "Identifier", name };
-      }
-      throw this.err(`Expected a value, got '${t.value ?? t.type}'`);
-    }
-    // --- actions -------------------------------------------------------------
-    parseAction() {
-      const t = this.peek();
-      if (t.type !== "ident") throw this.err("Expected an action");
-      const kw = t.value;
-      switch (kw) {
-        case "add": {
-          this.next();
-          this.expectKw("modifier");
-          const name = this.expectString("a modifier name");
-          if (!this.isOp("=")) throw this.err("Expected '=' after modifier name");
-          this.next();
-          return { type: "Action", action: "add_modifier", name, value: this.parseExpr() };
-        }
-        case "set": {
-          this.next();
-          if (this.isKw("modifier")) {
-            this.next();
-            const name = this.expectString("a modifier name");
-            if (!this.isOp("=")) throw this.err("Expected '=' after modifier name");
-            this.next();
-            return { type: "Action", action: "set_modifier", name, value: this.parseExpr() };
-          }
-          const slotTok = this.peek();
-          if (slotTok.type !== "ident") throw this.err("Expected 'modifier' or a slot name after 'set'");
-          this.next();
-          let op;
-          if (this.isOp("+=")) op = "+=";
-          else if (this.isOp("=")) op = "=";
-          else throw this.err(`Expected '=' or '+=' after slot '${slotTok.value}'`);
-          this.next();
-          return { type: "Action", action: "set_slot", slot: slotTok.value, op, value: this.parseExpr() };
-        }
-        case "cancel": {
-          this.next();
-          this.expectKw("modifier");
-          return { type: "Action", action: "cancel_modifier", name: this.expectString("a modifier name") };
-        }
-        case "multiply_hits": {
-          this.next();
-          return { type: "Action", action: "multiply_hits", value: this.parseExpr() };
-        }
-        case "floor_die": {
-          this.next();
-          return { type: "Action", action: "floor_die", value: this.parseExpr() };
-        }
-        case "cap_die": {
-          this.next();
-          return { type: "Action", action: "cap_die", value: this.parseExpr() };
-        }
-        case "emit": {
-          this.next();
-          const name = this.expectString("an effect name");
-          let text = null;
-          if (this.isPunct(",")) {
-            this.next();
-            text = this.expectString("effect description text");
-          }
-          return { type: "Action", action: "emit", name, text };
-        }
-        case "suppress": {
-          this.next();
-          return { type: "Action", action: "suppress", name: this.expectString("the name of a rule to suppress") };
-        }
-        case "flag": {
-          this.next();
-          const t2 = this.peek();
-          if (t2.type !== "ident") throw this.err("Expected a flag name after flag");
-          this.next();
-          return { type: "Action", action: "set_flag", flag: t2.value };
-        }
-        case "corrode": {
-          this.next();
-          return { type: "Action", action: "corrode", value: this.parseExpr() };
-        }
-        case "declare": {
-          this.next();
-          if (this.isKw("test")) {
-            this.next();
-            return this.parseRequireTest();
-          }
-          if (this.isKw("status")) {
-            this.next();
-            return this.parseApplyStatus();
-          }
-          if (this.isKw("table_roll")) {
-            this.next();
-            return this.parseRollOn();
-          }
-          if (this.isKw("armour_damage")) {
-            this.next();
-            return { type: "Action", action: "corrode", value: this.parseExpr() };
-          }
-          if (this.isKw("damage")) {
-            this.next();
-            const value = this.parseExpr();
-            let reason = null;
-            if (this.isPunct(",")) {
-              this.next();
-              reason = this.expectString("a reason");
-            }
-            return { type: "Action", action: "declare_damage", value, reason };
-          }
-          if (this.isKw("smoke")) {
-            this.next();
-            const radius = this.parseExpr();
-            let duration = null;
-            if (this.isKw("duration")) {
-              this.next();
-              duration = this.parseExpr();
-            }
-            return { type: "Action", action: "declare_smoke", radius, duration };
-          }
-          if (this.isKw("scatter_hit")) {
-            this.next();
-            return { type: "Action", action: "declare_scatter_hit", value: this.parseExpr() };
-          }
-          if (this.isKw("finding")) {
-            this.next();
-            const kind = this.expectString("a finding kind");
-            if (this.isPunct(",")) this.next();
-            const message = this.parseExpr();
-            let value = null, expected = null, field = null, source = null;
-            for (; ; ) {
-              if (this.isKw("value")) {
-                this.next();
-                value = this.parseExpr();
-              } else if (this.isKw("expected")) {
-                this.next();
-                expected = this.parseExpr();
-              } else if (this.isKw("field")) {
-                this.next();
-                field = this.parseExpr();
-              } else if (this.isKw("source")) {
-                this.next();
-                source = this.expectString("a citation");
-              } else break;
-            }
-            return { type: "Action", action: "declare_finding", kind, message, value, expected, field, source };
-          }
-          if (this.isKw("modifier")) {
-            this.next();
-            const target = this.expectString("what the modifier applies to");
-            if (this.isPunct(",")) this.next();
-            const value = this.parseExpr();
-            let core = null, set = null, text = null;
-            for (; ; ) {
-              if (this.isKw("core")) {
-                this.next();
-                core = this.expectString("a ship stat");
-              } else if (this.isKw("set")) {
-                this.next();
-                set = this.parseExpr();
-              } else if (this.isKw("text")) {
-                this.next();
-                text = this.expectString("the sentence");
-              } else break;
-            }
-            return { type: "Action", action: "declare_modifier", target, value, core, set, text };
-          }
-          if (this.isKw("event")) {
-            this.next();
-            const name = this.expectString("an event name");
-            let text = null;
-            if (this.isPunct(",")) {
-              this.next();
-              text = this.expectString("event description text");
-            }
-            return { type: "Action", action: "emit", name, text };
-          }
-          throw this.err("Expected 'test', 'status', 'table_roll', 'armour_damage', 'damage', 'smoke', 'scatter_hit', 'finding', 'modifier' or 'event' after declare");
-        }
-        case "bump_quality": {
-          this.next();
-          const name = this.expectString("a quality name");
-          this.expectKw("by");
-          return { type: "Action", action: "bump_quality", name, value: this.parseExpr() };
-        }
-        case "add_quality": {
-          this.next();
-          return { type: "Action", action: "add_quality", name: this.expectString("a quality name") };
-        }
-        case "require_test": {
-          this.next();
-          return this.parseRequireTest();
-        }
-        case "roll_on": {
-          this.next();
-          return this.parseRollOn();
-        }
-        case "apply_status": {
-          this.next();
-          return this.parseApplyStatus();
-        }
-        default:
-          throw this.err(`Unknown action '${kw}'`);
-      }
-    }
-    // --- declaration bodies (shared by the legacy verbs and `declare …`) ------
-    // require_test "Char" <modifier-expr> "on-fail" [avoids_hit] [=> roll_on "T" | apply_status … | damage e]
-    parseRequireTest() {
-      const characteristic = this.expectString('a characteristic name (e.g. "Toughness")');
-      const value = this.parseExpr();
-      const onFail = this.expectString("the on-fail consequence text");
-      let avoidsHit = false;
-      if (this.isKw("avoids_hit")) {
-        this.next();
-        avoidsHit = true;
-      }
-      let onFailRollTable = null, onFailApply = null, onFailDamage = null;
-      if (this.isOp("=>")) {
-        this.next();
-        if (this.isKw("damage")) {
-          this.next();
-          onFailDamage = this.parseExpr();
-        } else if (this.isKw("roll_on") || this.isKw("table_roll")) {
-          this.next();
-          onFailRollTable = this.expectString("a roll_table name");
-        } else if (this.isKw("apply_status") || this.isKw("status")) {
-          this.next();
-          const name = this.expectString("a condition name");
-          let value2 = null, duration = null, location = null;
-          while (this.isKw("value") || this.isKw("duration") || this.isKw("location")) {
-            if (this.isKw("value")) {
-              this.next();
-              value2 = this.parseExpr();
-            } else if (this.isKw("duration")) {
-              this.next();
-              duration = this.parseExpr();
-            } else {
-              this.next();
-              location = this.parseExpr();
-            }
-          }
-          onFailApply = { name, value: value2, duration, location };
-        } else throw this.err("Expected 'roll_on', 'apply_status' or 'damage' after =>");
-      }
-      return { type: "Action", action: "require_test", characteristic, value, onFail, onFailRollTable, onFailApply, onFailDamage, avoidsHit };
-    }
-    // roll_on "Table" [+ <modifier>] [area <expr>]
-    parseRollOn() {
-      const table = this.expectString("a roll_table name");
-      let value = null, area = null;
-      if (this.isOp("+")) {
-        this.next();
-        value = this.parseExpr();
-      }
-      if (this.isKw("area")) {
-        this.next();
-        area = this.parseExpr();
-      }
-      return { type: "Action", action: "roll_on", table, value, area };
-    }
-    // apply_status "Name" [value e] [duration e] [location e] [, "reason"]
-    parseApplyStatus() {
-      const name = this.expectString("a status name");
-      let value = null, duration = null, location = null, reason = null;
-      while (this.isKw("value") || this.isKw("duration") || this.isKw("location")) {
-        if (this.isKw("value")) {
-          this.next();
-          value = this.parseExpr();
-        } else if (this.isKw("duration")) {
-          this.next();
-          duration = this.parseExpr();
-        } else {
-          this.next();
-          location = this.parseExpr();
-        }
-      }
-      if (this.isPunct(",")) {
-        this.next();
-        reason = this.expectString("a reason");
-      }
-      return { type: "Action", action: "apply_status", name, value, duration, location, reason };
+    /** Plain data, for a consumer: { skill: [{id, label}], … } (empty kinds left out). */
+    toJSON() {
+      return Object.fromEntries([...this.kinds].filter(([, m]) => m.size).map(([k, m]) => [k, [...m.values()]]));
     }
   };
-  function parse(src) {
-    return new Parser(tokenize(src)).parseProgram();
+  function near(id, names) {
+    const k = String(id).toLowerCase().replace(/[^a-z0-9]/g, "");
+    const hit = names.find((n) => n.toLowerCase().replace(/[^a-z0-9]/g, "") === k) ?? names.find((n) => n.toLowerCase().startsWith(k.slice(0, 4)) && Math.abs(n.length - String(id).length) <= 2);
+    return hit ? ` Did you mean "${hit}"?` : "";
   }
+  function checkFixed(value, list, what, where) {
+    if (!list.includes(value)) throw new DslError(`Unknown ${what} "${value}" in ${where} (one of: ${list.join(", ")}).${near(value, list)}`, where.line, where.col);
+  }
+  function checkRegistered(registers, kind, id, where) {
+    if (registers.get(kind, id)) return;
+    const names = [...registers.kinds.get(kind).keys()];
+    throw new DslError(`"${id}" is not a registered ${kind} in ${where} \u2014 ${names.length ? `known: ${names.slice(0, 12).join(", ")}${names.length > 12 ? ", \u2026" : ""}.` : `no file declares any (add: register ${kind} { "${id}" }).`}${near(id, names)}`, where.line, where.col);
+  }
+  var whereOf = (rule) => ({ line: rule.line, col: rule.col, toString: () => `rule "${rule.name}"` });
+  function checkTarget(t, registers, where) {
+    if (t.kind === "incoming") return checkTarget(t.of, registers, where);
+    const def = TARGET_KINDS[t.kind];
+    t.args.forEach((a, i) => {
+      const how = def.args[i];
+      if (how.fixed) checkFixed(a, how.fixed, how.what, where);
+      else if (how.register) checkRegistered(registers, how.register, a, where);
+    });
+  }
+  function checkTypedAction(a, registers, rule) {
+    const where = whereOf(rule);
+    if (a.action === "note") return;
+    checkTarget(a.target, registers, where);
+    if (a.receiver?.kind === "role") checkRegistered(registers, "role", a.receiver.name, where);
+    if (a.arc !== null && a.arc !== void 0) {
+      checkFixed(a.arc, ARCS, "arc", where);
+      if (a.target.kind !== "stat" && a.target.kind !== "attack" && a.target.kind !== "incoming") throw new DslError(`'arc' applies to stat() and attack() targets in ${where}`, where.line, where.col);
+    }
+    if (a.min !== null && a.min !== void 0 && a.target.kind !== "loss") throw new DslError(`'min' applies to loss() targets in ${where}`, where.line, where.col);
+  }
+  var PLAY_FACTS = /* @__PURE__ */ new Set(["aboard"]);
+  var PLAY_CALLS = /* @__PURE__ */ new Set(["in", "undamaged", "status", "below", "arc", "within"]);
+  var isCounter = (n) => n.type === "Call" && !n.scope && n.name === "counter";
+  var isPlayAtom = (n) => n.type === "Identifier" && !n.scope && PLAY_FACTS.has(n.name) || n.type === "Call" && !n.scope && PLAY_CALLS.has(n.name) || n.type === "Call" && !n.scope && n.name === "toggle" && n.args.length === 1 || n.type === "Comparison" && isCounter(n.left) && classify(n.right) === "build";
+  function classify(n) {
+    if (!n || typeof n !== "object") return "build";
+    if (isPlayAtom(n)) return "play";
+    if (isCounter(n)) return "mixed";
+    const kids = n.type === "Logical" ? [n.left, n.right] : n.type === "Unary" ? [n.operand] : n.type === "Comparison" || n.type === "Binary" ? [n.left, n.right] : n.type === "Call" ? n.args : [];
+    const kinds = new Set(kids.map(classify));
+    if (kinds.has("mixed") || kinds.size > 1) return "mixed";
+    if (kinds.has("play")) return n.type === "Logical" || n.type === "Unary" && n.op === "not" ? "play" : "mixed";
+    return "build";
+  }
+  var plainNumber = (n) => n?.type === "Number" ? n.value : null;
+  function toCondition(n, registers, where) {
+    const refuse = (message) => {
+      throw new DslError(`${message} in ${where}`, where.line, where.col);
+    };
+    if (n.type === "Logical") {
+      const key = n.op === "and" ? "all" : "any";
+      const parts = [toCondition(n.left, registers, where), toCondition(n.right, registers, where)].flatMap((c) => c[key] ? c[key] : [c]);
+      return { [key]: parts };
+    }
+    if (n.type === "Unary") return { not: toCondition(n.operand, registers, where) };
+    if (n.type === "Identifier") return { is: n.name };
+    const call = n.type === "Comparison" ? n.left : n;
+    const arg = call.args[0];
+    if (call.name === "within") {
+      const range = plainNumber(arg);
+      if (call.args.length !== 1 || range === null) refuse("within() takes a number (void units)");
+      return { within: range };
+    }
+    if (call.name === "below") {
+      const limit = plainNumber(call.args[1]);
+      if (call.args.length !== 2 || arg.type !== "String" || limit === null) refuse("below() takes a pool and a number");
+      checkFixed(arg.value, LOSS_POOLS, "pool", where);
+      return { below: arg.value, n: limit };
+    }
+    if (call.args.length !== 1 || arg?.type !== "String") refuse(`${call.name}() takes one quoted name`);
+    if (call.name === "counter") {
+      const value = plainNumber(n.right);
+      if (value === null) refuse("counter() is compared with a plain number");
+      checkRegistered(registers, "counter", arg.value, where);
+      return { counter: arg.value, op: n.op, n: value };
+    }
+    if (n.name === "status") {
+      checkRegistered(registers, "status", arg.value, where);
+      return { status: arg.value };
+    }
+    if (n.name === "arc") {
+      checkFixed(arg.value, RELATION_ARCS, "arc", where);
+      return { arc: arg.value };
+    }
+    if (n.name === "undamaged") return { undamaged: arg.value.trim().toLowerCase(), label: `The ${titled(arg.value.trim())} is not Damaged` };
+    if (n.name === "in") {
+      checkRegistered(registers, "circumstance", arg.value, where);
+      return { in: arg.value, label: registers.get("circumstance", arg.value).label };
+    }
+    checkRegistered(registers, "toggle", arg.value, where);
+    const t = registers.get("toggle", arg.value);
+    return { toggle: arg.value, label: t.label, default: !!t.default };
+  }
+  function liftConditions(when, registers, rule) {
+    if (!when) return { when: null, condition: null };
+    const where = whereOf(rule);
+    const terms = [];
+    (function flat(n) {
+      if (n.type === "Logical" && n.op === "and") {
+        flat(n.left);
+        flat(n.right);
+      } else terms.push(n);
+    })(when);
+    const build = [], play = [];
+    for (const t of terms) {
+      const c = classify(t);
+      if (c === "mixed") throw new DslError(`A condition about play (aboard, in(), toggle(), undamaged(), status(), below(), arc(), within()) can only be joined to build-time facts with 'and' in ${where}; a counter is asked as counter("name") >= n`, where.line, where.col);
+      (c === "play" ? play : build).push(t);
+    }
+    const stored = play.map((t) => toCondition(t, registers, where));
+    return {
+      when: build.length ? build.reduce((l, r) => ({ type: "Logical", op: "and", left: l, right: r })) : null,
+      condition: stored.length === 0 ? null : stored.length === 1 ? stored[0] : { all: stored.flatMap((c) => c.all ? c.all : [c]) }
+    };
+  }
+  var usesPlayConditions = (when) => classify(when) !== "build";
+  function targetLabel(t, registers = null) {
+    const lab = (kind, id) => registers?.get(kind, id)?.label ?? titled(id);
+    const [a, b] = t.args ?? [];
+    switch (t.kind) {
+      case "stat":
+        return titled(a);
+      case "test":
+        return `${lab("skill", a)}${b ? ` (${b})` : ""} tests`;
+      case "action":
+        return lab("ship_action", a);
+      case "attack":
+        return `${b ? `${lab("weapon_type", b)} ` : "Ship weapon "}${{ bs: "Ballistic Skill", damage: "damage", range: "range", hits: "hits", crit: "Critical Hit result", strength: "Strength" }[a]}`;
+      case "achievement":
+        return `${lab("objective", a)} Achievement Points`;
+      case "loss":
+        return `${{ morale: "Morale damage", population: "Crew Population losses", integrity: "Hull Integrity damage" }[a]}${b ? ` (${lab("loss_cause", b)})` : ""}`;
+      case "table":
+        return `${lab("table", a)} rolls`;
+      case "incoming":
+        return `${targetLabel(t.of, registers)} against this ship`;
+      default:
+        return String(t.kind);
+    }
+  }
+  var RECEIVER_LABEL = { crew: "the crew", squadrons: "its squadrons", allies: "allied ships", enemies: "enemy ships", ships: "all ships", other_ships: "all other ships" };
+  var AURA = /* @__PURE__ */ new Set(["allies", "enemies", "ships", "other_ships"]);
+  var signedAtoms = (c, negated = false) => {
+    if (!c) return [];
+    if (c.all || c.any) return (c.all ?? c.any).flatMap((x) => signedAtoms(x, negated));
+    return c.not ? signedAtoms(c.not, !negated) : [{ atom: c, negated }];
+  };
+  var conditionAtoms = (c) => signedAtoms(c).map((x) => x.atom);
+  function gateLabel(x, registers) {
+    const lab = (kind, id) => registers?.get(kind, id)?.label ?? id;
+    if (x.is) return titled(x.is);
+    if (x.status) return lab("status", x.status);
+    if (x.below) return `${titled(x.below)} ${x.n} or less`;
+    if (x.counter) return `${lab("counter", x.counter)} ${x.op} ${x.n}`;
+    if (x.arc) return `${titled(x.arc)} arc`;
+    if (x.within !== void 0) return `Within ${x.within} void units`;
+    return x.label;
+  }
+  function typedItem(a, { delta, min = null, registers = null }) {
+    const t = a.target, inner = t.kind === "incoming" ? t.of : t;
+    const target = t.kind === "incoming" ? { kind: "incoming", of: plainTarget(t.of) } : plainTarget(t);
+    const atoms = signedAtoms(a.condition);
+    const printed = (list) => list.map(({ atom, negated }) => `${negated ? "not " : ""}${gateLabel(atom, registers)}`);
+    const gates = printed(atoms.filter((x) => !x.atom.toggle));
+    const toggles = printed(atoms.filter((x) => x.atom.toggle));
+    const recv = a.receiver && a.receiver.kind !== "ship" ? a.receiver : null;
+    return {
+      target: a.label ?? targetLabel(t, registers),
+      delta,
+      set: null,
+      text: a.text ?? null,
+      core: t.kind === "stat" && !recv ? t.args[0] : null,
+      // another receiver's stat is never tallied into this ship's
+      group: a.group ?? (t.kind === "incoming" ? "Against this ship" : recv && AURA.has(recv.kind) ? "Auras" : DEFAULT_GROUP[inner.kind]),
+      ...a.arc ? { arc: a.arc } : {},
+      ...min !== null ? { min } : {},
+      ...t.kind === "incoming" ? { against: true } : {},
+      ...inner.kind === "action" ? { action: targetLabel(inner, registers) } : {},
+      ...gates.length ? { gate: gates.join(", ") } : {},
+      ...toggles.length ? { toggle: toggles.join(", ") } : {},
+      ...recv ? { receivers: recv.kind === "role" ? registers?.get("role", recv.name)?.label ?? titled(recv.name) : RECEIVER_LABEL[recv.kind] } : {},
+      ...recv?.range !== void 0 ? { range: recv.range } : {},
+      typed: {
+        target,
+        for: recv ? { ...recv } : { kind: "ship" },
+        ...a.condition ? { when: a.condition } : {},
+        ...a.dice ? { dice: { ...a.dice } } : {},
+        ...a.per ? { per: a.per } : {}
+      }
+    };
+  }
+  var plainTarget = (t) => ({ kind: t.kind, name: t.args[0], ...t.args[1] !== void 0 ? { [SECOND_ARG[t.kind]]: t.args[1] } : {} });
+  var SECOND_ARG = { test: "spec", attack: "weapon", loss: "cause" };
+  var COMPARE = {
+    "==": (a, b) => a === b,
+    "!=": (a, b) => a !== b,
+    ">": (a, b) => a > b,
+    "<": (a, b) => a < b,
+    ">=": (a, b) => a >= b,
+    "<=": (a, b) => a <= b
+  };
+  var ifNumber = (value, test) => Number.isFinite(value) ? test(value) : null;
+  function evalCondition(c, state = {}) {
+    if (!c) return true;
+    if (c.all) {
+      let out = true;
+      for (const x of c.all) {
+        const v = evalCondition(x, state);
+        if (v === false) return false;
+        if (v === null) out = null;
+      }
+      return out;
+    }
+    if (c.any) {
+      let out = false;
+      for (const x of c.any) {
+        const v = evalCondition(x, state);
+        if (v === true) return true;
+        if (v === null) out = null;
+      }
+      return out;
+    }
+    if (c.not) {
+      const v = evalCondition(c.not, state);
+      return v === null ? null : !v;
+    }
+    if (c.is) return typeof state[c.is] === "boolean" ? state[c.is] : null;
+    if (c.in) return Array.isArray(state.circumstances) ? state.circumstances.includes(c.in) : null;
+    if (c.undamaged) return Array.isArray(state.damaged) ? !state.damaged.some((d2) => String(d2).trim().toLowerCase() === c.undamaged) : null;
+    if (c.toggle) {
+      const v = state.toggles?.[c.toggle] ?? state.toggles?.[c.label];
+      return typeof v === "boolean" ? v : !!c.default;
+    }
+    if (c.status) return Array.isArray(state.statuses) ? state.statuses.some((s) => normName(s?.name ?? s) === normName(c.status)) : null;
+    if (c.below) return ifNumber(state.pools?.[c.below]?.cur, (cur) => cur <= c.n);
+    if (c.counter) return state.counters ? ifNumber(Object.hasOwn(state.counters, c.counter) ? state.counters[c.counter] : 0, (v) => COMPARE[c.op](v, c.n)) : null;
+    if (c.arc) return typeof state.arc === "string" ? state.arc === c.arc : null;
+    if (c.within !== void 0) return ifNumber(state.distance, (d2) => d2 <= c.within);
+    return null;
+  }
+  var sameTarget = (have, want) => have.kind === want.kind && have.name === want.name && (have.spec === void 0 || have.spec === want.spec) && (have.weapon === void 0 || have.weapon === want.weapon) && (have.cause === void 0 || have.cause === want.cause);
+  function selectModifiers(modifiers, query, state = {}) {
+    const flat = (modifiers ?? []).flatMap((m) => Array.isArray(m?.parsed) ? m.parsed.map((p) => ({ ...p, source: m.source ?? null, text: m.text ?? null })) : [m]);
+    const want = { kind: query.kind, name: query.name, spec: query.spec, weapon: query.weapon, cause: query.cause };
+    const recv = typeof query.receiver === "object" && query.receiver ? { kind: "role", name: query.receiver.role } : { kind: query.receiver ?? "ship" };
+    const entries = [], undecided = [];
+    for (const p of flat) {
+      const t = p?.typed;
+      if (!t) continue;
+      const incoming = t.target.kind === "incoming";
+      if (incoming !== !!query.incoming) continue;
+      if (!sameTarget(incoming ? t.target.of : t.target, want)) continue;
+      if (t.for.kind !== recv.kind || recv.kind === "role" && t.for.name !== recv.name) continue;
+      if (t.for.range !== void 0 && typeof state.distance === "number" && state.distance > t.for.range) continue;
+      if (p.arc && query.arc && p.arc !== query.arc) continue;
+      const v = evalCondition(t.when, state);
+      if (v === true) entries.push(p);
+      else if (v === null) undecided.push(p);
+    }
+    const mins = entries.map((p) => p.min).filter((x) => typeof x === "number");
+    return {
+      entries,
+      undecided,
+      total: entries.reduce((a, p) => a + (t_(p).dice ? 0 : Number(p.delta) || 0), 0),
+      dice: entries.filter((p) => t_(p).dice).map((p) => t_(p).dice),
+      min: mins.length ? Math.max(...mins) : null
+    };
+  }
+  var t_ = (p) => p.typed;
 
   // api/lib/actions.mjs
   var ACTIONS = {
@@ -1328,7 +1115,7 @@
   var nameOf = (x) => x && typeof x === "object" ? String(x.name ?? "") : String(x ?? "");
   var hasNamed = (list, name) => (list ?? []).some((x) => normName(nameOf(x)).startsWith(normName(name)));
   var findNamed = (list, name) => (list ?? []).find((x) => normName(nameOf(x)).startsWith(normName(name)));
-  var SCOPE_NAMES = ["attacker", "target", "weapon", "opposing_weapon", "ship", "component"];
+  var SCOPE_NAMES = ["attacker", "target", "weapon", "opposing_weapon", "ship", "component", "source", "change", "relation"];
   var FACT_DEFS = [
     // --- weapon / actor ------------------------------------------------------
     { name: "is_melee", type: "bool", summary: "The attack is a melee attack.", scopes: {
@@ -1375,9 +1162,13 @@
       attacker: (c) => c.jamThreshold ?? 96,
       weapon: (c) => c.jamThreshold ?? 96
     } },
-    { name: "craftsmanship", type: "string", summary: `The weapon's craftsmanship: "Poor", "Common", "Good", or "Best".`, scopes: {
+    { name: "craftsmanship", type: "string", summary: `Craftsmanship: "Poor", "Common", "Good", or "Best". Scopes: attacker/weapon (the weapon); component (ship_build.COMPONENTS: the part's Component Craftsmanship, Battlefleet Koronus \u2014 an Into the Storm upgrade's quality reads here too; "Common" when it has none. Was component.quality, renamed GM 2026-12-21).`, scopes: {
       attacker: (c) => c.craftsmanship ?? "Common",
-      weapon: (c) => c.craftsmanship ?? "Common"
+      weapon: (c) => c.craftsmanship ?? "Common",
+      component: (c) => {
+        const q = String(c.part?.craftsmanship ?? c.part?.quality ?? "").trim().toLowerCase();
+        return q ? q[0].toUpperCase() + q.slice(1) : "Common";
+      }
     } },
     // --- action context -------------------------------------------------------
     { name: "action", type: "string", summary: 'The current action name, e.g. "Standard Attack", "Called Shot", "Parry", "Dodge" \u2014 set in every flow including reactions.', scopes: {
@@ -1392,8 +1183,9 @@
     { name: "is_attack", type: "bool", summary: 'The current action carries the "attack" subtype (the key designation, e.g. Standard Attack, Charge). Used by Defensive (-10 to attacks) and many others.', scopes: {
       attacker: (c) => actionHasSubtype(c.action, "attack")
     } },
-    { name: "range", type: "string", summary: 'The range band, e.g. "Short Range", "Point Blank", "Melee".', scopes: {
-      attacker: (c) => c.rangeBand ?? ""
+    { name: "range", type: "string", nullable: ["relation"], summary: 'The range band, e.g. "Short Range", "Point Blank", "Melee". Scope relation: the distance to the other ship in void units, a number; null when it is not known.', scopes: {
+      attacker: (c) => c.rangeBand ?? "",
+      relation: (c) => c.relation?.range ?? null
     } },
     { name: "aim", type: "number", summary: "Aim bonus value applied (0 = none, 10 = half, 20 = full).", scopes: {
       attacker: (c) => c.aimValue ?? 0
@@ -1487,15 +1279,24 @@
     { name: "firing_both", type: "bool", summary: "Firing both weapons this turn (set via combat.firingBoth).", scopes: {
       attacker: (c) => !!c.combat?.firingBoth
     } },
-    { name: "system", type: "string", summary: 'The rule system in force ("dh2", "rt1"): the policy object the request selected (POLICIES, lib/policies.mjs). Gate behaviour that differs between lines on it.', scopes: {
+    { name: "system", type: "string", summary: 'The rule system in force ("dh2", "rt1", "rt2"): the policy object the request selected (POLICIES, lib/policies.mjs). Gate behaviour that differs between lines on it.', scopes: {
       attacker: (c) => String(c.system ?? "dh2")
     } },
     // --- ship_build pipeline (RT voidships): the part being read and the ship --
-    { name: "working", type: "bool", summary: "ship_build.COMPONENTS: the part is working (not damaged, destroyed, unpowered, depressurised or disabled). Stat effects need NOT gate on it: the engine counts a broken part's contributions in the nominal line and leaves them out of the current one. Use it for effects that exist only while broken (or only while working, in both lines). Scope: component.", scopes: {
-      component: (c) => c.part?.working !== false
+    { name: "working", type: "bool", summary: "ship_build.COMPONENTS: the part is working: not Disabled (GM ruling V39, 2026-12-21 \u2014 a depressurised or burning part still works; RT Core p.223). Stat effects need NOT gate on it: the engine counts a broken part's contributions in the nominal line and leaves them out of the current one. Use it for effects that exist only while broken (or only while working, in both lines). Scope: component.", scopes: {
+      component: (c) => c.part?.working !== false && !partDisabled(c.part)
     } },
-    { name: "quality", type: "string", summary: `ship_build.COMPONENTS: the part's craftsmanship / upgrade quality ("poor", "good", "best", \u2026; "" if none). Scope: component.`, scopes: {
-      component: (c) => String(c.part?.quality ?? "")
+    { name: "state", type: "string", summary: `ship_build: the part's Component State on the RT Core ladder (p.222): "intact", "unpowered", "damaged" or "destroyed" (worse replaces better). Depressurised and On fire are separate flags. Scope: component.`, scopes: {
+      component: (c) => partState(c.part)
+    } },
+    { name: "disabled", type: "bool", summary: 'ship_build: the part is Disabled \u2014 set directly (BFK p.115: "stopped working for some reason, and must be repaired") or automatically while it is unpowered, damaged or destroyed (GM ruling V39). Scope: component.', scopes: {
+      component: (c) => partDisabled(c.part)
+    } },
+    { name: "depressurised", type: "bool", summary: "ship_build: the part is depressurised (RT Core p.223). A flag beside the ladder: the part still works for crew in void-suits. Scope: component.", scopes: {
+      component: (c) => !!c.part?.depressurised
+    } },
+    { name: "on_fire", type: "bool", summary: "ship_build: the part is on fire (RT Core p.223). A flag beside the ladder, like depressurised (GM ruling V40); any burning part puts the ship under the Fire Aboard condition. Scope: component.", scopes: {
+      component: (c) => !!c.part?.onFire
     } },
     { name: "variable", type: "number", summary: "ship_build.COMPONENTS: the part's variable amount (e.g. Power allocated to Field Bracing); 0 if none \u2014 check component.has_variable. Scope: component.", scopes: {
       component: (c) => num(c.part?.variable)
@@ -1521,6 +1322,9 @@
     { name: "category", type: "string", summary: "ship_build: the hull class letter \u2014 T, R, F, LC, C, BC, GC, or U (unknown). Scope: ship.", scopes: {
       ship: (c) => String(c.ship?.category ?? "U")
     } },
+    { name: "template", type: "bool", summary: "ship_build: the ship is a template \u2014 a design whose choices may stay open (choose-from weapons, a faction rule to pick), not one built ship. Scope: ship.", scopes: {
+      ship: (c) => !!c.ship?.template
+    } },
     { name: "hull_name", type: "string", summary: `ship_build: the ship's hull as it names it ("Sword-class Frigate"); "" if none. Scope: ship.`, scopes: {
       ship: (c) => String(c.ship?.hull?.label ?? "")
     } },
@@ -1533,20 +1337,104 @@
     { name: "capacity_printed", type: "string", summary: `ship_build: the hull's Weapon Capacity as printed ("Prow 1, Port 1, Starboard 1"). Scope: ship.`, scopes: {
       ship: (c) => String(c.ship?.hull?.capacityPrinted ?? "")
     } },
+    { name: "fire_aboard", type: "bool", summary: "ship_build: the ship condition Fire Aboard holds \u2014 some part is on fire, or (simplified rules, BFK p.115) the condition was set on the ship itself (GM ruling V40). Scope: ship.", scopes: {
+      ship: (c) => shipConditions(c.ship).includes("Fire Aboard")
+    } },
+    { name: "simplified_rules", type: "bool", summary: "ship_build: the ship uses BFK's simplified NPC rules (p.114\u2013115): Fire Aboard is a ship condition with its own effects and components do not catch fire. Scope: ship.", scopes: {
+      ship: (c) => !!c.ship?.simplifiedRules
+    } },
+    { name: "faction", type: "string", summary: `ship_build: the vessel's Faction tag ("Imperium", "Ork", \u2026; "" if none). Special rules attached to a faction apply to every vessel with that tag. Scope: ship.`, scopes: {
+      ship: (c) => String(c.ship?.faction ?? "")
+    } },
+    { name: "variant", type: "string", summary: 'ship_build: the hull classes of the profile (variant) the part is fitted as, e.g. "transport" or "cruiser,battlecruiser"; "" if unknown. Scope: component.', scopes: {
+      component: (c) => (Array.isArray(c.part?.variant) ? c.part.variant : String(c.part?.variant ?? "").split(",")).map(classWord).filter(Boolean).join(",")
+    } },
+    { name: "type", type: "string", summary: `ship_build: the part's component type ("Void Shields", "Plasma Drive", "Macrobattery", \u2026; "" if unknown). Scope: component.`, scopes: {
+      component: (c) => String(c.part?.type ?? c.part?.role ?? "")
+    } },
     { name: "hull_class", type: "string", summary: 'ship_build: the hull class ("transport", "raider", "frigate", "light_cruiser", "cruiser", \u2026; "" if unknown). Scope: ship.', scopes: {
       ship: (c) => String(c.ship?.hull?.hullClass ?? "")
+    } },
+    // --- a ship in play (ship_change.*, upkeep.ROUND_*): the change in hand and the other ship ---
+    { name: "kind", type: "string", summary: 'ship_change: what the change is: "lose", "restore", "component", "status", "clear_status" or "counter"; "" when there is none. Scope: change.', scopes: {
+      change: (c) => String(c.change?.kind ?? "")
+    } },
+    { name: "pool", type: "string", summary: `ship_change: the pool a loss or restore changes ("integrity", "population", "morale"); "" for other changes. Scope: change. (The function pool("\u2026") reads a pool's value.)`, scopes: {
+      change: (c) => String(c.change?.pool ?? "")
+    } },
+    { name: "amount", type: "number", summary: "ship_change: how much is lost or restored; at AFTER, what was applied. 0 for other changes. Scope: change.", scopes: {
+      change: (c) => num(c.change?.amount)
+    } },
+    { name: "cause", type: "string", summary: 'ship_change: the cause a loss names (`lose morale 2 cause "fire"`); "" if none. Scope: change.', scopes: {
+      change: (c) => String(c.change?.cause ?? "")
+    } },
+    { name: "to", type: "string", summary: `ship_change: what the change leads to: the component's new state ("damaged"), or the name of the status or counter; "" if none of these. A status and a counter may share a name, so test change.kind too: change.kind == "counter" and change.to == "hits". Scope: change.`, scopes: {
+      change: (c) => String(c.change?.to ?? "")
+    } },
+    { name: "flag", type: "string", summary: 'ship_change: the component flag that changes ("on_fire", "depressurised", "disabled"); "" if none. Scope: change.', scopes: {
+      change: (c) => String(c.change?.flag ?? "")
+    } },
+    { name: "gained", type: "bool", summary: 'ship_change: the change raises a component flag (`gains`): change.flag == "on_fire" and change.gained. False when it clears one (`loses`) and for every other change. Scope: change.', scopes: {
+      change: (c) => c.change?.gained === true
+    } },
+    { name: "arc", type: "string", nullable: ["relation"], summary: 'The arc of this ship the other ship is in ("prow", "port", "starboard", "aft"); null when it is not known. Scope: relation.', scopes: {
+      relation: (c) => c.relation?.arc ?? null
+    } },
+    { name: "facing", type: "string", nullable: ["relation"], summary: 'The side the other ship turns to this one ("prow", "port", "starboard", "aft"); null when it is not known. Scope: relation.', scopes: {
+      relation: (c) => c.relation?.facing ?? null
     } }
   ];
+  for (const { scopes } of FACT_DEFS) if (scopes.ship) scopes.source = (c) => scopes.ship({ ship: c.sourceShip });
   var FACT_ALIASES = {};
   var str = (name) => ({ name, kind: "string", optional: false });
   var val = (name) => ({ name, kind: "value", optional: false });
   var opt = (p) => ({ ...p, optional: true });
+  var one = (name, names) => ({ ...str(name), oneOf: names, single: true });
   var renderParams = (params) => {
     const req = params.filter((p) => !p.optional);
-    const show = (p) => p.kind === "string" ? `"${p.name}"` : p.name;
+    const show3 = (p) => p.kind === "string" ? `"${p.name}"` : p.name;
     const tail = params.slice(req.length);
-    return `${req.map(show).join(", ")}${tail.length ? `[, ${tail.map(show).join(", ")}]` : ""}`;
+    return `${req.map(show3).join(", ")}${tail.length ? `[, ${tail.map(show3).join(", ")}]` : ""}`;
   };
+  var emptyShipFacts = () => ({ builtIns: [], grants: [], componentModifiers: [], actions: [], actionModifiers: [], toggles: [] });
+  var factsOf = (c) => c.facts ?? c.ship?.facts ?? null;
+  var CLASS_WORDS = { t: "transport", r: "raider", f: "frigate", lc: "light_cruiser", c: "cruiser", bc: "battlecruiser", gc: "grand_cruiser" };
+  var SLOT_NAMES = ["prow", "dorsal", "port", "starboard", "keel", "aft", "essential", "supplemental"];
+  var HULL_CLASSES = ["transport", "raider", "frigate", "light_cruiser", "cruiser", "battlecruiser", "grand_cruiser"];
+  var hullRank = (c) => {
+    const a = HULL_CLASSES.indexOf(classWord(c.ship?.category ?? ""));
+    return a >= 0 ? a : HULL_CLASSES.indexOf(classWord(c.ship?.hull?.hullClass ?? ""));
+  };
+  var classWord = (x) => {
+    const k = String(x).trim().toLowerCase().replace(/[\s-]+/g, "_");
+    return CLASS_WORDS[k] ?? k;
+  };
+  function readToggle(c, label, dflt) {
+    const name = String(label);
+    const set = c.ship?.toggles ?? {};
+    const value = Object.hasOwn(set, name) ? !!set[name] : !!dflt;
+    const seen = c.togglesSeen ?? (c.togglesSeen = []);
+    if (!seen.some((t) => t.label === name)) seen.push({ label: name, default: !!dflt, value, rule: c.ruleName ?? null });
+    return value;
+  }
+  var COMPONENT_STATES = ["intact", "unpowered", "damaged", "destroyed"];
+  function partState(p) {
+    const s = String(p?.state ?? "").toLowerCase();
+    return COMPONENT_STATES.includes(s) ? s : "intact";
+  }
+  function partDisabled(p) {
+    return !!p?.disabled || ["unpowered", "damaged", "destroyed"].includes(partState(p));
+  }
+  function shipConditions(ship) {
+    const out = [...ship?.conditions ?? []].map(String);
+    if (!out.includes("Fire Aboard") && (ship?.parts ?? []).some((p) => p.onFire)) out.push("Fire Aboard");
+    return out;
+  }
+  var statusesOf = (c) => c.statuses ?? c.actor?.statuses ?? c.ship?.statuses;
+  var moved = (c, pool, test) => c.change?.pool === pool && typeof c.change.before === "number" && typeof c.change.after === "number" && test(c.change.before, c.change.after);
+  function partTags(p) {
+    return (p?.originTags ?? p?.origin_tags ?? []).map((t) => String(t).toLowerCase());
+  }
   var FUNCTION_DEFS_RAW = [
     { name: "has_quality", params: [str("Name")], returns: "bool", summary: 'Weapon has the named quality. Prefix match \u2014 "Proven (3)" matches has_quality("Proven"). Scopes: attacker/weapon (default) or opposing_weapon (the parried weapon).', scopes: {
       attacker: (c, [n]) => hasQuality(c.qualities, String(n)),
@@ -1569,11 +1457,19 @@
       attacker: (c, [n, d2]) => qualityLevel(c.traits, String(n), d2),
       target: (c, [n, d2]) => qualityLevel(c.target?.traits, String(n), d2)
     } },
-    { name: "has_condition", params: [str("Name")], returns: "bool", summary: 'A named Condition is active on the character (from conditions[] / statuses[]), e.g. "On Fire", "Full Aim", "Stunned".', scopes: {
-      attacker: (c, [n]) => hasNamed(c.statuses ?? c.actor?.statuses, n)
+    { name: "has_condition", params: [str("Name")], returns: "bool", summary: `A named Condition is active on the character (from conditions[] / statuses[]), e.g. "On Fire", "Full Aim", "Stunned". In ship_build it reads the ship's conditions \u2014 whole-ship states: Crippled, and Fire Aboard while any part is on fire (GM rulings V13, V40); for a ship in play also the statuses it has gained.`, scopes: {
+      attacker: (c, [n]) => c.ship ? shipConditions(c.ship).some((x) => normName(x) === normName(n)) : hasNamed(c.statuses ?? c.actor?.statuses, n)
     } },
-    { name: "has_circumstance", params: [str("Name")], returns: "bool", summary: "A named environmental Circumstance is in effect (from circumstances[]).", scopes: {
-      attacker: (c, [n]) => hasNamed(c.circumstances ?? c.actor?.circumstances, n)
+    { name: "has_circumstance", params: [str("Name")], returns: "bool", summary: `A named environmental Circumstance is in effect (from circumstances[]). In ship_build it reads the ship's circumstances (ship.circumstances, set by the GM or, in Foundry, by environmental cues such as auras): conditional effects ("+10 Detection while in orbit") gate on it and count only while it holds. With buildShip({ conditional: true }) a circumstance not in force still lets the branch run, and its contributions are kept as "conditional" (listed, never counted). Replaces the voidship-only situation() (GM 2026-12-21).`, scopes: {
+      attacker: (c, [n]) => {
+        if (!c.ship) return hasNamed(c.circumstances ?? c.actor?.circumstances, n);
+        if ((c.ship.circumstances ?? c.ship.situations ?? []).includes(String(n))) return true;
+        if (c.collectConditional) {
+          c.pendingCircumstance = String(n);
+          return true;
+        }
+        return false;
+      }
     } },
     { name: "circumstance_severity", params: [str("Name"), opt(val("default"))], returns: "number", summary: "Severity of a structured Circumstance in circumstances[] (e.g. the Haywire Field strength 1\u20135), or default.", scopes: {
       attacker: (c, [n, d2]) => findNamed(c.circumstances ?? c.actor?.circumstances, n)?.severity ?? num(d2)
@@ -1597,19 +1493,22 @@
       attacker: (c, [n]) => actionHasSubtype(c.action, n)
     } },
     { name: "condition_severity", params: [str("Name"), opt(val("default"))], returns: "number", summary: "Severity of a structured Condition in conditions[] (e.g. Crippled severity), or default.", scopes: {
-      attacker: (c, [n, d2]) => findNamed(c.statuses ?? c.actor?.statuses, n)?.severity ?? num(d2)
+      attacker: (c, [n, d2]) => findNamed(statusesOf(c), n)?.severity ?? num(d2)
     } },
     { name: "condition_duration", params: [str("Name"), opt(val("default"))], returns: "number", summary: "Remaining duration (rounds) of a structured Condition in conditions[], or default.", scopes: {
-      attacker: (c, [n, d2]) => findNamed(c.statuses ?? c.actor?.statuses, n)?.duration ?? num(d2)
+      attacker: (c, [n, d2]) => findNamed(statusesOf(c), n)?.duration ?? num(d2)
     } },
     { name: "condition_location", params: [str("Name")], returns: "string", summary: 'Hit location a structured Condition in conditions[] is bound to, or "".', scopes: {
-      attacker: (c, [n]) => findNamed(c.statuses ?? c.actor?.statuses, n)?.location ?? ""
+      attacker: (c, [n]) => findNamed(statusesOf(c), n)?.location ?? ""
     } },
     { name: "tens", params: [val("n")], returns: "number", summary: "The tens digit of n, i.e. floor(n / 10).", scopes: {
       attacker: (c, [n]) => Math.floor(num(n) / 10)
     } },
     { name: "is_natural", params: [val("n")], returns: "bool", summary: "True if the d100 roll equals n exactly.", scopes: {
       attacker: (c, [n]) => (c.test?.roll ?? c.roll) === n
+    } },
+    { name: "chance", params: [val("n")], returns: "bool", summary: 'Rolls a d100 (label "chance" in the roll trace); true when the roll is n or less \u2014 chance(25) is a 25% chance. Every evaluation rolls a new die, and `and` / `or` skip it when the left side already decides.', scopes: {
+      attacker: (c, [n]) => d(100, c.rng, "chance") <= num(n)
     } },
     // --- arithmetic helpers (Stage 3 — DH2 p.18: fractions round UP by default) ---
     { name: "ceil", params: [val("n")], returns: "number", summary: "Round n up to the nearest integer.", scopes: {
@@ -1648,21 +1547,101 @@
     { name: "extras_named", params: [str("Kind")], returns: "list", summary: "ship_build: the names of the ship's extras of that kind (a list; join() makes it text).", scopes: {
       attacker: (c, [k]) => (c.ship?.extras ?? []).filter((x) => x.kind === String(k)).map((x) => x.name)
     } },
+    { name: "has_extra", params: [str("Record id")], returns: "bool", summary: 'ship_build: the ship has that extra (upgrade, past history, background, oddity) by record id (extra.ref) \u2014 Hidden Predator: has_extra("core/starship_tables/complications/wolf_in_sheeps_clothing"). Matches on ids, never names.', scopes: {
+      attacker: (c, [r]) => (c.ship?.extras ?? []).some((x) => x.ref === String(r))
+    } },
     { name: "join", params: [val("list"), str("Separator")], returns: "string", summary: 'The items of a list as text, e.g. join(extras_named("past_history"), ", ").', scopes: {
       attacker: (c, [l, sep]) => (Array.isArray(l) ? l : []).join(String(sep))
+    } },
+    { name: "has_origin", params: [str("Tag")], returns: "bool", summary: "ship_build: the current part carries the Origin tag (flat tags, GM 2026-12-21: an Adeptus Mechanicus part carries Human, Imperium and Adeptus Mechanicus). Case-blind.", scopes: {
+      attacker: (c, [t]) => partTags(c.part).includes(String(t).toLowerCase())
+    } },
+    { name: "parts_with_origin", params: [str("Tag"), opt(str("Kind"))], returns: "number", summary: 'ship_build: how many parts (not the hull) carry the Origin tag; Kind "weapon" counts only weapon components \u2014 e.g. the Deathskulls check: parts_with_origin("Imperium", "weapon") <= 1.', scopes: {
+      attacker: (c, [t, k]) => (c.ship?.parts ?? []).filter((p) => !p.isHull && partTags(p).includes(String(t).toLowerCase()) && (k !== "weapon" || p.isWeapon || ["prow", "dorsal", "port", "starboard", "keel", "aft"].includes(p.location))).length
+    } },
+    { name: "parts_without_origin", params: [opt(str("Kind"))], returns: "list", summary: `ship_build: the names of the parts (not the hull) whose Origin tags share none of the faction's allowed tags (ship.allowedOrigins); [] when the faction allows anything. Parts with no tags are not judged. Kind "weapon" limits it to weapon components, "other" to the rest.`, scopes: {
+      attacker: (c, [k]) => {
+        const allowed = (c.ship?.allowedOrigins ?? []).map((x) => String(x).toLowerCase());
+        if (!allowed.length) return [];
+        return (c.ship?.parts ?? []).filter((p) => !p.isHull && partTags(p).length && !partTags(p).some((t) => allowed.includes(t)) && (!k || (k === "weapon" ? p.isWeapon : !p.isWeapon))).map((p) => p.name);
+      }
+    } },
+    { name: "parts_named", params: [str("Text"), opt(str("Mode"))], returns: "number", summary: 'ship_build: how many parts (not the hull) have the text in their name (case-blind); Mode "working" counts only parts that are not Disabled \u2014 e.g. Cargo Hauler (2): parts_named("Main Cargo Hold", "working") >= 2.', scopes: {
+      attacker: (c, [t, m]) => (c.ship?.parts ?? []).filter((p) => !p.isHull && String(p.name ?? "").toLowerCase().includes(String(t).toLowerCase()) && (m !== "working" || p.working !== false && !partDisabled(p))).length
+    } },
+    { name: "parts_raising", params: [str("Stat")], returns: "list", summary: 'ship_build: the names of the parts (not the hull) whose rules raise that ship stat (part.raises, arc-only bonuses included) \u2014 e.g. Ancient Grand Cruiser: no part may raise "armour".', scopes: {
+      attacker: (c, [st]) => (c.ship?.parts ?? []).filter((p) => !p.isHull && (p.raises ?? []).includes(String(st))).map((p) => p.name)
+    } },
+    { name: "has_keyword", params: [str("Name")], returns: "bool", summary: "ship_build: the vessel carries the keyword (special rule) by name, spelling-blind.", scopes: {
+      attacker: (c, [n]) => (c.ship?.keywords ?? []).some((k) => normName(k.name ?? k) === normName(n))
+    } },
+    { name: "keyword_count", params: [str("Group")], returns: "number", summary: `ship_build: how many of the vessel's keywords belong to that group (e.g. "Klan": Da Klanz allows exactly one).`, scopes: {
+      attacker: (c, [g]) => (c.ship?.keywords ?? []).filter((k) => normName(k.group ?? "") === normName(g)).length
+    } },
+    { name: "toggle", params: [str("Label"), val("default")], returns: "bool", summary: "ship_build: a switch on the ship \u2014 its setting (ship.toggles[label]) or, when unset, the default. The switch is registered whatever its value, so the ship sheet lists it (GM 2026-12-22, Powered by Stars: on unless the GM switches it off). Any checkpoint.", scopes: {
+      attacker: (c, [l, d2]) => readToggle(c, l, d2)
+    } },
+    { name: "undamaged", params: [str("Component type")], returns: "bool", summary: `ship_build: no component of that type (or name) on the ship is Damaged \u2014 undamaged("bridge"). In a branch that only modifies it is a stored play condition, read from the ship's state (state.damaged) when the entry is used; no switch.`, scopes: {
+      attacker: (c, [n]) => !(c.ship?.damaged ?? []).some((d2) => String(d2).trim().toLowerCase() === String(n).trim().toLowerCase())
+    } },
+    { name: "slot", params: [{ ...str("Slots"), oneOf: SLOT_NAMES }], returns: "bool", summary: 'ship_build: the part sits in one of these slots \u2014 slot("prow") or slot("prow,dorsal"). Names are checked when the rule is compiled: prow, dorsal, port, starboard, keel, aft, essential, supplemental.', scopes: {
+      attacker: (c, [names]) => String(names).split(",").map((x) => x.trim()).includes(String(c.part?.location ?? "").toLowerCase())
+    } },
+    { name: "hull_at_least", params: [{ ...str("Class"), oneOf: HULL_CLASSES }], returns: "bool", summary: "ship_build: the hull is this class or larger, in the order transport, raider, frigate, light_cruiser, cruiser, battlecruiser, grand_cruiser (from ship.category, else ship.hull_class). True when the class is unknown, so a check never flags a hull it cannot judge.", scopes: {
+      attacker: (c, [cls]) => {
+        const r = hullRank(c);
+        return r < 0 || r >= HULL_CLASSES.indexOf(cls);
+      }
+    } },
+    { name: "hull_at_most", params: [{ ...str("Class"), oneOf: HULL_CLASSES }], returns: "bool", summary: "ship_build: the hull is this class or smaller (same order as hull_at_least). True when the class is unknown.", scopes: {
+      attacker: (c, [cls]) => {
+        const r = hullRank(c);
+        return r < 0 || r <= HULL_CLASSES.indexOf(cls);
+      }
+    } },
+    { name: "class_granted", params: [str("Classes")], returns: "bool", summary: 'ship_build.VALIDATE: a hull keyword\'s `declare counts_as` lets this ship use parts of one of these hull classes ("cruiser" or "C,BC"), for the current part\'s type (a grant `for "Void Shields"` covers only that type). The hull-class checks add `and not class_granted(\u2026)`.', scopes: {
+      attacker: (c, [cls]) => {
+        const want = String(cls).split(",").map(classWord).filter(Boolean);
+        const type = String(c.part?.type ?? c.part?.role ?? "").toLowerCase();
+        return (factsOf(c)?.grants ?? []).some((g) => want.includes(classWord(g.cls)) && (!g.forType || String(g.forType).toLowerCase() === type));
+      }
+    } },
+    { name: "parts_raise_total", params: [str("Stat")], returns: "number", summary: 'ship_build.DERIVED: the sum of the increases the parts other than the hull made to that stat in this line (nominal or current) \u2014 for clamps such as Oversized Monstrosity: `priority 100 then set speed += 0 - parts_raise_total("speed")`. 0 elsewhere.', scopes: {
+      attacker: (c, [st]) => (c.shipCounted ?? []).filter((x) => x.stat === String(st) && !x.hull && "delta" in x && x.delta > 0).reduce((a, x) => a + x.delta, 0)
+    } },
+    { name: "parts_with_ref", params: [str("Record id"), opt(str("Mode"))], returns: "number", summary: `ship_build: how many parts (not the hull) are that record (by id: the part's ref); Mode "working" counts only parts that are not Disabled. Matches on ids, never names.`, scopes: {
+      attacker: (c, [r, m]) => (c.ship?.parts ?? []).filter((p) => !p.isHull && p.ref === String(r) && (m !== "working" || p.working !== false && !partDisabled(p))).length
+    } },
+    { name: "parts_fitted_as", params: [str("Class"), str("Also has")], returns: "list", summary: 'ship_build: the names of the parts (not the hull) fitted as their variant for the first hull class whose record also has a variant for the second \u2014 Hybrid Vessel: `parts_fitted_as("transport", "cruiser")` lists parts that must take the cruiser variant instead.', scopes: {
+      attacker: (c, [fit, also]) => {
+        const has = (v, k) => (Array.isArray(v) ? v : String(v ?? "").split(",")).map(classWord).includes(classWord(k));
+        return (c.ship?.parts ?? []).filter((p) => !p.isHull && has(p.variant, fit) && !has(p.variant, also) && (p.variants ?? []).some((v) => has(v, also))).map((p) => p.name);
+      }
+    } },
+    { name: "has_variant", params: [str("Class")], returns: "bool", summary: `ship_build: the current part's record has a profile (variant) for that hull class ("cruiser", "transport"). Scope: component (bare call reads the current part).`, scopes: {
+      attacker: (c, [cls]) => (c.part?.variants ?? []).some((v) => (Array.isArray(v) ? v : String(v).split(",")).map(classWord).includes(classWord(cls)))
     } },
     { name: "hull_name_has", params: [str("Text")], returns: "bool", summary: `ship_build: the ship's hull name contains the text (case-blind) \u2014 "Valid hulls: Sword-class only".`, scopes: {
       attacker: (c, [t]) => String(c.ship?.hull?.label ?? "").toLowerCase().includes(String(t).toLowerCase())
     } },
-    { name: "situation", params: [str("Text")], returns: "bool", summary: 'ship_build: the named situation is in force for this stat line (from ship.situations). Conditional effects ("+10 Detection while in orbit") are gated on it, so they count only when the GM says so. With buildShip({ conditional: true }) a situation not in force still lets the branch run, and its contributions are kept as "conditional" (listed, never counted).', scopes: {
-      attacker: (c, [n]) => {
-        if ((c.ship?.situations ?? []).includes(String(n))) return true;
-        if (c.collectConditional) {
-          c.pendingSituation = String(n);
-          return true;
-        }
-        return false;
-      }
+    // --- a ship in play: the ship actor (ctx.actor) and the change in hand ---
+    { name: "pool", params: [one("Pool", LOSS_POOLS)], returns: "number", summary: 'A ship in play: the current value of a pool: "integrity", "population" or "morale"; 0 when the ship has no such pool.', scopes: {
+      attacker: (c, [p]) => num(c.actor?.pools?.[p]?.cur)
+    } },
+    { name: "below", params: [one("Pool", LOSS_POOLS), val("n")], returns: "bool", summary: `A ship in play: the pool's current value is n or less, below("morale", 70). False when the ship has no such pool.`, scopes: {
+      attacker: (c, [p, n]) => typeof c.actor?.pools?.[p]?.cur === "number" && c.actor.pools[p].cur <= n
+    } },
+    { name: "crossed_below", params: [one("Pool", LOSS_POOLS), val("n")], returns: "bool", summary: 'ship_change.AFTER: this change took the pool from above n to n or less: crossed_below("morale", 70) is true for 72 \u2192 69 and for 71 \u2192 70, false for 69 \u2192 66.', scopes: {
+      attacker: (c, [p, n]) => moved(c, p, (before, after) => before > n && after <= n)
+    } },
+    { name: "crossed_above", params: [one("Pool", LOSS_POOLS), val("n")], returns: "bool", summary: "ship_change.AFTER: this change took the pool from n or less to above n, the reverse of crossed_below.", scopes: {
+      attacker: (c, [p, n]) => moved(c, p, (before, after) => before <= n && after > n)
+    } },
+    { name: "counter", params: [str("Name")], returns: "number", summary: 'A ship in play: the value of one of its counters (`set counter "name" += 1`); 0 when it was never set.', scopes: {
+      attacker: (c, [n]) => num(c.actor?.counters?.[n])
+    } },
+    { name: "is", params: [one("Kind", ["lose", "restore", "component", "status", ...LOSS_POOLS])], returns: "bool", summary: 'ship_change: the change is of this kind ("lose", "restore", "component", "status") or changes this pool ("integrity", "population", "morale"): change.is("lose") and change.is("morale"). "status" is a status gained; one cleared has change.kind "clear_status". Scope: change.', scopes: {
+      change: (c, [k]) => c.change?.kind === k || c.change?.pool === k
     } }
   ];
   var FUNCTION_DEFS = FUNCTION_DEFS_RAW.map((d2) => ({
@@ -1778,8 +1757,8 @@
       }
     }
   };
-  var SHIP_STATS = ["speed", "manoeuvrability", "detection", "armour", "shields", "turrets", "integrity", "morale", "population"];
-  for (const stat of SHIP_STATS) {
+  var SHIP_STATS2 = ["speed", "manoeuvrability", "detection", "armour", "shields", "turrets", "integrity", "morale", "population"];
+  for (const stat of SHIP_STATS2) {
     SLOT_DEFS[stat] = {
       modes: ["=", "+="],
       at: "ship_build.*",
@@ -1797,9 +1776,10 @@
           source: ctx.part?.name ?? meta?.ruleName ?? null,
           rule: meta?.ruleName ?? null,
           uid: ctx.part?.uid ?? null,
+          hull: !!ctx.part?.isHull,
           active: ctx.part ? ctx.part.working !== false : true,
-          conditional: !!ctx.pendingSituation,
-          ...ctx.pendingSituation ? { text: ctx.pendingSituation } : {}
+          conditional: !!ctx.pendingCircumstance,
+          ...ctx.pendingCircumstance ? { text: ctx.pendingCircumstance } : {}
         });
       }
     };
@@ -1934,6 +1914,1592 @@
     summary: d2.summary,
     scopes: Object.keys(d2.scopes)
   }));
+  var SCOPED_ONLY_FUNCTION_DOCS = FUNCTION_DEFS.filter((d2) => !d2.scopes.attacker).map((d2) => ({
+    name: d2.signature,
+    type: d2.returns,
+    summary: d2.summary,
+    scopes: Object.keys(d2.scopes)
+  }));
+
+  // api/lib/dsl/parser.mjs
+  var RULE_KINDS = /* @__PURE__ */ new Set([
+    "quality",
+    "talent",
+    "trait",
+    "circumstance",
+    "condition",
+    "configuration",
+    "mechanic",
+    "miscellaneous",
+    "component",
+    "hull",
+    "ship"
+    // ship_build labels (RT voidships)
+  ]);
+  var ACTION_INPUTS = ["component", "target", "weapon", "number"];
+  var ACTION_BODY_KEYWORDS = /* @__PURE__ */ new Set(["type", "attack", "subtype", "granted", "meta", "input", "test", "success", "per", "failure"]);
+  var CURRENT_DSL_VERSION = 3;
+  var RULE_PHASES = Object.freeze(["BUILD", "DERIVE", "PLAY"]);
+  var KEYWORD_CHECKPOINTS = [
+    CHECKPOINTS.SHIP_CHANGE_BEFORE,
+    CHECKPOINTS.SHIP_CHANGE_AFTER,
+    CHECKPOINTS.UPKEEP_TURN_START,
+    CHECKPOINTS.UPKEEP_TURN_END,
+    CHECKPOINTS.UPKEEP_ROUND_START,
+    CHECKPOINTS.UPKEEP_ROUND_END
+  ];
+  var SHIP_STAT_SLOTS = /* @__PURE__ */ new Set(["speed", "manoeuvrability", "detection", "armour", "shields", "turrets", "integrity", "morale", "population"]);
+  var COMPONENT_FLAGS = ["on_fire", "depressurised", "disabled"];
+  var BARE_SELECTORS = ["chosen", "this", "struck"];
+  var NAMED_SELECTORS = { named: "name", of_type: "type" };
+  var EFFECT_ACTIONS = ["lose", "restore", "component", "set_counter", "apply_status", "clear_status", "roll_on", "require_test"];
+  var COMPARE_OPS = /* @__PURE__ */ new Set(["==", "!=", ">=", "<=", ">", "<"]);
+  var written = (t) => t.type === "string" ? `"${t.value.replace(/[\\"]/g, "\\$&")}"` : t.type === "dice" ? `${t.count}d${t.sides}` : String(t.value);
+  var Parser = class {
+    constructor(tokens) {
+      this.toks = tokens;
+      this.pos = 0;
+    }
+    peek(offset = 0) {
+      return this.toks[this.pos + offset];
+    }
+    next() {
+      return this.toks[this.pos++];
+    }
+    atEof() {
+      return this.peek().type === "eof";
+    }
+    err(message, tok = this.peek()) {
+      return new DslError(message, tok.line, tok.col);
+    }
+    isKw(value, offset = 0) {
+      const t = this.peek(offset);
+      return t.type === "ident" && t.value === value;
+    }
+    isPunct(value, offset = 0) {
+      const t = this.peek(offset);
+      return t.type === "punct" && t.value === value;
+    }
+    isOp(value, offset = 0) {
+      const t = this.peek(offset);
+      return t.type === "op" && t.value === value;
+    }
+    expectPunct(value) {
+      if (!this.isPunct(value)) throw this.err(`Expected '${value}'`);
+      return this.next();
+    }
+    expectKw(value) {
+      if (!this.isKw(value)) throw this.err(`Expected '${value}'`);
+      return this.next();
+    }
+    expectString(what = "a quoted string") {
+      const t = this.peek();
+      if (t.type !== "string") throw this.err(`Expected ${what}`);
+      return this.next().value;
+    }
+    // --- program / rule ------------------------------------------------------
+    parseProgram() {
+      const rules = [], tables = [], actions = [], packages = [], specLists2 = [], registers = [], keywords = [];
+      let dslVersion = null;
+      while (!this.atEof()) {
+        if (this.isKw("dsl") && this.peek(1)?.type === "number") {
+          const tok = this.peek();
+          this.next();
+          const v = this.next().value;
+          if (v < CURRENT_DSL_VERSION) {
+            throw new DslError(`dsl ${v} is no longer supported (current: dsl ${CURRENT_DSL_VERSION}) \u2014 run \`node tools/migrate-dsl.mjs <file> --write\` to upgrade`, tok.line, tok.col);
+          }
+          if (dslVersion === null) dslVersion = v;
+        } else if (this.isKw("roll_table")) tables.push(this.parseTable());
+        else if (this.isKw("spec_list")) specLists2.push(this.parseSpecList());
+        else if (this.isKw("action")) actions.push(this.parseActionDecl());
+        else if (this.isKw("package")) packages.push(this.parsePackage());
+        else if (this.isKw("register") && this.peek(1)?.type === "ident") registers.push(this.parseRegister());
+        else if (this.isKw("keyword") && this.peek(1)?.type === "string") {
+          const k = this.parseKeyword();
+          keywords.push(k);
+          rules.push(...k.rules);
+        } else rules.push(this.parseRule());
+      }
+      return { type: "Program", rules, tables, actions, specLists: specLists2, registers, keywords, dslVersion: dslVersion ?? CURRENT_DSL_VERSION, package: packages[0] ?? null, packages };
+    }
+    // package "dh2.core.weapon-qualities" { system "dh2"  source "Book"  [requires "pkg"]* }
+    // File-level provenance: the rule system this content belongs to, the source
+    // book, and (future — layered registries) package dependencies.
+    parsePackage() {
+      const kw = this.expectKw("package");
+      const name = this.expectString("a quoted package name");
+      this.expectPunct("{");
+      let system = null, source = null;
+      const requires = [];
+      while (!this.isPunct("}")) {
+        if (this.atEof()) throw this.err("Unterminated package (expected '}')");
+        if (this.isKw("system")) {
+          this.next();
+          system = this.expectString('a system id (e.g. "dh2")');
+        } else if (this.isKw("source")) {
+          this.next();
+          source = this.expectString("a source book name");
+        } else if (this.isKw("requires")) {
+          this.next();
+          requires.push(this.expectString("a package name"));
+        } else throw this.err("Unexpected clause in package body (expected 'system', 'source' or 'requires')");
+      }
+      this.expectPunct("}");
+      return { type: "Package", name, system, source, requires, line: kw.line, col: kw.col };
+    }
+    // register <kind> { "id" [as "Label"] [default on|off] [reset round|never], … } — the names typed modifiers may use (skills, ship
+    // actions, objective types, circumstances, toggles, tables, …). Checked when a `modify` is compiled, so a
+    // misspelt name is an error. Same-kind declarations merge across files (the first label wins).
+    parseRegister() {
+      const kw = this.expectKw("register");
+      const k = this.next();
+      if (!Object.hasOwn(REGISTER_KINDS, k.value)) throw this.err(`Unknown register '${k.value}' (one of: ${Object.keys(REGISTER_KINDS).join(", ")})`, k);
+      this.expectPunct("{");
+      const entries = [];
+      while (!this.isPunct("}")) {
+        if (this.atEof()) throw this.err("Unterminated register (expected '}')");
+        const e = { id: this.expectString("a quoted name") };
+        if (this.isKw("as")) {
+          this.next();
+          e.label = this.expectString("a label");
+        }
+        if (this.isKw("default")) {
+          this.next();
+          if (!this.isKw("on") && !this.isKw("off")) throw this.err("Expected 'on' or 'off' after default");
+          e.default = this.next().value === "on";
+        }
+        if (k.value === "counter") e.reset = COUNTER_RESETS[0];
+        if (this.isKw("reset")) {
+          if (k.value !== "counter") throw this.err("'reset' applies to counters only");
+          this.next();
+          if (this.peek().type !== "ident" || !COUNTER_RESETS.includes(this.peek().value)) throw this.err("Expected 'round' or 'never' after reset");
+          e.reset = this.next().value;
+        }
+        entries.push(e);
+        if (this.isPunct(",") || this.isPunct(";")) this.next();
+      }
+      this.expectPunct("}");
+      return { type: "Register", kind: k.value, entries, line: kw.line, col: kw.col };
+    }
+    // keyword "Name" [(p [= default], …)] [for hull | component | ship] { [meta {…}] <statements> [example …]* }
+    //
+    // ONE definition of a keyword, bound to every part that carries it (meta ref; default "kw:<name-slug>"). It
+    // expands to ordinary rules, one per checkpoint, so nothing downstream is new:
+    //   modify … / note …                       -> "<Name> (keyword modifiers)" at ship_build.MODIFIERS
+    //   modify stat("x") ±n | = n  (no play condition, receiver, arc or die) ALSO
+    //                                           -> "<Name> (keyword stats)" at ship_build.COMPONENTS (set x += n | = n)
+    //   builtin | counts_as | component_modifier | action | action_modifier …   (as after `declare`)
+    //                                           -> "<Name> (keyword built-ins | component modifiers | actions)" at ship_build.HULL
+    //   require <predicate> else "message" [kind "…"] [field <expr>]   |   finding "kind" <message> …  (as after `declare`)
+    //                                           -> "<Name> (keyword check)" at ship_build.VALIDATE (a finding when it fails)
+    //   on <pipeline.CHECKPOINT> [priority n] [when <predicate>] then <action list>   (KEYWORD_CHECKPOINTS)
+    //                                           -> "<Name> (keyword event <n>)" at that checkpoint, one rule each
+    // `when <predicate> then a; b` gates the statements joined by ';'. A parameter is a number the carrier supplies
+    // (part.params[ref] = [2] or { n: 2 }); inside the block its name is a value.
+    parseKeyword() {
+      const kw = this.expectKw("keyword");
+      const name = this.expectString("a quoted keyword name");
+      const params = [];
+      if (this.isPunct("(")) {
+        this.next();
+        while (!this.isPunct(")")) {
+          const t = this.peek();
+          if (t.type !== "ident") throw this.err("Expected a parameter name");
+          this.next();
+          const prm = { name: t.value, default: null };
+          if (this.isOp("=")) {
+            this.next();
+            const neg = this.isOp("-") ? (this.next(), -1) : 1;
+            const n = this.peek();
+            if (n.type !== "number") throw this.err("Expected a number as the default");
+            prm.default = neg * this.next().value;
+          }
+          if (params.some((x) => x.name === prm.name)) throw this.err(`Duplicate parameter '${prm.name}'`, t);
+          params.push(prm);
+          if (this.isPunct(",")) this.next();
+        }
+        this.next();
+      }
+      let kind = "component";
+      if (this.isKw("for")) {
+        this.next();
+        const t = this.peek();
+        if (t.type !== "ident" || !["hull", "component", "ship"].includes(t.value)) throw this.err("Expected 'hull', 'component' or 'ship' after for");
+        kind = this.next().value;
+      }
+      this.expectPunct("{");
+      const outer = this.params;
+      this.params = new Map(params.map((x) => [x.name, x]));
+      const holder = { meta: null, branches: [] };
+      const groups = { stats: [], modifiers: [], builtins: [], componentModifiers: [], actions: [], check: [] };
+      const examples = [], events = [];
+      const HULL_GROUP = { builtin: "builtins", counts_as: "builtins", component_modifier: "componentModifiers", action: "actions", action_modifier: "actions" };
+      const and = (l, r) => l && r ? { type: "Logical", op: "and", left: l, right: r } : l ?? r;
+      const add = (group, when, action) => {
+        const last = groups[group][groups[group].length - 1];
+        if (last && last.when === when) last.actions.push(action);
+        else groups[group].push({ when, actions: [action] });
+      };
+      const statement = (when) => {
+        const t = this.peek();
+        if (this.isKw("modify")) {
+          this.next();
+          const a = this.parseModify();
+          add("modifiers", when, a);
+          const plain = a.target.kind === "stat" && !a.receiver && !a.arc && !a.dice && !a.per && SHIP_STAT_SLOTS.has(a.target.args[0]);
+          if (plain && !(when && usesPlayConditions(when))) add("stats", when, { type: "Action", action: "set_slot", slot: a.target.args[0], op: a.set ? "=" : "+=", value: a.set ?? a.value });
+        } else if (this.isKw("note")) add("modifiers", when, this.parseAction());
+        else if (t.type === "ident" && Object.hasOwn(HULL_GROUP, t.value)) add(HULL_GROUP[t.value], when, this.parseDeclared());
+        else if (this.isKw("finding")) add("check", when, this.parseDeclared());
+        else if (this.isKw("require")) {
+          this.next();
+          const pred = this.parsePredicate();
+          this.expectKw("else");
+          const message = this.expectString("what to report when it fails");
+          let fkind = "requirement", field = null;
+          for (; ; ) {
+            if (this.isKw("kind")) {
+              this.next();
+              fkind = this.expectString("a finding kind");
+            } else if (this.isKw("field")) {
+              this.next();
+              field = this.parseExpr();
+            } else break;
+          }
+          groups.check.push({
+            when: and(when, { type: "Unary", op: "not", operand: pred }),
+            actions: [{ type: "Action", action: "declare_finding", kind: fkind, message: { type: "String", value: `${name}: ${message}` }, value: null, expected: null, field, source: name }]
+          });
+        } else if (this.isKw("on")) throw this.err("An 'on' rule in a keyword body has a condition of its own (on <checkpoint> when \u2026 then \u2026)");
+        else throw this.err(`Unexpected '${t.value ?? t.type}' in keyword body (expected modify | note | builtin | counts_as | component_modifier | action | action_modifier | require | finding | on | when | meta | example)`);
+      };
+      const atEnd = () => this.atClauseKeyword() || this.isKw("meta") || this.isKw("example");
+      const eventRule = () => {
+        const { line, col } = this.next(), at = this.peek();
+        const on = this.parseCheckpointName();
+        if (!KEYWORD_CHECKPOINTS.includes(on)) throw this.err(`A keyword's event rule cannot run at '${on}' (one of: ${KEYWORD_CHECKPOINTS.join(", ")})`, at);
+        const priority = this.isKw("priority") ? this.parsePriority() : null;
+        let when = null;
+        if (this.isKw("when")) {
+          this.next();
+          when = this.parsePredicate();
+        }
+        this.expectKw("then");
+        events.push({ on, priority, branches: [{ when, actions: this.parseActionList(atEnd) }], line, col });
+      };
+      while (!this.isPunct("}")) {
+        if (this.atEof()) throw this.err("Unterminated keyword (expected '}')");
+        if (this.isKw("meta")) this.parseClause(holder);
+        else if (this.isKw("example")) examples.push(this.parseExample(params));
+        else if (this.isKw("on")) eventRule();
+        else {
+          let when = null;
+          if (this.isKw("when")) {
+            this.next();
+            when = this.parsePredicate();
+            this.expectKw("then");
+          }
+          statement(when);
+          while (this.isPunct(";")) {
+            this.next();
+            if (this.isPunct("}") || this.isKw("on")) break;
+            statement(when);
+          }
+        }
+      }
+      this.next();
+      this.params = outer;
+      const ref = holder.meta?.ref ?? `kw:${name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")}`;
+      const mk = (suffix, on, phases, branches) => ({
+        type: "Rule",
+        kind,
+        name: `${name} (keyword ${suffix})`,
+        tier: null,
+        on,
+        priority: null,
+        meta: { page: holder.meta?.page ?? null, ref, source: holder.meta?.source ?? null, phases },
+        replaces: null,
+        branches,
+        params,
+        keyword: name,
+        line: kw.line,
+        col: kw.col
+      });
+      const rules = [];
+      if (groups.builtins.length) rules.push(mk("built-ins", "ship_build.HULL", ["BUILD"], groups.builtins));
+      if (groups.componentModifiers.length) rules.push(mk("component modifiers", "ship_build.HULL", ["DERIVE"], groups.componentModifiers));
+      if (groups.actions.length) rules.push(mk("actions", "ship_build.HULL", ["PLAY"], groups.actions));
+      if (groups.stats.length) rules.push(mk("stats", "ship_build.COMPONENTS", ["DERIVE"], groups.stats));
+      if (groups.modifiers.length) rules.push(mk("modifiers", "ship_build.MODIFIERS", ["PLAY"], groups.modifiers));
+      if (groups.check.length) rules.push(mk("check", "ship_build.VALIDATE", ["BUILD"], groups.check));
+      events.forEach(({ on, priority, branches, line, col }, i) => {
+        const rule = mk(`event ${i + 1}`, on, ["PLAY"], branches);
+        rules.push({ ...rule, priority, line, col, meta: { ...rule.meta, ...holder.meta?.always ? { always: true } : {} } });
+      });
+      if (!rules.length) throw new DslError(`Keyword "${name}" does nothing (add a statement, or a note "\u2026")`, kw.line, kw.col);
+      return { type: "Keyword", name, kind, params, ref, examples, rules, line: kw.line, col: kw.col };
+    }
+    // example "label" [(args)] { given <fact> <value> … expect … } — a small ship carrying the keyword and what must
+    // come out (run by runKeywordExamples, lib/keyword-examples.mjs; never part of a ship build).
+    //   given category "GC" | hull_class "cruiser" | faction "Ork" | location "dorsal" | craftsmanship "Good" | variable 2
+    //         | house_rules | in "circumstance" | toggle "id" on|off | part "<record id>" [count n] [at "prow"]
+    //         | pool "morale" 75 | status "Crippled" | crew_rating 40, then apply <effect> | tick, in order; dice "label" n   (in play: run through the kernel)
+    //   expect stat("armour") ±n | modify <target> ±n | ±NdM [for …] | finding ["kind"] | no finding | builtin "<record id>" [count n]
+    //         | event lose|restore [<pool>] n | pool "morale" 72 | status "Shaken" | no status "Shaken" | fired | not fired
+    parseExample(params) {
+      const kw = this.expectKw("example");
+      const label = this.expectString("a quoted example name");
+      const args = [];
+      const number = () => {
+        const neg = this.isOp("-") ? (this.next(), -1) : this.isOp("+") ? (this.next(), 1) : 1;
+        const n = this.peek();
+        if (n.type !== "number") throw this.err("Expected a number");
+        return neg * this.next().value;
+      };
+      if (this.isPunct("(")) {
+        this.next();
+        while (!this.isPunct(")")) {
+          args.push(number());
+          if (this.isPunct(",")) this.next();
+        }
+        this.next();
+      }
+      if (args.length > params.length) throw this.err(`Example "${label}" gives ${args.length} values; the keyword takes ${params.length}`, kw);
+      this.expectPunct("{");
+      const given = { ship: {}, part: {}, parts: [], circumstances: [], toggles: {}, pools: [], statuses: [], crewRating: null, play: [], dice: [] }, expect = [];
+      const nextClause = () => this.isKw("given") || this.isKw("expect");
+      const STRINGS = { category: "ship", hull_class: "ship", faction: "ship", location: "part", craftsmanship: "part", type: "part" };
+      while (!this.isPunct("}")) {
+        if (this.atEof()) throw this.err("Unterminated example (expected '}')");
+        if (this.isKw("given")) {
+          this.next();
+          const t = this.peek();
+          if (t.type !== "ident") throw this.err("Expected what is given");
+          this.next();
+          if (["pool", "status", "crew_rating"].includes(t.value) && given.play.length) throw this.err(`'given ${t.value}' is how the ship starts: it goes before every 'given apply' and 'given tick'`, t);
+          if (Object.hasOwn(STRINGS, t.value)) given[STRINGS[t.value]][t.value] = this.expectString("a quoted value");
+          else if (t.value === "variable") given.part.variable = number();
+          else if (t.value === "house_rules") given.ship.houseRules = true;
+          else if (t.value === "in") given.circumstances.push(this.expectString("a circumstance"));
+          else if (t.value === "toggle") {
+            const id = this.expectString("a toggle id");
+            if (!this.isKw("on") && !this.isKw("off")) throw this.err("Expected 'on' or 'off'");
+            given.toggles[id] = this.next().value === "on";
+          } else if (t.value === "part") {
+            const o = { ref: this.expectString("a record id"), count: 1, at: null };
+            for (; ; ) {
+              if (this.isKw("count")) {
+                this.next();
+                o.count = number();
+              } else if (this.isKw("at")) {
+                this.next();
+                o.at = this.expectString("a slot");
+              } else break;
+            }
+            given.parts.push(o);
+          } else if (t.value === "pool") {
+            const pool = this.expectString("a quoted pool");
+            given.pools.push([pool, number()]);
+          } else if (t.value === "status") given.statuses.push(this.expectString("a quoted status"));
+          else if (t.value === "crew_rating") given.crewRating = number();
+          else if (t.value === "tick") given.play.push({ tick: true });
+          else if (t.value === "dice") {
+            const die = this.expectString("the label of a die");
+            given.dice.push([die, number()]);
+          } else if (t.value === "apply") {
+            const from = this.pos, outer = this.params;
+            this.params = null;
+            const action = this.parseEffect(nextClause);
+            this.params = outer;
+            given.play.push({ text: this.toks.slice(from, this.pos).map(written).join(" "), action });
+          } else throw this.err(`Unknown given '${t.value}' (category, hull_class, faction, location, craftsmanship, type, variable, house_rules, in, toggle, part, pool, status, crew_rating, apply, tick, dice)`, t);
+        } else if (this.isKw("expect")) {
+          this.next();
+          if (this.isKw("no")) {
+            this.next();
+            if (this.isKw("finding")) {
+              this.next();
+              expect.push({ what: "no_finding" });
+            } else if (this.isKw("status")) {
+              this.next();
+              expect.push({ what: "no_status", name: this.expectString("a quoted status") });
+            } else throw this.err("Expected 'finding' or 'status' after 'expect no'");
+          } else if (this.isKw("event")) {
+            this.next();
+            const kind = this.parseWord(["lose", "restore"], "event kind");
+            const pool = this.peek().type === "ident" ? this.parsePool() : null;
+            expect.push({ what: "event", kind, pool, amount: number() });
+          } else if (this.isKw("pool")) {
+            this.next();
+            const pool = this.expectString("a quoted pool");
+            expect.push({ what: "pool", pool, value: number() });
+          } else if (this.isKw("status")) {
+            this.next();
+            expect.push({ what: "status", name: this.expectString("a quoted status") });
+          } else if (this.isKw("fired")) {
+            this.next();
+            expect.push({ what: "fired" });
+          } else if (this.isKw("not")) {
+            this.next();
+            this.expectKw("fired");
+            expect.push({ what: "not_fired" });
+          } else if (this.isKw("finding")) {
+            this.next();
+            expect.push({ what: "finding", kind: this.peek().type === "string" ? this.next().value : null });
+          } else if (this.isKw("builtin")) {
+            this.next();
+            const e = { what: "builtin", ref: this.expectString("a record id"), count: null };
+            if (this.isKw("count")) {
+              this.next();
+              e.count = number();
+            }
+            expect.push(e);
+          } else if (this.isKw("modify")) {
+            this.next();
+            const target = this.parseTypedTarget();
+            const e = { what: "modify", target, value: 0, dice: null, receiver: null };
+            const sign = this.isOp("-") ? -1 : 1;
+            if ((this.isOp("-") || this.isOp("+")) && this.peek(1)?.type === "dice") this.next();
+            if (this.peek().type === "dice") {
+              const d2 = this.next();
+              let bonus = 0;
+              if ((this.isOp("+") || this.isOp("-")) && this.peek(1)?.type === "number") {
+                const sg = this.next().value === "-" ? -1 : 1;
+                bonus = sg * this.next().value;
+              }
+              e.dice = { count: d2.count, sides: d2.sides, bonus, ...sign < 0 ? { negative: true } : {} };
+            } else e.value = number();
+            if (this.isKw("for")) {
+              const a = this.parseModifyClauses({ receiver: null });
+              e.receiver = a.receiver;
+            }
+            expect.push(e);
+          } else if (this.isKw("stat")) {
+            const target = this.parseTypedTarget();
+            if (target.kind !== "stat") throw this.err('Expected stat("\u2026")');
+            expect.push({ what: "stat", stat: target.args[0], value: number() });
+          } else throw this.err("Expected stat(\u2026), modify \u2026, finding, no finding, builtin, event, pool, status, no status, fired or not fired after expect");
+        } else throw this.err("Expected 'given' or 'expect' in an example");
+        if (this.isPunct(";")) this.next();
+      }
+      this.next();
+      if (!expect.length) throw new DslError(`Example "${label}" expects nothing`, kw.line, kw.col);
+      return { label, args, given, expect, line: kw.line, col: kw.col };
+    }
+    // A typed target: stat("armour") | test("Skill"[, "Spec"]) | action("id") | attack("bs"[, "Weapon type"]) |
+    // achievement("Type") | loss("morale"[, "cause"]) | table("id") | incoming(<target>). Names are checked by the compiler.
+    parseTypedTarget(inner = false) {
+      const t = this.peek();
+      const kinds = [...Object.keys(TARGET_KINDS), "incoming"];
+      if (t.type !== "ident" || !kinds.includes(t.value)) throw this.err(`Expected what is modified (${kinds.map((k) => `${k}(\u2026)`).join(", ")})`);
+      this.next();
+      this.expectPunct("(");
+      if (t.value === "incoming") {
+        if (inner) throw this.err("incoming() cannot be nested", t);
+        const of = this.parseTypedTarget(true);
+        this.expectPunct(")");
+        return { kind: "incoming", of };
+      }
+      const args = [this.expectString("a quoted name")];
+      while (this.isPunct(",")) {
+        this.next();
+        args.push(this.expectString("a quoted name"));
+      }
+      this.expectPunct(")");
+      const def = TARGET_KINDS[t.value];
+      if (args.length < def.min || args.length > def.max) throw this.err(`${t.value}() takes ${def.min === def.max ? def.min : `${def.min} or ${def.max}`} name${def.max === 1 ? "" : "s"}`, t);
+      return { kind: t.value, args };
+    }
+    // modify <target> ([+|-]<expr | dice> | = <expr>) [for <receiver>] [per degree] [min <expr>] [arc "prow"] [group "…"] [label "…"] [text "…"]
+    parseModify() {
+      const a = {
+        type: "Action",
+        action: "modify",
+        target: this.parseTypedTarget(),
+        value: null,
+        dice: null,
+        receiver: null,
+        set: null,
+        per: null,
+        min: null,
+        arc: null,
+        group: null,
+        label: null,
+        text: null,
+        condition: null
+      };
+      if (this.isOp("=")) {
+        this.next();
+        a.set = this.parseExpr();
+        a.value = { type: "Number", value: 0 };
+        return this.parseModifyClauses(a);
+      }
+      if (this.isOp("+")) this.next();
+      const neg = this.isOp("-") && this.peek(1)?.type === "dice";
+      if (neg) this.next();
+      if (this.peek().type === "dice") {
+        const d2 = this.next();
+        let bonus = 0;
+        if ((this.isOp("+") || this.isOp("-")) && this.peek(1)?.type === "number") {
+          const sign = this.next().value === "-" ? -1 : 1;
+          bonus = sign * this.next().value;
+        }
+        a.dice = { count: d2.count, sides: d2.sides, bonus, ...neg ? { negative: true } : {} };
+        a.value = { type: "Number", value: 0 };
+      } else a.value = this.parseExpr();
+      return this.parseModifyClauses(a);
+    }
+    parseModifyClauses(a) {
+      for (; ; ) {
+        if (this.isKw("for")) {
+          this.next();
+          const r = this.peek();
+          if (r.type !== "ident" || !Object.hasOwn(RECEIVER_KINDS, r.value)) throw this.err(`Expected who receives it (${Object.keys(RECEIVER_KINDS).join(", ")})`);
+          this.next();
+          const def = RECEIVER_KINDS[r.value];
+          a.receiver = { kind: r.value };
+          if (def && !(def.optional && !this.isPunct("("))) {
+            this.expectPunct("(");
+            if (def.number) {
+              const n = this.peek();
+              if (n.type !== "number") throw this.err("Expected a range (a number)");
+              a.receiver.range = this.next().value;
+            } else a.receiver.name = this.expectString("a quoted name");
+            this.expectPunct(")");
+          }
+        } else if (this.isKw("per")) {
+          this.next();
+          this.expectKw("degree");
+          a.per = "degree";
+        } else if (this.isKw("min")) {
+          this.next();
+          a.min = this.parseExpr();
+        } else if (this.isKw("arc")) {
+          this.next();
+          a.arc = this.expectString("an arc");
+        } else if (this.isKw("group")) {
+          this.next();
+          a.group = this.expectString("a modifier group");
+        } else if (this.isKw("label")) {
+          this.next();
+          a.label = this.expectString("a label");
+        } else if (this.isKw("text")) {
+          this.next();
+          a.text = this.expectString("the sentence");
+        } else break;
+      }
+      return a;
+    }
+    // action "Name" { type <Type>  [attack] [subtype <name>]*  [granted] [meta { … }] [input <kind>, …]
+    //                 [test "Skill" <expr> [with stat("…")] [opposed "Skill" [with stat("…")]]]
+    //                 [success then …] [per degree then …] [failure then …] }
+    //   `attack` is sugar for `subtype attack` — the key subtype many rules read. Which types exist depends on
+    //   the rule system, so the compiler checks the type (`typeAt` is its position).
+    parseActionDecl() {
+      const kw = this.expectKw("action");
+      const name = this.expectString("a quoted action name");
+      this.expectPunct("{");
+      const decl = {
+        type: "ActionDecl",
+        name,
+        actionType: null,
+        typeAt: null,
+        subtypes: [],
+        granted: false,
+        meta: null,
+        inputs: [],
+        test: null,
+        outcomes: { success: null, perDegree: null, failure: null },
+        line: kw.line,
+        col: kw.col
+      };
+      const addSub = (s) => {
+        if (!decl.subtypes.includes(s)) decl.subtypes.push(s);
+      };
+      const outcome = (key, clause, at) => {
+        if (decl.outcomes[key]) throw this.err(`Duplicate '${clause}' clause`, at);
+        this.expectKw("then");
+        decl.outcomes[key] = this.parseActionList(() => this.atActionBodyKeyword());
+      };
+      while (!this.isPunct("}")) {
+        if (this.atEof()) throw this.err("Unterminated action (expected '}')");
+        const at = this.peek();
+        if (!this.atActionBodyKeyword()) {
+          throw this.err("Unexpected clause in action body (expected 'type', 'attack', 'subtype', 'granted', 'meta', 'input', 'test', 'success', 'per degree' or 'failure')");
+        }
+        if (at.value === "meta") {
+          decl.meta = this.parseMeta();
+          continue;
+        }
+        this.next();
+        switch (at.value) {
+          case "type": {
+            const t = this.peek();
+            if (t.type !== "ident") throw this.err("Expected an action type after type");
+            this.next();
+            decl.actionType = t.value;
+            decl.typeAt = { line: t.line, col: t.col };
+            break;
+          }
+          case "attack":
+            addSub("attack");
+            break;
+          case "subtype": {
+            const t = this.peek();
+            if (t.type !== "ident" && t.type !== "string") throw this.err("Expected a subtype name after subtype");
+            this.next();
+            addSub(t.value);
+            break;
+          }
+          case "granted":
+            decl.granted = true;
+            break;
+          case "input":
+            decl.inputs.push(this.parseInputKind());
+            while (this.isPunct(",")) {
+              this.next();
+              decl.inputs.push(this.parseInputKind());
+            }
+            break;
+          case "test":
+            if (decl.test) throw this.err("Duplicate 'test' clause", at);
+            decl.test = this.parseActionTest();
+            break;
+          case "success":
+            outcome("success", "success", at);
+            break;
+          case "per":
+            this.expectKw("degree");
+            outcome("perDegree", "per degree", at);
+            break;
+          case "failure":
+            outcome("failure", "failure", at);
+            break;
+        }
+      }
+      this.expectPunct("}");
+      if (!decl.actionType) throw new DslError(`Action "${name}" is missing a 'type' clause`, kw.line, kw.col);
+      return decl;
+    }
+    atActionBodyKeyword() {
+      const t = this.peek();
+      return t.type === "ident" && ACTION_BODY_KEYWORDS.has(t.value);
+    }
+    parseInputKind() {
+      const t = this.peek();
+      if (t.type !== "ident") throw this.err(`Expected an input (${ACTION_INPUTS.join(", ")})`);
+      if (!ACTION_INPUTS.includes(t.value)) throw this.err(`Unknown input '${t.value}' (one of: ${ACTION_INPUTS.join(", ")})`);
+      return this.next().value;
+    }
+    // "Skill" <modifier-expr> [with stat("…")] [opposed "Skill" [with stat("…")]]
+    parseActionTest() {
+      const skill = this.expectString("the skill or characteristic to test");
+      const modifier = this.parseExpr();
+      const stat = this.parseWithStat();
+      let opposed = null;
+      if (this.isKw("opposed")) {
+        this.next();
+        const other = this.expectString("the opponent's skill or characteristic");
+        opposed = { skill: other, stat: this.parseWithStat() };
+      }
+      return { skill, modifier, stat, opposed };
+    }
+    // [with stat("…")] — a ship stat used in place of a characteristic; null when absent
+    parseWithStat() {
+      if (!this.isKw("with")) return null;
+      this.next();
+      this.expectKw("stat");
+      this.expectPunct("(");
+      const stat = this.expectString("a stat name");
+      this.expectPunct(")");
+      return stat;
+    }
+    // spec_list "Name" [open] { "A", "B", … } — a SPECIALIZATION SET for a
+    // specialist talent/skill (e.g. Weapon Training's weapon groups). `open`
+    // marks lists the rulebook leaves extensible ("Other…", GM's discretion):
+    // consumers offer the options AND a write-in. Same-named declarations
+    // MERGE (union) across rule layers, so campaign DSL can add a new weapon
+    // group without restating the core list.
+    parseSpecList() {
+      const kw = this.expectKw("spec_list");
+      const name = this.expectString("a quoted specialization-set name");
+      const open = this.isKw("open") ? (this.next(), true) : false;
+      this.expectPunct("{");
+      const options = [];
+      while (!this.isPunct("}")) {
+        if (this.atEof()) throw this.err("Unterminated spec_list (expected '}')");
+        options.push(this.expectString("a quoted specialization option"));
+        if (this.isPunct(",")) this.next();
+      }
+      this.expectPunct("}");
+      if (!options.length && !open) throw this.err(`spec_list "${name}" is empty and not open \u2014 it can never be satisfied`);
+      return { type: "SpecList", name, options, open, line: kw.line, col: kw.col };
+    }
+    // roll_table "Name" { die 1d10  <lo>[-<hi>]: "text" [=> "Status", …] [then <action>; …]  … }
+    parseTable() {
+      const kw = this.expectKw("roll_table");
+      const name = this.expectString("a quoted table name");
+      this.expectPunct("{");
+      this.expectKw("die");
+      const dieTok = this.peek();
+      if (dieTok.type !== "dice") throw this.err("Expected a dice literal (e.g. 1d10) after die");
+      this.next();
+      const rows = [];
+      while (!this.isPunct("}")) {
+        if (this.atEof()) throw this.err("Unterminated roll_table (expected '}')");
+        rows.push(this.parseTableRow());
+      }
+      this.expectPunct("}");
+      return { type: "Table", name, die: { count: dieTok.count, sides: dieTok.sides }, rows, line: kw.line, col: kw.col };
+    }
+    parseTableRow() {
+      const lo = this.peek();
+      if (lo.type !== "number") throw this.err("Expected a roll value (e.g. 1 or 1-2) for a table row");
+      this.next();
+      let hi = lo.value;
+      if (this.isOp("-")) {
+        this.next();
+        const h = this.peek();
+        if (h.type !== "number") throw this.err("Expected the end of a roll range after -");
+        this.next();
+        hi = h.value;
+      }
+      this.expectPunct(":");
+      const text = this.expectString("the row outcome text");
+      const statuses = [];
+      if (this.isOp("=>")) {
+        this.next();
+        statuses.push(this.expectString("a status name"));
+        while (this.isPunct(",")) {
+          this.next();
+          statuses.push(this.expectString("a status name"));
+        }
+      }
+      const row = { lo: lo.value, hi, text, statuses };
+      if (this.isKw("then")) {
+        this.next();
+        row.actions = this.parseActionList();
+      }
+      if (this.isPunct(";")) this.next();
+      return row;
+    }
+    parseRule() {
+      const kindTok = this.peek();
+      if (kindTok.type !== "ident" || !RULE_KINDS.has(kindTok.value)) {
+        throw this.err("Expected a rule kind (quality | talent | trait | circumstance | condition | configuration | mechanic | miscellaneous | component | hull | ship)");
+      }
+      this.next();
+      const name = this.expectString("a quoted rule name");
+      const rule = {
+        type: "Rule",
+        kind: kindTok.value,
+        name,
+        tier: null,
+        on: null,
+        priority: null,
+        meta: null,
+        replaces: null,
+        branches: [],
+        line: kindTok.line,
+        col: kindTok.col
+      };
+      if (this.isKw("tier")) {
+        this.next();
+        const n = this.peek();
+        if (n.type !== "number") throw this.err("Expected an integer after tier");
+        this.next();
+        rule.tier = n.value;
+      }
+      this.expectPunct("{");
+      while (!this.isPunct("}")) {
+        if (this.atEof()) throw this.err("Unterminated rule body (expected '}')");
+        this.parseClause(rule);
+      }
+      this.expectPunct("}");
+      if (!rule.on) throw new DslError(`Rule "${name}" is missing an 'on <checkpoint>' clause`, rule.line, rule.col);
+      if (!rule.branches.length) throw new DslError(`Rule "${name}" is missing a 'then ...' clause`, rule.line, rule.col);
+      if (rule.branches.length === 1) {
+        rule.when = rule.branches[0].when;
+        rule.actions = rule.branches[0].actions;
+      }
+      return rule;
+    }
+    // The checkpoint after `on`. Namespaced pipelines (Phase 3): `on test.MODIFIERS`. A bare name belongs to the default
+    // `attack` pipeline; an explicit `attack.` prefix is accepted and normalised away by the compiler.
+    parseCheckpointName() {
+      const cp = this.peek();
+      if (cp.type !== "ident") throw this.err("Expected a checkpoint name after on");
+      this.next();
+      if (!(this.isPunct(".") && this.peek(1)?.type === "ident")) return cp.value;
+      this.next();
+      return `${cp.value}.${this.next().value}`;
+    }
+    // priority <INT>, with the parser at `priority`
+    parsePriority() {
+      this.next();
+      const n = this.peek();
+      if (n.type !== "number") throw this.err("Expected an integer after priority");
+      this.next();
+      return n.value;
+    }
+    // Rule-level clauses (`on`, `priority`) and `when …? then …` branches.
+    parseClause(rule) {
+      const t = this.peek();
+      if (this.isKw("on")) {
+        this.next();
+        const name = this.parseCheckpointName();
+        if (rule.on) throw this.err("Duplicate 'on' clause", t);
+        rule.on = name;
+      } else if (this.isKw("replaces")) {
+        this.next();
+        (rule.replaces ?? (rule.replaces = [])).push(this.expectString('a qualified rule id (e.g. "dh2.core.mechanics/jam")'));
+      } else if (this.isKw("priority")) {
+        rule.priority = this.parsePriority();
+      } else if (this.isKw("meta")) {
+        rule.meta = this.parseMeta();
+      } else if (this.isKw("when")) {
+        this.next();
+        const when = this.parsePredicate();
+        if (!this.isKw("then")) throw this.err("Expected 'then' after a 'when' condition");
+        this.next();
+        rule.branches.push({ when, actions: this.parseActionList() });
+      } else if (this.isKw("then")) {
+        this.next();
+        rule.branches.push({ when: null, actions: this.parseActionList() });
+      } else {
+        throw this.err(`Unexpected '${t.value ?? t.type}' in rule body (expected on | priority | meta | replaces | when | then)`);
+      }
+    }
+    // meta { … }, with the parser at `meta` (rules and action declarations share it)
+    parseMeta() {
+      this.next();
+      this.expectPunct("{");
+      const meta = { page: null, ref: null, source: null };
+      while (!this.isPunct("}")) {
+        if (this.atEof()) throw this.err("Unterminated meta (expected '}')");
+        if (this.isKw("page")) {
+          this.next();
+          const n = this.peek();
+          if (n.type !== "number") throw this.err("Expected a page number after page");
+          this.next();
+          meta.page = n.value;
+        } else if (this.isKw("ref")) {
+          this.next();
+          meta.ref = this.expectString("a reference string");
+        } else if (this.isKw("source")) {
+          this.next();
+          meta.source = this.expectString("a source book name");
+        } else if (this.isKw("phase")) {
+          this.next();
+          const at = this.peek();
+          const ph = this.expectString("a phase (BUILD, DERIVE or PLAY)");
+          if (!RULE_PHASES.includes(ph)) throw this.err(`Unknown phase "${ph}" (expected BUILD, DERIVE or PLAY)`, at);
+          meta.phases ?? (meta.phases = []);
+          if (!meta.phases.includes(ph)) meta.phases.push(ph);
+        } else if (this.isKw("always")) {
+          this.next();
+          meta.always = true;
+        } else throw this.err("Unexpected clause in meta body (expected 'page', 'ref', 'source', 'phase' or 'always')");
+      }
+      this.expectPunct("}");
+      return meta;
+    }
+    /** action { ";" action }. `atEnd` says whether the parser is at a word that opens the surrounding body's next clause.
+     *  An action that holds a list of its own (`on_pass`) gets the same `atEnd`, so both lists end at that word. */
+    parseActionList(atEnd = () => this.atClauseKeyword()) {
+      const actions = [this.parseAction(atEnd)];
+      while (this.isPunct(";")) {
+        this.next();
+        if (this.isPunct("}") || atEnd()) break;
+        if (this.peek().type === "number") break;
+        actions.push(this.parseAction(atEnd));
+      }
+      return actions;
+    }
+    atClauseKeyword() {
+      return this.isKw("on") || this.isKw("priority") || this.isKw("when") || this.isKw("then");
+    }
+    // --- predicates (boolean) ------------------------------------------------
+    parsePredicate() {
+      return this.parseOr();
+    }
+    parseOr() {
+      let left = this.parseAnd();
+      while (this.isKw("or")) {
+        this.next();
+        left = { type: "Logical", op: "or", left, right: this.parseAnd() };
+      }
+      return left;
+    }
+    parseAnd() {
+      let left = this.parseNot();
+      while (this.isKw("and")) {
+        this.next();
+        left = { type: "Logical", op: "and", left, right: this.parseNot() };
+      }
+      return left;
+    }
+    parseNot() {
+      if (this.isKw("not")) {
+        this.next();
+        return { type: "Unary", op: "not", operand: this.parseNot() };
+      }
+      return this.parseComparison();
+    }
+    parseComparison() {
+      const left = this.parseAtomPred();
+      const t = this.peek();
+      if (t.type === "op" && COMPARE_OPS.has(t.value)) {
+        this.next();
+        return { type: "Comparison", op: t.value, left, right: this.parseValue() };
+      }
+      return left;
+    }
+    parseAtomPred() {
+      if (this.isPunct("(")) {
+        this.next();
+        const inner = this.parsePredicate();
+        this.expectPunct(")");
+        return inner;
+      }
+      return this.parseValue();
+    }
+    // --- arithmetic expressions (action values) ------------------------------
+    parseExpr() {
+      return this.parseAdd();
+    }
+    parseAdd() {
+      let left = this.parseMul();
+      while (this.isOp("+") || this.isOp("-")) {
+        const op = this.next().value;
+        left = { type: "Binary", op, left, right: this.parseMul() };
+      }
+      return left;
+    }
+    parseMul() {
+      let left = this.parseUnary();
+      while (this.isOp("*") || this.isOp("/")) {
+        const op = this.next().value;
+        left = { type: "Binary", op, left, right: this.parseUnary() };
+      }
+      return left;
+    }
+    parseUnary() {
+      if (this.isOp("-")) {
+        this.next();
+        return { type: "Unary", op: "neg", operand: this.parseUnary() };
+      }
+      return this.parseFactor();
+    }
+    parseFactor() {
+      if (this.isPunct("(")) {
+        this.next();
+        const e = this.parseExpr();
+        this.expectPunct(")");
+        return e;
+      }
+      return this.parseValue();
+    }
+    // --- shared value/atom ---------------------------------------------------
+    parseValue() {
+      const t = this.peek();
+      if (t.type === "number") {
+        this.next();
+        return { type: "Number", value: t.value };
+      }
+      if (t.type === "string") {
+        this.next();
+        return { type: "String", value: t.value };
+      }
+      if (t.type === "dice") {
+        this.next();
+        return { type: "Dice", count: t.count, sides: t.sides };
+      }
+      if (t.type === "ident") {
+        if (t.value === "true" || t.value === "false") {
+          this.next();
+          return { type: "Boolean", value: t.value === "true" };
+        }
+        if (this.params?.has(t.value) && !this.isPunct("(", 1) && !this.isPunct(".", 1)) {
+          this.next();
+          return { type: "Param", name: t.value };
+        }
+        this.next();
+        let scope = null, name = t.value;
+        if (this.isPunct(".") && this.peek(1)?.type === "ident") {
+          this.next();
+          scope = name;
+          name = this.next().value;
+        }
+        if (this.isPunct("(")) {
+          this.next();
+          const args = [];
+          if (!this.isPunct(")")) {
+            args.push(this.parseExpr());
+            while (this.isPunct(",")) {
+              this.next();
+              args.push(this.parseExpr());
+            }
+          }
+          this.expectPunct(")");
+          return scope ? { type: "Call", scope, name, args } : { type: "Call", name, args };
+        }
+        return scope ? { type: "Identifier", scope, name } : { type: "Identifier", name };
+      }
+      throw this.err(`Expected a value, got '${t.value ?? t.type}'`);
+    }
+    // --- actions -------------------------------------------------------------
+    parseAction(atEnd) {
+      const t = this.peek();
+      if (t.type !== "ident") throw this.err("Expected an action");
+      const kw = t.value;
+      switch (kw) {
+        case "add": {
+          this.next();
+          this.expectKw("modifier");
+          const name = this.expectString("a modifier name");
+          if (!this.isOp("=")) throw this.err("Expected '=' after modifier name");
+          this.next();
+          return { type: "Action", action: "add_modifier", name, value: this.parseExpr() };
+        }
+        case "set": {
+          this.next();
+          if (this.isKw("modifier")) {
+            this.next();
+            const name = this.expectString("a modifier name");
+            if (!this.isOp("=")) throw this.err("Expected '=' after modifier name");
+            this.next();
+            return { type: "Action", action: "set_modifier", name, value: this.parseExpr() };
+          }
+          if (this.isKw("change")) {
+            this.next();
+            if (!this.isOp("=")) throw this.err("Expected '=' after 'set change'");
+            this.next();
+            return { type: "Action", action: "set_change", value: this.parseExpr() };
+          }
+          if (this.isKw("counter")) {
+            this.next();
+            const name = this.expectString("a counter name");
+            if (!this.isOp("=") && !this.isOp("+=")) throw this.err("Expected '=' or '+=' after the counter's name");
+            return { type: "Action", action: "set_counter", name, op: this.next().value, value: this.parseExpr() };
+          }
+          const slotTok = this.peek();
+          if (slotTok.type !== "ident") throw this.err("Expected 'modifier' or a slot name after 'set'");
+          this.next();
+          let op;
+          if (this.isOp("+=")) op = "+=";
+          else if (this.isOp("=")) op = "=";
+          else throw this.err(`Expected '=' or '+=' after slot '${slotTok.value}'`);
+          this.next();
+          return { type: "Action", action: "set_slot", slot: slotTok.value, op, value: this.parseExpr() };
+        }
+        case "cancel": {
+          this.next();
+          if (this.isKw("change")) {
+            this.next();
+            return { type: "Action", action: "cancel_change" };
+          }
+          this.expectKw("modifier");
+          return { type: "Action", action: "cancel_modifier", name: this.expectString("a modifier name") };
+        }
+        case "multiply_hits": {
+          this.next();
+          return { type: "Action", action: "multiply_hits", value: this.parseExpr() };
+        }
+        case "floor_die": {
+          this.next();
+          return { type: "Action", action: "floor_die", value: this.parseExpr() };
+        }
+        case "cap_die": {
+          this.next();
+          return { type: "Action", action: "cap_die", value: this.parseExpr() };
+        }
+        case "emit": {
+          this.next();
+          const name = this.expectString("an effect name");
+          let text = null;
+          if (this.isPunct(",")) {
+            this.next();
+            text = this.expectString("effect description text");
+          }
+          return { type: "Action", action: "emit", name, text };
+        }
+        case "suppress": {
+          this.next();
+          return { type: "Action", action: "suppress", name: this.expectString("the name of a rule to suppress") };
+        }
+        case "flag": {
+          this.next();
+          const t2 = this.peek();
+          if (t2.type !== "ident") throw this.err("Expected a flag name after flag");
+          this.next();
+          return { type: "Action", action: "set_flag", flag: t2.value };
+        }
+        case "corrode": {
+          this.next();
+          return { type: "Action", action: "corrode", value: this.parseExpr() };
+        }
+        case "declare": {
+          this.next();
+          return this.parseDeclared(atEnd);
+        }
+        case "bump_quality": {
+          this.next();
+          const name = this.expectString("a quality name");
+          this.expectKw("by");
+          return { type: "Action", action: "bump_quality", name, value: this.parseExpr() };
+        }
+        case "add_quality": {
+          this.next();
+          return { type: "Action", action: "add_quality", name: this.expectString("a quality name") };
+        }
+        case "modify": {
+          this.next();
+          return this.parseModify();
+        }
+        case "note": {
+          this.next();
+          const a = { type: "Action", action: "note", text: this.expectString("the note"), group: null, label: null, condition: null };
+          for (; ; ) {
+            if (this.isKw("group")) {
+              this.next();
+              a.group = this.expectString("a modifier group");
+            } else if (this.isKw("label")) {
+              this.next();
+              a.label = this.expectString("a label");
+            } else break;
+          }
+          return a;
+        }
+        case "require_test": {
+          this.next();
+          return this.parseRequireTest(atEnd);
+        }
+        case "roll_on": {
+          this.next();
+          return this.parseRollOn();
+        }
+        case "apply_status": {
+          this.next();
+          return this.parseApplyStatus();
+        }
+        case "clear_status": {
+          this.next();
+          return { type: "Action", action: "clear_status", name: this.expectString("a status name") };
+        }
+        // --- a ship in play: effects (one record each) ---
+        case "lose": {
+          this.next();
+          const a = { type: "Action", action: "lose", pool: this.parsePool(), value: this.parseExpr(), cause: null };
+          if (this.isKw("cause")) {
+            this.next();
+            a.cause = this.expectString("a cause");
+          }
+          return a;
+        }
+        case "restore": {
+          this.next();
+          return { type: "Action", action: "restore", pool: this.parsePool(), value: this.parseExpr() };
+        }
+        case "component": {
+          this.next();
+          return this.parseComponentEffect();
+        }
+        // --- and intercepts: what a ship_change.BEFORE rule does to the change (the compiler checks where) ---
+        case "reduce": {
+          this.next();
+          this.expectKw("change");
+          this.expectKw("by");
+          const a = { type: "Action", action: "reduce_change", value: this.parseExpr(), min: null };
+          if (this.isKw("min")) {
+            this.next();
+            a.min = this.parseExpr();
+          }
+          return a;
+        }
+        case "replace": {
+          this.next();
+          this.expectKw("change");
+          this.expectKw("with");
+          const at = this.peek();
+          const effect = this.parseAction(atEnd);
+          if (!EFFECT_ACTIONS.includes(effect.action)) throw this.err("Expected an effect after 'with' (lose, restore, component, set counter, apply_status, clear_status, roll_on or require_test)", at);
+          return { type: "Action", action: "replace_change", effect };
+        }
+        default:
+          throw this.err(`Unknown action '${kw}'`);
+      }
+    }
+    /** One effect statement outside a rule. Its `on_pass` list may hold effects and `emit` only: nothing else has a meaning there. */
+    parseEffect(atEnd) {
+      const at = this.peek();
+      const action = this.parseAction(atEnd);
+      if (!EFFECT_ACTIONS.includes(action.action)) throw this.err("Expected an effect (lose, restore, component, set counter, apply_status, clear_status, roll_on or require_test)", at);
+      const check2 = (actions) => {
+        for (const a of actions) {
+          if (a.action !== "emit" && !EFFECT_ACTIONS.includes(a.action)) throw this.err(`An effect's on_pass list may hold only effects and 'emit', not '${a.action}'`, at);
+          check2(a.onPass ?? []);
+        }
+      };
+      check2(action.onPass ?? []);
+      return action;
+    }
+    /** One word from a fixed list, or an error that shows the list. */
+    parseWord(list, what) {
+      const t = this.peek();
+      if (t.type !== "ident") throw this.err(`Expected a ${what} (one of: ${list.join(", ")})`);
+      if (!list.includes(t.value)) throw this.err(`Unknown ${what} '${t.value}' (one of: ${list.join(", ")})`);
+      return this.next().value;
+    }
+    parsePool() {
+      return this.parseWord(LOSS_POOLS, "pool");
+    }
+    // component <selector> ( becomes <state> | gains <flag> | loses <flag> )
+    parseComponentEffect() {
+      const selector = this.parseSelector();
+      const a = { type: "Action", action: "component", selector };
+      if (this.isKw("becomes")) {
+        this.next();
+        a.state = this.parseWord(COMPONENT_STATES, "component state");
+      } else if (this.isKw("gains") || this.isKw("loses")) {
+        a.on = this.next().value === "gains";
+        a.flag = this.parseWord(COMPONENT_FLAGS, "component flag");
+      } else throw this.err("Expected 'becomes', 'gains' or 'loses' after the component");
+      return a;
+    }
+    // chosen | this | struck | random ["type"] | named("…") | of_type("…")
+    parseSelector() {
+      const t = this.peek();
+      const word = t.type === "ident" ? t.value : null;
+      if (BARE_SELECTORS.includes(word)) {
+        this.next();
+        return { by: word };
+      }
+      if (word === "random") {
+        this.next();
+        return this.peek().type === "string" ? { by: "random", type: this.next().value } : { by: "random" };
+      }
+      if (word === null || !Object.hasOwn(NAMED_SELECTORS, word)) throw this.err('Expected a component selector (chosen, this, struck, random ["type"], named("\u2026"), of_type("\u2026"))');
+      this.next();
+      this.expectPunct("(");
+      const text = this.expectString(`a component ${NAMED_SELECTORS[word]}`);
+      this.expectPunct(")");
+      return { by: word, [NAMED_SELECTORS[word]]: text };
+    }
+    // What follows `declare` (also the bare statements of a `keyword` block: builtin, counts_as, …).
+    // Stage-3 declaration namespace — alternative surface syntax for
+    // the record-producing verbs: declare test | status | table_roll |
+    // armour_damage | damage | event.
+    parseDeclared(atEnd) {
+      if (this.isKw("test")) {
+        this.next();
+        return this.parseRequireTest(atEnd);
+      }
+      if (this.isKw("status")) {
+        this.next();
+        return this.parseApplyStatus();
+      }
+      if (this.isKw("table_roll")) {
+        this.next();
+        return this.parseRollOn();
+      }
+      if (this.isKw("armour_damage")) {
+        this.next();
+        return { type: "Action", action: "corrode", value: this.parseExpr() };
+      }
+      if (this.isKw("damage")) {
+        this.next();
+        const value = this.parseExpr();
+        let reason = null;
+        if (this.isPunct(",")) {
+          this.next();
+          reason = this.expectString("a reason");
+        }
+        return { type: "Action", action: "declare_damage", value, reason };
+      }
+      if (this.isKw("smoke")) {
+        this.next();
+        const radius = this.parseExpr();
+        let duration = null;
+        if (this.isKw("duration")) {
+          this.next();
+          duration = this.parseExpr();
+        }
+        return { type: "Action", action: "declare_smoke", radius, duration };
+      }
+      if (this.isKw("scatter_hit")) {
+        this.next();
+        return { type: "Action", action: "declare_scatter_hit", value: this.parseExpr() };
+      }
+      if (this.isKw("finding")) {
+        this.next();
+        const kind = this.expectString("a finding kind");
+        if (this.isPunct(",")) this.next();
+        const message = this.parseExpr();
+        let value = null, expected = null, field = null, source = null;
+        for (; ; ) {
+          if (this.isKw("value")) {
+            this.next();
+            value = this.parseExpr();
+          } else if (this.isKw("expected")) {
+            this.next();
+            expected = this.parseExpr();
+          } else if (this.isKw("field")) {
+            this.next();
+            field = this.parseExpr();
+          } else if (this.isKw("source")) {
+            this.next();
+            source = this.expectString("a citation");
+          } else break;
+        }
+        return { type: "Action", action: "declare_finding", kind, message, value, expected, field, source };
+      }
+      if (this.isKw("modifier")) {
+        this.next();
+        const target = this.expectString("what the modifier applies to");
+        if (this.isPunct(",")) this.next();
+        const value = this.parseExpr();
+        let core = null, set = null, text = null;
+        const meta = {};
+        const STR = {
+          group: "a modifier group",
+          arc: "an arc (prow, port, starboard, aft)",
+          action: "an action name",
+          gate: "a circumstance name",
+          toggle: "a toggle label",
+          trigger: "a trigger name",
+          receivers: "who receives it",
+          component: "a component type"
+        };
+        const EXPR = /* @__PURE__ */ new Set(["min", "range", "duration"]);
+        const FLAG = /* @__PURE__ */ new Set(["against", "shown"]);
+        for (; ; ) {
+          if (this.isKw("core")) {
+            this.next();
+            core = this.expectString("a ship stat");
+          } else if (this.isKw("set")) {
+            this.next();
+            set = this.parseExpr();
+          } else if (this.isKw("text")) {
+            this.next();
+            text = this.expectString("the sentence");
+          } else {
+            const t = this.peek();
+            const k = t.type === "ident" ? t.value : null;
+            if (k && Object.hasOwn(STR, k)) {
+              this.next();
+              meta[k] = this.expectString(STR[k]);
+            } else if (k && EXPR.has(k)) {
+              this.next();
+              meta[k] = this.parseExpr();
+            } else if (k && FLAG.has(k)) {
+              this.next();
+              meta[k] = true;
+            } else break;
+          }
+        }
+        return { type: "Action", action: "declare_modifier", target, value, core, set, text, meta };
+      }
+      if (this.isKw("builtin")) {
+        this.next();
+        const ref = this.expectString("the built-in component's record id");
+        const a = { type: "Action", action: "declare_builtin", ref, count: null, at: null, power: null, space: null, locked: false, name: null, text: null };
+        for (; ; ) {
+          if (this.isKw("count")) {
+            this.next();
+            a.count = this.parseExpr();
+          } else if (this.isKw("at")) {
+            this.next();
+            a.at = this.expectString('slot locations, e.g. "port,starboard"');
+          } else if (this.isKw("power")) {
+            this.next();
+            a.power = this.parseExpr();
+          } else if (this.isKw("space")) {
+            this.next();
+            a.space = this.parseExpr();
+          } else if (this.isKw("locked")) {
+            this.next();
+            a.locked = true;
+          } else if (this.isKw("name")) {
+            this.next();
+            a.name = this.expectString("a display name");
+          } else if (this.isKw("text")) {
+            this.next();
+            a.text = this.expectString("the sentence");
+          } else break;
+        }
+        return a;
+      }
+      if (this.isKw("counts_as")) {
+        this.next();
+        const cls = this.expectString("a hull class (transport, raider, frigate, light_cruiser, cruiser, \u2026)");
+        let forType = null, text = null;
+        for (; ; ) {
+          if (this.isKw("for")) {
+            this.next();
+            forType = this.expectString("a component type");
+          } else if (this.isKw("text")) {
+            this.next();
+            text = this.expectString("the sentence");
+          } else break;
+        }
+        return { type: "Action", action: "declare_counts_as", cls, forType, text };
+      }
+      if (this.isKw("component_modifier")) {
+        this.next();
+        let by;
+        if (this.isKw("type")) by = "type";
+        else if (this.isKw("ref")) by = "ref";
+        else throw this.err("Expected 'type' or 'ref' after component_modifier");
+        this.next();
+        const sel = this.expectString(by === "type" ? "a component type" : "a record id");
+        const f = this.peek();
+        const FIELDS2 = ["power_generated", "power", "space", "capacity_percent"];
+        if (f.type !== "ident" || !FIELDS2.includes(f.value)) throw this.err(`Expected a component field (${FIELDS2.join(", ")})`);
+        this.next();
+        const value = this.parseExpr();
+        let text = null;
+        if (this.isKw("text")) {
+          this.next();
+          text = this.expectString("the sentence");
+        }
+        return { type: "Action", action: "declare_component_modifier", by, sel, field: f.value, value, text };
+      }
+      if (this.isKw("action_modifier")) {
+        this.next();
+        const name = this.expectString("an action name");
+        const f = this.peek();
+        if (f.type !== "ident") throw this.err("Expected what the modifier changes (hull_integrity, test, \u2026)");
+        this.next();
+        const value = this.parseExpr();
+        let text = null;
+        if (this.isKw("text")) {
+          this.next();
+          text = this.expectString("the sentence");
+        }
+        return { type: "Action", action: "declare_action_modifier", name, field: f.value, value, text };
+      }
+      if (this.isKw("action")) {
+        this.next();
+        const name = this.expectString("an action name");
+        let text = null;
+        if (this.isKw("text")) {
+          this.next();
+          text = this.expectString("the sentence");
+        }
+        return { type: "Action", action: "declare_action", name, text };
+      }
+      if (this.isKw("event")) {
+        this.next();
+        const name = this.expectString("an event name");
+        let text = null;
+        if (this.isPunct(",")) {
+          this.next();
+          text = this.expectString("event description text");
+        }
+        return { type: "Action", action: "emit", name, text };
+      }
+      throw this.err("Expected 'test', 'status', 'table_roll', 'armour_damage', 'damage', 'smoke', 'scatter_hit', 'finding', 'modifier', 'builtin', 'counts_as', 'component_modifier', 'action', 'action_modifier' or 'event' after declare");
+    }
+    // --- declaration bodies (shared by the legacy verbs and `declare …`) ------
+    // require_test "Char" <modifier-expr> "on-fail" [avoids_hit] [=> roll_on "T" | apply_status … | damage e]
+    //              [on_pass action {";" action}] — the list runs to the end of the clause
+    parseRequireTest(atEnd) {
+      const characteristic = this.expectString('a characteristic name (e.g. "Toughness")');
+      const value = this.parseExpr();
+      const onFail = this.expectString("the on-fail consequence text");
+      let avoidsHit = false;
+      if (this.isKw("avoids_hit")) {
+        this.next();
+        avoidsHit = true;
+      }
+      let onFailRollTable = null, onFailApply = null, onFailDamage = null;
+      if (this.isOp("=>")) {
+        this.next();
+        if (this.isKw("damage")) {
+          this.next();
+          onFailDamage = this.parseExpr();
+        } else if (this.isKw("roll_on") || this.isKw("table_roll")) {
+          this.next();
+          onFailRollTable = this.expectString("a roll_table name");
+        } else if (this.isKw("apply_status") || this.isKw("status")) {
+          this.next();
+          const name = this.expectString("a condition name");
+          let value2 = null, duration = null, location = null;
+          while (this.isKw("value") || this.isKw("duration") || this.isKw("location")) {
+            if (this.isKw("value")) {
+              this.next();
+              value2 = this.parseExpr();
+            } else if (this.isKw("duration")) {
+              this.next();
+              duration = this.parseExpr();
+            } else {
+              this.next();
+              location = this.parseExpr();
+            }
+          }
+          onFailApply = { name, value: value2, duration, location };
+        } else throw this.err("Expected 'roll_on', 'apply_status' or 'damage' after =>");
+      }
+      let onPass = [];
+      if (this.isKw("on_pass")) {
+        this.next();
+        onPass = this.parseActionList(atEnd);
+      }
+      return { type: "Action", action: "require_test", characteristic, value, onFail, onFailRollTable, onFailApply, onFailDamage, avoidsHit, onPass };
+    }
+    // roll_on "Table" [+ <modifier>] [area <expr>] [row "Outcome text"]
+    parseRollOn() {
+      const table = this.expectString("a roll_table name");
+      let value = null, area = null;
+      if (this.isOp("+")) {
+        this.next();
+        value = this.parseExpr();
+      }
+      if (this.isKw("area")) {
+        this.next();
+        area = this.parseExpr();
+      }
+      const action = { type: "Action", action: "roll_on", table, value, area };
+      if (this.isKw("row")) {
+        this.next();
+        action.row = this.expectString("a row's outcome text");
+      }
+      return action;
+    }
+    // apply_status "Name" [value e] [duration e] [location e] [, "reason"]
+    parseApplyStatus() {
+      const name = this.expectString("a status name");
+      let value = null, duration = null, location = null, reason = null;
+      while (this.isKw("value") || this.isKw("duration") || this.isKw("location")) {
+        if (this.isKw("value")) {
+          this.next();
+          value = this.parseExpr();
+        } else if (this.isKw("duration")) {
+          this.next();
+          duration = this.parseExpr();
+        } else {
+          this.next();
+          location = this.parseExpr();
+        }
+      }
+      if (this.isPunct(",")) {
+        this.next();
+        reason = this.expectString("a reason");
+      }
+      return { type: "Action", action: "apply_status", name, value, duration, location, reason };
+    }
+  };
+  function parse(src) {
+    return { ...new Parser(tokenize(src)).parseProgram(), text: String(src) };
+  }
+  function parseEffect(src) {
+    const p = new Parser(tokenize(src));
+    const action = p.parseEffect(() => p.atEof());
+    if (!p.atEof()) throw p.err("Expected one effect and nothing after it");
+    return action;
+  }
 
   // api/lib/dsl/interpreter.mjs
   var FACTS = FLAT_FACTS;
@@ -1963,6 +3529,8 @@
         for (let k = 0; k < node.count; k++) sum += d(node.sides, ctx.rng, ctx.rollLabel ?? "dsl");
         return sum;
       }
+      case "Param":
+        return ctx.params?.[node.name] ?? 0;
       case "Identifier":
         return factGetter(node.scope ?? null, node.name)(ctx);
       case "Call":
@@ -2011,9 +3579,56 @@
     }
     throw new DslError(`Cannot evaluate node '${node.type}'`, 0, 0);
   }
+  var evalOrNull = (node, ctx) => node != null ? evalNode(node, ctx) : null;
+  var statusFields = (a, ctx) => ({
+    name: a.name,
+    value: evalOrNull(a.value, ctx),
+    duration: evalOrNull(a.duration, ctx),
+    location: evalOrNull(a.location, ctx)
+  });
+  var testFields = (a, ctx) => ({
+    characteristic: a.characteristic,
+    value: evalNode(a.value, ctx),
+    onFail: a.onFail,
+    onFailRollTable: a.onFailRollTable ?? null,
+    onFailApply: a.onFailApply ? statusFields(a.onFailApply, ctx) : null,
+    // LAZY: dice roll only if the test actually fails (Toxified's 1d10)
+    onFailDamage: a.onFailDamage ? () => evalNode(a.onFailDamage, ctx) : null,
+    // a PASSED test negates the hit entirely (Spray, p.149)
+    avoidsHit: !!a.avoidsHit,
+    // actions a PASSED test runs, as data: the consumer that resolves the test runs them
+    onPass: a.onPass ?? []
+  });
+  function effectRecord(a, ctx) {
+    switch (a.action) {
+      case "lose":
+        return { kind: "lose", pool: a.pool, amount: evalNode(a.value, ctx), cause: a.cause ?? null };
+      case "restore":
+        return { kind: "restore", pool: a.pool, amount: evalNode(a.value, ctx) };
+      case "component":
+        return { kind: "component", selector: { ...a.selector }, ...a.state ? { state: a.state } : { flag: a.flag, on: a.on } };
+      case "set_counter":
+        return { kind: "counter", name: a.name, op: a.op, value: evalNode(a.value, ctx) };
+      case "apply_status":
+        return { kind: "status", ...statusFields(a, ctx), reason: a.reason ?? null };
+      case "clear_status":
+        return { kind: "clear_status", name: a.name };
+      case "roll_on":
+        return { kind: "table", table: a.table, value: evalOrNull(a.value, ctx) ?? 0, area: evalOrNull(a.area, ctx), row: a.row ?? null };
+      case "require_test":
+        return { kind: "test", ...testFields(a, ctx) };
+      default:
+        throw new DslError(`'${a.action}' is not an effect`, 0, 0);
+    }
+  }
+  var KERNEL_VERBS = /* @__PURE__ */ new Set(["apply_status", "clear_status", "roll_on", "require_test"]);
   function applyAction(action, ctx, meta = {}) {
-    var _a;
+    var _a, _b, _c;
     ctx.rollLabel = meta.ruleName ?? action.name ?? action.action;
+    if (ctx.kernel && KERNEL_VERBS.has(action.action)) {
+      ctx.raised.push(effectRecord(action, ctx));
+      return;
+    }
     switch (action.action) {
       case "add_modifier":
       case "set_modifier":
@@ -2034,6 +3649,26 @@
         flag.apply(ctx);
         break;
       }
+      // --- a ship in play: one effect record each, applied by the kernel
+      case "lose":
+      case "restore":
+      case "component":
+      case "set_counter":
+        (ctx.raised ?? (ctx.raised = [])).push(effectRecord(action, ctx));
+        break;
+      // --- intercepts (ship_change.BEFORE only, checked at load): what happens to the change in hand
+      case "cancel_change":
+        ctx.change.cancelled = true;
+        break;
+      case "reduce_change":
+        ((_a = ctx.change).reductions ?? (_a.reductions = [])).push({ by: evalNode(action.value, ctx), min: evalOrNull(action.min, ctx) });
+        break;
+      case "set_change":
+        ctx.change.set = evalNode(action.value, ctx);
+        break;
+      case "replace_change":
+        ctx.change.replacement = effectRecord(action.effect, ctx);
+        break;
       case "multiply_hits":
         ctx.additionalHits = (ctx.additionalHits || 0) * evalNode(action.value, ctx);
         break;
@@ -2073,27 +3708,11 @@
         }
         break;
       }
-      case "require_test":
-        ctx.targetEffects.tests.push({
-          source: meta.ruleName ?? meta.penKey,
-          characteristic: action.characteristic,
-          modifier: evalNode(action.value, ctx),
-          onFail: action.onFail,
-          onFailRollTable: action.onFailRollTable ?? null,
-          // evaluate the on-fail condition's structured vars now (e.g. Flame
-          // → On Fire with a duration), so the engine just attaches them.
-          onFailApply: action.onFailApply ? {
-            name: action.onFailApply.name,
-            value: action.onFailApply.value != null ? evalNode(action.onFailApply.value, ctx) : null,
-            duration: action.onFailApply.duration != null ? evalNode(action.onFailApply.duration, ctx) : null,
-            location: action.onFailApply.location != null ? evalNode(action.onFailApply.location, ctx) : null
-          } : null,
-          // LAZY: dice roll only if the test actually fails (Toxified's 1d10)
-          onFailDamage: action.onFailDamage ? () => evalNode(action.onFailDamage, ctx) : null,
-          // a PASSED test negates the hit entirely (Spray, p.149)
-          avoidsHit: !!action.avoidsHit
-        });
+      case "require_test": {
+        const { value, ...fields } = testFields(action, ctx);
+        ctx.targetEffects.tests.push({ source: meta.ruleName ?? meta.penKey, ...fields, modifier: value });
         break;
+      }
       case "declare_damage":
         (ctx.declaredDamage ?? (ctx.declaredDamage = [])).push({
           source: meta.ruleName ?? meta.penKey,
@@ -2122,14 +3741,61 @@
         });
         break;
       case "declare_modifier":
+        {
+          const m = {
+            target: action.target,
+            delta: evalNode(action.value, ctx),
+            core: action.core ?? null,
+            set: action.set ? evalNode(action.set, ctx) : null,
+            text: action.text ?? null
+          };
+          for (const [k, v] of Object.entries(action.meta ?? {})) m[k] = v && typeof v === "object" ? evalNode(v, ctx) : v;
+          (ctx.declaredModifiers ?? (ctx.declaredModifiers = [])).push(m);
+        }
+        break;
+      case "modify":
         (ctx.declaredModifiers ?? (ctx.declaredModifiers = [])).push({
-          target: action.target,
+          ...action.template,
           delta: evalNode(action.value, ctx),
-          core: action.core ?? null,
-          set: action.set ? evalNode(action.set, ctx) : null,
-          text: action.text ?? null
+          ...action.set ? { set: evalNode(action.set, ctx) } : {},
+          ...action.min ? { min: evalNode(action.min, ctx) } : {}
         });
         break;
+      case "note":
+        (ctx.declaredModifiers ?? (ctx.declaredModifiers = [])).push({ target: action.label ?? "Note", delta: 0, core: null, set: null, text: action.text, group: action.group ?? "Notes", shown: true, note: true });
+        break;
+      // ship_build.HULL declarations (2026-12-22): ship facts, read by every later phase and by the consumer
+      case "declare_builtin":
+      case "declare_counts_as":
+      case "declare_component_modifier":
+      case "declare_action":
+      case "declare_action_modifier": {
+        const facts = ctx.shipFactsOut ?? (ctx.shipFactsOut = emptyShipFacts());
+        const src = { source: ctx.part?.name ?? null, rule: meta.ruleName ?? null };
+        const num2 = (n) => n ? evalNode(n, ctx) : null;
+        if (action.action === "declare_builtin") {
+          facts.builtIns.push({
+            ref: action.ref,
+            count: num2(action.count) ?? 1,
+            at: action.at ? String(action.at).split(",").map((x) => x.trim().toLowerCase()).filter(Boolean) : [],
+            power: num2(action.power),
+            space: num2(action.space) ?? 0,
+            locked: !!action.locked,
+            name: action.name,
+            text: action.text,
+            ...src
+          });
+        } else if (action.action === "declare_counts_as") {
+          facts.grants.push({ cls: String(action.cls).toLowerCase(), forType: action.forType, text: action.text, ...src });
+        } else if (action.action === "declare_component_modifier") {
+          facts.componentModifiers.push({ by: action.by, sel: action.sel, field: action.field, value: evalNode(action.value, ctx), text: action.text, ...src });
+        } else if (action.action === "declare_action") {
+          facts.actions.push({ name: action.name, text: action.text, ...src });
+        } else {
+          facts.actionModifiers.push({ action: action.name, field: action.field, value: evalNode(action.value, ctx), text: action.text, ...src });
+        }
+        break;
+      }
       case "declare_scatter_hit":
         ctx.hitScatterDistance = Math.max(0, evalNode(action.value, ctx));
         break;
@@ -2138,11 +3804,12 @@
           source: meta.ruleName ?? meta.penKey,
           table: action.table,
           modifier: action.value != null ? evalNode(action.value, ctx) : 0,
-          area: action.area != null ? evalNode(action.area, ctx) : null
+          area: action.area != null ? evalNode(action.area, ctx) : null,
+          row: action.row ?? null
         });
         break;
       case "corrode":
-        ((_a = ctx.targetEffects).armour ?? (_a.armour = [])).push({ source: meta.ruleName ?? meta.penKey, amount: evalNode(action.value, ctx) });
+        ((_b = ctx.targetEffects).armour ?? (_b.armour = [])).push({ source: meta.ruleName ?? meta.penKey, amount: evalNode(action.value, ctx) });
         break;
       case "apply_status":
         ctx.targetEffects.statuses.push({
@@ -2153,6 +3820,9 @@
           location: action.location != null ? evalNode(action.location, ctx) : null,
           reason: action.reason ?? null
         });
+        break;
+      case "clear_status":
+        ((_c = ctx.targetEffects).cleared ?? (_c.cleared = [])).push({ status: action.name });
         break;
       default:
         throw new DslError(`Unknown action '${action.action}'`, 0, 0);
@@ -2186,7 +3856,11 @@
 
   // api/lib/dsl/compiler.mjs
   var KNOWN_CHECKPOINTS = new Set(Object.values(CHECKPOINTS));
+  var NO_REGISTERS = new Registers();
+  var TYPED = /* @__PURE__ */ new Set(["modify", "note"]);
+  var INTERCEPTS = { cancel_change: "cancel change", reduce_change: "reduce change", set_change: "set change", replace_change: "replace change" };
   var slug = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  var ARG_LISTS = Object.fromEntries(FUNCTION_DEFS.filter((d2) => d2.params.some((p) => p.oneOf)).map((d2) => [d2.name, d2.params.map((p) => p.oneOf ? { names: p.oneOf, single: !!p.single } : null)]));
   var SIGNATURES = Object.fromEntries(FUNCTION_DEFS.map((d2) => [d2.name, d2.signature]));
   var arityPhrase = ({ min, max }) => {
     const plural = (n) => `${n} argument${n === 1 ? "" : "s"}`;
@@ -2206,60 +3880,108 @@
   };
   var collectFromAction = (a, acc) => {
     for (const [k, v] of Object.entries(a)) {
-      if (k === "type" || k === "action") continue;
+      if (k === "type" || k === "action" || k === "selector") continue;
       collectFromValue(v, acc);
     }
   };
-  function compileRule(rule, pkg = null) {
-    const checkpoint = rule.on?.startsWith("attack.") ? rule.on.slice("attack.".length) : rule.on;
-    if (!KNOWN_CHECKPOINTS.has(checkpoint)) {
-      throw new DslError(`Unknown checkpoint '${rule.on}' in rule "${rule.name}"`, rule.line, rule.col);
-    }
+  var withNested = (actions) => actions.flatMap((a) => [a, ...withNested(a.onPass ?? []), ...withNested(a.effect ? [a.effect] : [])]);
+  var refuseIntercept = (a, label, where) => {
+    throw new DslError(`'${INTERCEPTS[a.action]}' may be used only in a rule at ship_change.BEFORE, not in ${label}`, where.line, where.col);
+  };
+  function checkBranches(branches, where) {
     const names = { facts: /* @__PURE__ */ new Set(), calls: /* @__PURE__ */ new Set(), scopedFacts: /* @__PURE__ */ new Set(), scopedCalls: /* @__PURE__ */ new Set(), callNodes: [] };
-    for (const br of rule.branches) {
+    for (const br of branches) {
       if (br.when) collectNames(br.when, names);
-      for (const a of br.actions) collectFromAction(a, names);
+      for (const a of withNested(br.actions)) collectFromAction(a, names);
     }
     for (const f of names.facts) {
-      if (!(f in FACTS)) throw new DslError(`Unknown fact '${f}' in rule "${rule.name}"`, rule.line, rule.col);
+      if (!(f in FACTS)) throw new DslError(`Unknown fact '${f}' in ${where.label}`, where.line, where.col);
     }
     for (const c of names.calls) {
-      if (!(c in FUNCTIONS)) throw new DslError(`Unknown function '${c}()' in rule "${rule.name}"`, rule.line, rule.col);
+      if (!(c in FUNCTIONS)) throw new DslError(`Unknown function '${c}()' in ${where.label}`, where.line, where.col);
     }
     for (const sf of names.scopedFacts) {
       const [scope, f] = sf.split(".");
-      if (!SCOPE_NAMES.includes(scope)) throw new DslError(`Unknown scope '${scope}' in rule "${rule.name}" (scopes: ${SCOPE_NAMES.join(", ")})`, rule.line, rule.col);
-      if (!(f in SCOPED_FACTS[scope])) throw new DslError(`Fact '${f}' is not available in scope '${scope}' in rule "${rule.name}"`, rule.line, rule.col);
+      if (!SCOPE_NAMES.includes(scope)) throw new DslError(`Unknown scope '${scope}' in ${where.label} (scopes: ${SCOPE_NAMES.join(", ")})`, where.line, where.col);
+      if (!(f in SCOPED_FACTS[scope])) throw new DslError(`Fact '${f}' is not available in scope '${scope}' in ${where.label}`, where.line, where.col);
     }
     for (const sc of names.scopedCalls) {
       const [scope, c] = sc.split(".");
-      if (!SCOPE_NAMES.includes(scope)) throw new DslError(`Unknown scope '${scope}' in rule "${rule.name}" (scopes: ${SCOPE_NAMES.join(", ")})`, rule.line, rule.col);
-      if (!(c in SCOPED_FUNCTIONS[scope])) throw new DslError(`Function '${c}()' is not available in scope '${scope}' in rule "${rule.name}"`, rule.line, rule.col);
+      if (!SCOPE_NAMES.includes(scope)) throw new DslError(`Unknown scope '${scope}' in ${where.label} (scopes: ${SCOPE_NAMES.join(", ")})`, where.line, where.col);
+      if (!(c in SCOPED_FUNCTIONS[scope])) throw new DslError(`Function '${c}()' is not available in scope '${scope}' in ${where.label}`, where.line, where.col);
     }
     for (const node of names.callNodes) {
       const arity = FUNCTION_ARITY[node.name];
       if (!arity) continue;
+      (ARG_LISTS[node.name] ?? []).forEach((list, i) => {
+        const arg = node.args[i];
+        if (!list || arg?.type !== "String") return;
+        for (const v of list.single ? [arg.value] : arg.value.split(",").map((x) => x.trim()).filter(Boolean)) {
+          if (!list.names.includes(v)) throw new DslError(`${node.name}(): unknown name "${v}" in ${where.label} (one of: ${list.names.join(", ")})`, where.line, where.col);
+        }
+      });
       const got = node.args.length;
       if (got < arity.min || got > arity.max) {
         throw new DslError(
-          `Function '${node.name}()' expects ${arityPhrase(arity)}, got ${got} in rule "${rule.name}" (signature: ${SIGNATURES[node.name]})`,
-          rule.line,
-          rule.col
+          `Function '${node.name}()' expects ${arityPhrase(arity)}, got ${got} in ${where.label} (signature: ${SIGNATURES[node.name]})`,
+          where.line,
+          where.col
         );
       }
     }
-    for (const br of rule.branches) {
-      for (const a of br.actions) {
+    for (const br of branches) {
+      for (const a of withNested(br.actions)) {
         if (a.action === "set_slot") {
           const slot = SLOT_DEFS[a.slot];
-          if (!slot) throw new DslError(`Unknown slot '${a.slot}' in rule "${rule.name}" (slots: ${Object.keys(SLOT_DEFS).join(", ")})`, rule.line, rule.col);
+          if (!slot) throw new DslError(`Unknown slot '${a.slot}' in ${where.label} (slots: ${Object.keys(SLOT_DEFS).join(", ")})`, where.line, where.col);
           const op = a.op ?? "=";
-          if (!slot.modes.includes(op)) throw new DslError(`Slot '${a.slot}' does not support '${op}' in rule "${rule.name}" (modes: ${slot.modes.join(", ")})`, rule.line, rule.col);
+          if (!slot.modes.includes(op)) throw new DslError(`Slot '${a.slot}' does not support '${op}' in ${where.label} (modes: ${slot.modes.join(", ")})`, where.line, where.col);
         } else if (a.action === "set_flag" && !FLAG_DEFS[a.flag]) {
-          throw new DslError(`Unknown flag '${a.flag}' in rule "${rule.name}" (flags: ${Object.keys(FLAG_DEFS).join(", ")})`, rule.line, rule.col);
+          throw new DslError(`Unknown flag '${a.flag}' in ${where.label} (flags: ${Object.keys(FLAG_DEFS).join(", ")})`, where.line, where.col);
         }
       }
     }
+  }
+  function checkLooseBranches(branches, where) {
+    for (const br of branches) {
+      const typed = withNested(br.actions).find((a) => TYPED.has(a.action));
+      if (typed) throw new DslError(`'${typed.action}' belongs in a rule at ship_build.MODIFIERS, not in ${where.label}`, where.line, where.col);
+      const intercept2 = withNested(br.actions).find((a) => INTERCEPTS[a.action]);
+      if (intercept2) refuseIntercept(intercept2, where.label, where);
+    }
+    checkBranches(branches, where);
+  }
+  var rollsDice = (x) => !!x && typeof x === "object" && (x.type === "Dice" || x.type === "Call" && x.name === "chance" || Object.values(x).some(rollsDice));
+  function compileRule(rule, pkg = null, registers = NO_REGISTERS) {
+    const checkpoint = rule.on?.startsWith("attack.") ? rule.on.slice("attack.".length) : rule.on;
+    if (!KNOWN_CHECKPOINTS.has(checkpoint)) {
+      throw new DslError(`Unknown checkpoint '${rule.on}' in rule "${rule.name}"`, rule.line, rule.col);
+    }
+    if (checkpoint.startsWith("ship_build.") && rollsDice(rule.branches)) {
+      throw new DslError(`A rule at ${rule.on} cannot roll dice (rule "${rule.name}"): only \`modify \u2026\` may carry a die, as its value`, rule.line, rule.col);
+    }
+    for (const br of rule.branches) {
+      const typed = br.actions.filter((a) => TYPED.has(a.action));
+      const inner = br.actions.flatMap((a) => withNested([a]).slice(1));
+      const nested = inner.find((a) => TYPED.has(a.action));
+      if (nested) throw new DslError(`'${nested.action}' belongs in a rule at ship_build.MODIFIERS, not in an on_pass list in rule "${rule.name}"`, rule.line, rule.col);
+      const late = inner.find((a) => INTERCEPTS[a.action]);
+      if (late) refuseIntercept(late, `an on_pass list in rule "${rule.name}"`, rule);
+      const intercept2 = br.actions.find((a) => INTERCEPTS[a.action]);
+      if (intercept2 && checkpoint !== CHECKPOINTS.SHIP_CHANGE_BEFORE) refuseIntercept(intercept2, `rule "${rule.name}" (at ${rule.on})`, rule);
+      if (!typed.length || br._typed) continue;
+      if (checkpoint !== CHECKPOINTS.SHIP_MODIFIERS) throw new DslError(`'${typed[0].action}' belongs at ship_build.MODIFIERS, not '${rule.on}', in rule "${rule.name}"`, rule.line, rule.col);
+      if (typed.length !== br.actions.length) throw new DslError(`A branch that uses 'modify' or 'note' may hold nothing else in rule "${rule.name}" (put other actions in their own 'then')`, rule.line, rule.col);
+      const { when, condition } = liftConditions(br.when, registers, rule);
+      br.when = when;
+      for (const a of typed) {
+        a.condition = condition;
+        checkTypedAction(a, registers, rule);
+        if (a.action === "modify") a.template = typedItem(a, { delta: 0, registers });
+      }
+      br._typed = true;
+    }
+    checkBranches(rule.branches, { label: `rule "${rule.name}"`, line: rule.line, col: rule.col });
     const ruleId = slug(rule.name);
     const meta = { penKey: ruleId.replace(/-/g, " "), ruleName: rule.name };
     const multi = rule.branches.length > 1;
@@ -2283,15 +4005,67 @@
       package: pkg?.name ?? null,
       system: pkg?.system ?? null,
       sourceBook: rule.meta?.source ?? pkg?.source ?? null,
+      // Declared phases (meta { phase "…" }): null = untagged.
+      phases: rule.meta?.phases ? [...rule.meta.phases] : null,
+      // meta { always }: bound to a component, it runs in play even while that component does not work.
+      always: !!rule.meta?.always,
+      // A `keyword` block's rules: its name and the parameters its carrier supplies (part.params[ref]).
+      keyword: rule.keyword ?? null,
+      params: rule.params?.length ? rule.params.map((p) => ({ ...p })) : null,
       when: br.when ? (ctx) => Boolean(evalNode(br.when, ctx)) : void 0,
       apply: (ctx) => {
         for (const a of br.actions) applyAction(a, ctx, meta);
       }
     }));
   }
-  function compile(src) {
+  function effectsForPhase(effects, phase, { untagged = false } = {}) {
+    return effects.filter((e) => e.phases ? e.phases.includes(phase) : untagged);
+  }
+  function compile(src, { registers = null } = {}) {
     const program = typeof src === "string" ? parse(src) : src;
-    return program.rules.flatMap((r) => compileRule(r, program.package ?? null));
+    const regs = (registers ?? new Registers()).add(program);
+    for (const { effects, where } of exampleEffects(program)) checkLooseBranches([{ actions: effects }], where);
+    return program.rules.flatMap((r) => compileRule(r, program.package ?? null, regs));
+  }
+  var exampleEffects = (program) => (program.keywords ?? []).flatMap((k) => k.examples.flatMap((ex) => (ex.given.play ?? []).filter((x) => x.action).map(({ action }) => ({ effects: [action], where: { label: `example "${ex.label}" of keyword "${k.name}"`, line: ex.line, col: ex.col } }))));
+  function compileRegisters(sources) {
+    const programs = sources.map((s) => typeof s === "string" ? parse(s) : s);
+    const registers = new Registers();
+    for (const p of programs) registers.add(p);
+    return { programs, registers };
+  }
+  var REGISTERED_CALLS = { counter: "counter", status: "status" };
+  var REGISTERED_VERBS = { set_counter: "counter", apply_status: "status", clear_status: "status" };
+  function checkPlayNames(program, registers) {
+    const at = (label, { line, col }) => ({ line, col, toString: () => label });
+    const check2 = (kind, name, where) => {
+      if (kind === "counter" || registers.kinds.get(kind).size) checkRegistered(registers, kind, name, where);
+    };
+    const visit = (branches, where) => {
+      for (const br of branches) {
+        const names = { facts: /* @__PURE__ */ new Set(), calls: /* @__PURE__ */ new Set(), scopedFacts: /* @__PURE__ */ new Set(), scopedCalls: /* @__PURE__ */ new Set(), callNodes: [] };
+        if (br.when) collectNames(br.when, names);
+        for (const status of br.statuses ?? []) check2("status", status, where);
+        for (const a of br.actions ?? []) collectFromAction(a, names);
+        for (const a of withNested(br.actions ?? [])) {
+          if (Object.hasOwn(REGISTERED_VERBS, a.action)) check2(REGISTERED_VERBS[a.action], a.name, where);
+          if (a.onFailApply) check2("status", a.onFailApply.name, where);
+          for (const c of conditionAtoms(a.condition)) {
+            if (c.counter) check2("counter", c.counter, where);
+            if (c.status) check2("status", c.status, where);
+          }
+        }
+        for (const { name, scope, args } of names.callNodes) {
+          if (!scope && Object.hasOwn(REGISTERED_CALLS, name) && args[0]?.type === "String") check2(REGISTERED_CALLS[name], args[0].value, where);
+        }
+      }
+    };
+    for (const r of program.rules) visit(r.branches, at(`rule "${r.name}"`, r));
+    for (const t of program.tables ?? []) visit(t.rows, at(`table "${t.name}"`, t));
+    for (const a of program.actions ?? []) {
+      visit([{ when: a.test?.modifier }, ...Object.values(a.outcomes ?? {}).map((actions) => ({ actions: actions ?? [] }))], at(`action "${a.name}"`, a));
+    }
+    for (const { effects, where } of exampleEffects(program)) visit([{ actions: effects }], at(where.label, where));
   }
   function programInfo(src) {
     const program = typeof src === "string" ? parse(src) : src;
@@ -2301,10 +4075,11 @@
     };
   }
   function compileTable(table) {
-    const rows = [...table.rows].sort((a, b) => a.lo - b.lo);
+    const rows = table.rows.map((r) => ({ ...r, actions: r.actions ?? [] })).sort((a, b) => a.lo - b.lo);
     for (const r of rows) {
       if (r.hi < r.lo) throw new DslError(`Table "${table.name}" has a reversed range ${r.lo}-${r.hi}`, table.line, table.col);
     }
+    checkLooseBranches(rows, { label: `table "${table.name}"`, line: table.line, col: table.col });
     return { name: table.name, die: table.die, rows };
   }
   function compileTables(src) {
@@ -2326,9 +4101,38 @@
     }
     return [...merged.values()];
   }
-  function compileActions(src) {
+  function compileActions(src, { system = null, fallback = "dh2" } = {}) {
     const program = typeof src === "string" ? parse(src) : src;
-    return (program.actions ?? []).map((a) => ({ name: a.name, type: a.actionType, subtypes: a.subtypes ?? [] }));
+    const line = system ?? program.package?.system ?? fallback;
+    const policy = policyFor(line);
+    const types = policy.actionTypes;
+    return (program.actions ?? []).map((a) => {
+      if (!types.includes(a.actionType)) {
+        const at = a.typeAt ?? a;
+        throw new DslError(`Expected an action type (${types.join(" | ")}) for system "${policy.system}"`, at.line, at.col);
+      }
+      const test = a.test ?? null;
+      const outcomes = {
+        success: a.outcomes?.success ?? [],
+        perDegree: a.outcomes?.perDegree ?? [],
+        failure: a.outcomes?.failure ?? []
+      };
+      checkLooseBranches(
+        [{ when: test?.modifier, actions: [] }, ...Object.values(outcomes).map((actions) => ({ actions }))],
+        { label: `action "${a.name}"`, line: a.line, col: a.col }
+      );
+      return {
+        name: a.name,
+        type: a.actionType,
+        subtypes: a.subtypes ?? [],
+        system: line,
+        granted: a.granted ?? false,
+        page: a.meta?.page ?? null,
+        inputs: a.inputs ?? [],
+        test,
+        outcomes
+      };
+    });
   }
   function referencedNames(src) {
     const program = typeof src === "string" ? parse(src) : src;
@@ -3538,6 +5342,7 @@ talent "Strong Minded" tier 2 {
   function buildRegistry(customRules, disabledIds = []) {
     const disabled = new Set(disabledIds);
     const custom = customRules && String(customRules).trim() ? compile(customRules) : [];
+    if (customRules) compileActions(customRules);
     const replaced = new Set(custom.flatMap((e) => e.replaces ?? []));
     const keep = (effects) => effects.filter((e) => !disabled.has(e.ruleId) && !disabled.has(e.id) && !replaced.has(e.qualifiedId) && !replaced.has(e.ruleId));
     const registry = new Registry().addAll(combatActionEffects).addAll(qualityConflictEffects).addAll(keep(weaponQualityEffects)).addAll(keep(talentEffects)).addAll(keep(traitEffects)).addAll(keep(conditionEffects)).addAll(keep(circumstanceEffects)).addAll(keep(configurationEffects)).addAll(keep(mechanicEffects)).addAll(keep(actionRuleEffects)).addAll(keep(psychicEffects)).addTables(rollTables);
@@ -3571,15 +5376,17 @@ talent "Strong Minded" tier 2 {
   }
 
   // api/lib/engine.mjs
-  function rollTest({ target = 0, modifiers = {}, label = "test", unnatural = 0 }, rng = Math.random, forcedRoll = null) {
+  function rollTest({ target = 0, modifiers = {}, label = "test", unnatural = 0, system = "dh2" }, rng = Math.random, forcedRoll = null) {
+    const policy = policyFor(system);
+    const cap = policy.modifierCap;
     let modifierTotal2 = Object.values(modifiers).reduce((a, b) => a + (Number(b) || 0), 0);
-    if (modifierTotal2 > 60) modifierTotal2 = 60;
-    if (modifierTotal2 < -60) modifierTotal2 = -60;
+    if (modifierTotal2 > cap) modifierTotal2 = cap;
+    if (modifierTotal2 < -cap) modifierTotal2 = -cap;
     const modifiedTarget = Number(target) + modifierTotal2;
     const roll = forcedRoll ?? d(100, rng, label);
     const success = roll === 1 || roll <= modifiedTarget && roll !== 100;
     const unnaturalValue = Number(unnatural) || 0;
-    const bonusDos = success && unnaturalValue > 0 ? Math.ceil(unnaturalValue / 2) : 0;
+    const bonusDos = success && unnaturalValue > 0 && policy.unnaturalDos ? Math.ceil(unnaturalValue / 2) : 0;
     return {
       roll,
       target: Number(target),
@@ -3587,8 +5394,9 @@ talent "Strong Minded" tier 2 {
       modifierTotal: modifierTotal2,
       modifiedTarget,
       success,
-      dos: success ? 1 + getDegree(modifiedTarget, roll) + bonusDos : 0,
-      dof: success ? 0 : 1 + getDegree(roll, modifiedTarget),
+      dos: success ? policy.degrees(modifiedTarget, roll, true) + bonusDos : 0,
+      dof: success ? 0 : policy.degrees(modifiedTarget, roll, false),
+      system: policy.system,
       unnatural: unnaturalValue,
       bonusDos,
       autoFailure: roll === 100,
@@ -3626,6 +5434,7 @@ talent "Strong Minded" tier 2 {
       target: input.target ?? 0,
       modifiers: ctx.modifiers,
       label: input.label ?? (input.testName ? `${input.testName} test` : "test"),
+      system: input.system,
       unnatural: input.unnatural ?? 0
     }, rng);
     ctx.test = test;
@@ -3696,7 +5505,7 @@ talent "Strong Minded" tier 2 {
       damageType: "Energy"
     });
     runCheckpoint(registry, CHECKPOINTS.POWER_MODIFIERS, ctx);
-    const test = rollTest({ target, modifiers: ctx.modifiers, label: "Focus Power", unnatural: input.unnatural ?? 0 }, rng);
+    const test = rollTest({ target, modifiers: ctx.modifiers, label: "Focus Power", unnatural: input.unnatural ?? 0, system: input.system }, rng);
     test.doubles = isDoubles(test.roll);
     ctx.test = test;
     ctx.success = test.success;
@@ -3717,7 +5526,8 @@ talent "Strong Minded" tier 2 {
         conditions: o.conditions,
         circumstances: o.circumstances,
         psyRating: oPr,
-        label: "resist (Willpower)"
+        label: "resist (Willpower)",
+        system: input.system
       }, rng, registry);
       const won = test.success && test.dos > resist.dos;
       opposed = { name: o.name ?? "target", test: resist, won, margin: test.success ? test.dos - resist.dos : null };
@@ -4007,7 +5817,7 @@ talent "Strong Minded" tier 2 {
         autoHit: true
       };
     } else {
-      test = rollTest({ target: baseTarget, modifiers: ctx.modifiers, label: "to-hit", unnatural: unnaturalToHit }, rng);
+      test = rollTest({ target: baseTarget, modifiers: ctx.modifiers, label: "to-hit", unnatural: unnaturalToHit, system: input.system }, rng);
     }
     test.characteristic = isMelee ? "WS" : "BS";
     ctx.test = test;
@@ -4128,7 +5938,7 @@ talent "Strong Minded" tier 2 {
       // ws_bonus/bs_bonus (Mighty Shot, Crushing Blow)
     }, rng, registry);
   }
-  function applyOnHit(hit, attacker, target, dmg, registry, rng, autoRoll, reduced = /* @__PURE__ */ new Map(), effArmour = null) {
+  function applyOnHit(hit, attacker, target, dmg, registry, rng, autoRoll, reduced = /* @__PURE__ */ new Map(), effArmour = null, system = "dh2") {
     const ctx = new RollContext({
       qualities: canonList(attacker.weapon?.qualities),
       target,
@@ -4157,13 +5967,13 @@ talent "Strong Minded" tier 2 {
         tableRolls.push({ table: tr.table, error: "unknown roll_table", source: tr.source });
         continue;
       }
-      const res = resolveTable(tbl, rng, tr.modifier);
+      const res = resolveTable(tbl, rng, tr.modifier, { row: tr.row });
       res.source = tr.source;
       if (tr.area != null) res.area = tr.area;
       tableRolls.push(res);
-      for (const st of res.statuses) te.statuses.push({ source: res.table, status: st, value: null, reason: `rolled ${res.roll} on ${res.table}` });
+      for (const st of res.statuses) te.statuses.push({ source: res.table, status: st, value: null, reason: res.fixed ? `"${res.text}" on ${res.table}` : `rolled ${res.roll} on ${res.table}` });
     }
-    if (target) resolveTargetTests(te.tests, target, rng, autoRoll, registry);
+    if (target) resolveTargetTests(te.tests, target, rng, autoRoll, registry, system);
     for (const t of te.tests) {
       for (const st of t.resolved?.tableRoll?.statuses ?? [])
         te.statuses.push({ source: t.resolved.tableRoll.table, status: st, value: null, reason: `failed ${t.characteristic} test \u2192 rolled ${t.resolved.tableRoll.roll}` });
@@ -4235,7 +6045,7 @@ talent "Strong Minded" tier 2 {
           felling: hitMeta.fellingReduction || 0
         });
       }
-      applyOnHit(hit, input, target, dmg, registry, rng, autoResolveTests, reduced, effArmour);
+      applyOnHit(hit, input, target, dmg, registry, rng, autoResolveTests, reduced, effArmour, input.system);
       if (dmg.sprayJam && !result.effects.some((e) => e.name === "Jam")) {
         result.effects.push({ name: "Jam", effect: "Spray: a natural 9 was rolled on a damage die \u2014 the weapon jams after this attack (p.149)" });
       }
@@ -4245,16 +6055,7 @@ talent "Strong Minded" tier 2 {
     return result;
   }
   var CHARACTERISTIC_KEY = { toughness: "toughness", agility: "agility", strength: "strength", willpower: "willpower" };
-  function resolveTable(table, rng, modifier = 0) {
-    let natural = 0;
-    for (let k = 0; k < table.die.count; k++) natural += d(table.die.sides, rng, table.name);
-    const roll = natural + modifier;
-    const max = table.die.count * table.die.sides;
-    const lookup = Math.min(max, Math.max(table.die.count, roll));
-    const row = table.rows.find((r) => lookup >= r.lo && lookup <= r.hi);
-    return { table: table.name, roll, modifier, text: row?.text ?? "(no matching row)", statuses: row?.statuses ?? [] };
-  }
-  function resolveTargetTests(tests, target, rng, autoRoll = true, registry = null) {
+  function resolveTargetTests(tests, target, rng, autoRoll = true, registry = null, system = "dh2") {
     for (const t of tests) {
       const key = CHARACTERISTIC_KEY[String(t.characteristic).toLowerCase()];
       const charVal = key ? target?.[key] : void 0;
@@ -4265,11 +6066,12 @@ talent "Strong Minded" tier 2 {
       t.characteristicValue = charVal;
       t.threshold = charVal + t.modifier;
       if (autoRoll) {
-        const tt = rollTest({ target: charVal, modifiers: { test: t.modifier }, label: `${t.characteristic} test` }, rng);
+        const tt = rollTest({ target: charVal, modifiers: { test: t.modifier }, label: `${t.characteristic} test`, system }, rng);
         t.resolved = {
           roll: tt.roll,
           modifiedTarget: tt.modifiedTarget,
           success: tt.success,
+          dos: tt.dos,
           dof: tt.dof,
           outcome: tt.success ? "resisted" : t.onFail
         };
@@ -4323,7 +6125,7 @@ talent "Strong Minded" tier 2 {
         log: ctx.log
       };
     }
-    const test = rollTest({ target: characteristics.ws ?? 0, modifiers: ctx.modifiers, label: "parry (WS)", unnatural: Number(input.unnatural?.ws) || 0 }, rng);
+    const test = rollTest({ target: characteristics.ws ?? 0, modifiers: ctx.modifiers, label: "parry (WS)", unnatural: Number(input.unnatural?.ws) || 0, system: input.system }, rng);
     test.characteristic = "WS";
     ctx.test = test;
     ctx.success = test.success;
@@ -4336,7 +6138,7 @@ talent "Strong Minded" tier 2 {
         tableRolls.push({ table: tr.table, error: "unknown roll_table", source: tr.source });
         continue;
       }
-      const res = resolveTable(tbl, rng, tr.modifier);
+      const res = resolveTable(tbl, rng, tr.modifier, { row: tr.row });
       res.source = tr.source;
       tableRolls.push(res);
     }
@@ -4372,7 +6174,7 @@ talent "Strong Minded" tier 2 {
     });
     if (defender.evasion?.modifier) ctx.modifiers.modifier = Number(defender.evasion.modifier) || 0;
     runCheckpoint(registry, CHECKPOINTS.EVASION, ctx);
-    const test = rollTest({ target: c.agility ?? c.ag ?? 0, modifiers: ctx.modifiers, label: "dodge (Ag)", unnatural: Number(defender.unnatural?.ag) || 0 }, rng);
+    const test = rollTest({ target: c.agility ?? c.ag ?? 0, modifiers: ctx.modifiers, label: "dodge (Ag)", unnatural: Number(defender.unnatural?.ag) || 0, system: defender.system }, rng);
     test.characteristic = "Ag";
     return { mode: "dodge", test, log: ctx.log };
   }
@@ -4416,7 +6218,7 @@ talent "Strong Minded" tier 2 {
     if (mode === "parry" && attackPreventsParry) {
       return { reaction: { mode: "parry", prevented: true, note: "Parry prevented \u2014 the attacking weapon is Flexible (cannot be Parried)" }, evaded: 0 };
     }
-    const reaction = mode === "parry" ? { mode: "parry", ...resolveParry({ characteristics: { ws: defender.characteristics?.ws ?? 0 }, weapon: defender.weapon ?? {}, against: attackerWeapon, customModifier: defender.evasion?.modifier, unnatural: defender.unnatural, talents: defender.talents, traits: defender.traits, statuses: defender.conditions ?? defender.statuses, circumstances: defender.circumstances }, rng, registry) } : resolveDodge(defender, rng, registry);
+    const reaction = mode === "parry" ? { mode: "parry", ...resolveParry({ characteristics: { ws: defender.characteristics?.ws ?? 0 }, weapon: defender.weapon ?? {}, against: attackerWeapon, customModifier: defender.evasion?.modifier, unnatural: defender.unnatural, talents: defender.talents, traits: defender.traits, statuses: defender.conditions ?? defender.statuses, circumstances: defender.circumstances, system: defender.system }, rng, registry) } : resolveDodge(defender, rng, registry);
     if (reaction.prevented) return { reaction, evaded: 0 };
     const evaded = reaction.test.success ? mode === "parry" ? 1 : 1 + Math.floor(reaction.test.dos / 2) : 0;
     return { reaction, evaded };
@@ -4448,14 +6250,22 @@ talent "Strong Minded" tier 2 {
       if (!hit.damage.error) {
         hit.soak = applySoak({ damage: hit.damage.total, penetration: hit.totalPenetration, armour: effArmour, toughnessBonus: target.toughnessBonus, unnaturalToughness: target.unnaturalToughness, felling: hit.fellingReduction || 0 });
       }
-      applyOnHit(hit, attacker, target, hit.damage, registry, rng, options.autoResolveTests, reduced, effArmour);
+      applyOnHit(hit, attacker, target, hit.damage, registry, rng, options.autoResolveTests, reduced, effArmour, options.system);
       return hit;
     });
     const totalWounds = hits.reduce((a, h) => a + (h.evaded || h.fieldAbsorbed || h.avoided ? 0 : (h.soak?.woundsInflicted ?? 0) + (h.corrosiveWounds ?? 0)), 0);
     return { hits, totalWounds, fieldDown };
   }
+  function withEngagementSystem({ attacker = {}, defender = {}, options = {}, system: top }) {
+    const system = top ?? options?.system ?? attacker?.system ?? defender?.system ?? "dh2";
+    return {
+      attacker: { ...attacker, system: attacker?.system ?? system },
+      defender: { ...defender, system: defender?.system ?? system },
+      options: { ...options, system }
+    };
+  }
   function resolveEngagement(input, rng = Math.random, registry = defaultRegistry) {
-    const { attacker = {}, defender = {}, options = {} } = input;
+    const { attacker, defender, options } = withEngagementSystem(input);
     const attack = engageAttackRoll(attacker, registry, rng, defender);
     const result = { attack, reaction: null, defender: { evaded: 0, fieldDown: false } };
     if (!attack.success || !attack.hits.length) return result;
@@ -11284,10 +13094,10 @@ talent "Strong Minded" tier 2 {
   // api/data/chargen/pack.mjs
   var CHARGEN_PACK = {
     "packVersion": 1,
-    "generatedAt": "2026-12-21T02:19:15.755Z",
+    "generatedAt": "2026-12-23T18:26:05.862Z",
     "corpus": {
       "system": "dark_heresy_2e",
-      "commit": "004194278c36cc24efb1c0543e0c73b54932c06c"
+      "commit": "9e52bde0c9a9cdb7b1204db31fcf409504d0173b"
     },
     "startingXp": 1e3,
     "aptitudes": [
@@ -12582,10 +14392,11 @@ talent "Strong Minded" tier 2 {
           "Ballistic Skill"
         ],
         "prerequisites": [
-          "Ag 30"
+          "Agility 30"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p124",
+        "_book_page": 123,
         "citation": {
           "book": "Core Rulebook",
           "page": 123,
@@ -12602,10 +14413,11 @@ talent "Strong Minded" tier 2 {
           "Fieldcraft"
         ],
         "prerequisites": [
-          "Per 30"
+          "Perception 30"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p124",
+        "_book_page": 123,
         "citation": {
           "book": "Core Rulebook",
           "page": 123,
@@ -12622,10 +14434,11 @@ talent "Strong Minded" tier 2 {
           "Fieldcraft"
         ],
         "prerequisites": [
-          "Ag 30"
+          "Agility 30"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p125",
+        "_book_page": 124,
         "citation": {
           "book": "Core Rulebook",
           "page": 124,
@@ -12642,10 +14455,11 @@ talent "Strong Minded" tier 2 {
           "Social"
         ],
         "prerequisites": [
-          "Fel 30"
+          "Fellowship 30"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p125",
+        "_book_page": 124,
         "citation": {
           "book": "Core Rulebook",
           "page": 124,
@@ -12662,10 +14476,11 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "WP 40"
+          "Willpower 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p126",
+        "_book_page": 125,
         "citation": {
           "book": "Core Rulebook",
           "page": 125,
@@ -12682,10 +14497,11 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "Ag 30"
+          "Agility 30"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p126",
+        "_book_page": 125,
         "citation": {
           "book": "Core Rulebook",
           "page": 125,
@@ -12703,7 +14519,8 @@ talent "Strong Minded" tier 2 {
         ],
         "prerequisites": [],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p127",
+        "_book_page": 126,
         "citation": {
           "book": "Core Rulebook",
           "page": 126,
@@ -12721,7 +14538,8 @@ talent "Strong Minded" tier 2 {
         ],
         "prerequisites": [],
         "specialist": true,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p127",
+        "_book_page": 126,
         "citation": {
           "book": "Core Rulebook",
           "page": 126,
@@ -12742,7 +14560,8 @@ talent "Strong Minded" tier 2 {
           "Mechanicus Implants"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p128",
+        "_book_page": 127,
         "citation": {
           "book": "Core Rulebook",
           "page": 127,
@@ -12760,7 +14579,8 @@ talent "Strong Minded" tier 2 {
         ],
         "prerequisites": [],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p128",
+        "_book_page": 127,
         "citation": {
           "book": "Core Rulebook",
           "page": 127,
@@ -12777,10 +14597,11 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "T 40"
+          "Toughness 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p129",
+        "_book_page": 128,
         "citation": {
           "book": "Core Rulebook",
           "page": 128,
@@ -12797,10 +14618,11 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "WP 40"
+          "Willpower 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p129",
+        "_book_page": 128,
         "citation": {
           "book": "Core Rulebook",
           "page": 128,
@@ -12817,10 +14639,11 @@ talent "Strong Minded" tier 2 {
           "Social"
         ],
         "prerequisites": [
-          "Int 35"
+          "Intelligence 35"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p130",
+        "_book_page": 129,
         "citation": {
           "book": "Core Rulebook",
           "page": 129,
@@ -12837,10 +14660,11 @@ talent "Strong Minded" tier 2 {
           "General"
         ],
         "prerequisites": [
-          "Ag 30"
+          "Agility 30"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p130",
+        "_book_page": 129,
         "citation": {
           "book": "Core Rulebook",
           "page": 129,
@@ -12857,10 +14681,11 @@ talent "Strong Minded" tier 2 {
           "Offence"
         ],
         "prerequisites": [
-          "Per 30"
+          "Perception 30"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p131",
+        "_book_page": 130,
         "citation": {
           "book": "Core Rulebook",
           "page": 130,
@@ -12877,10 +14702,11 @@ talent "Strong Minded" tier 2 {
           "Social"
         ],
         "prerequisites": [
-          "Fel 30"
+          "Fellowship 30"
         ],
         "specialist": true,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p131",
+        "_book_page": 130,
         "citation": {
           "book": "Core Rulebook",
           "page": 130,
@@ -12898,7 +14724,8 @@ talent "Strong Minded" tier 2 {
         ],
         "prerequisites": [],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p132",
+        "_book_page": 131,
         "citation": {
           "book": "Core Rulebook",
           "page": 131,
@@ -12916,7 +14743,8 @@ talent "Strong Minded" tier 2 {
         ],
         "prerequisites": [],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p132",
+        "_book_page": 131,
         "citation": {
           "book": "Core Rulebook",
           "page": 131,
@@ -12934,7 +14762,8 @@ talent "Strong Minded" tier 2 {
         ],
         "prerequisites": [],
         "specialist": true,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p132",
+        "_book_page": 131,
         "citation": {
           "book": "Core Rulebook",
           "page": 131,
@@ -12952,7 +14781,8 @@ talent "Strong Minded" tier 2 {
         ],
         "prerequisites": [],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p132",
+        "_book_page": 131,
         "citation": {
           "book": "Core Rulebook",
           "page": 131,
@@ -12970,7 +14800,8 @@ talent "Strong Minded" tier 2 {
         ],
         "prerequisites": [],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p133",
+        "_book_page": 132,
         "citation": {
           "book": "Core Rulebook",
           "page": 132,
@@ -12987,10 +14818,11 @@ talent "Strong Minded" tier 2 {
           "Tech"
         ],
         "prerequisites": [
-          "Int 30"
+          "Intelligence 30"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p133",
+        "_book_page": 132,
         "citation": {
           "book": "Core Rulebook",
           "page": 132,
@@ -13007,12 +14839,13 @@ talent "Strong Minded" tier 2 {
           "Psyker"
         ],
         "prerequisites": [
-          "Psy Rating",
-          "Psyniscience",
-          "Per 30"
+          "Perception 30",
+          "Psy rating",
+          "Psyniscience"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p134",
+        "_book_page": 133,
         "citation": {
           "book": "Core Rulebook",
           "page": 133,
@@ -13029,11 +14862,12 @@ talent "Strong Minded" tier 2 {
           "Tech"
         ],
         "prerequisites": [
-          "Tech Use +10",
-          "Int 40"
+          "Intelligence 40",
+          "Tech Use +10"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p134",
+        "_book_page": 133,
         "citation": {
           "book": "Core Rulebook",
           "page": 133,
@@ -13051,7 +14885,8 @@ talent "Strong Minded" tier 2 {
         ],
         "prerequisites": [],
         "specialist": true,
-        "_source": "src_dh2_core_p120",
+        "_source": "src_dh2_core_p134",
+        "_book_page": 133,
         "citation": {
           "book": "Core Rulebook",
           "page": 133,
@@ -13068,12 +14903,13 @@ talent "Strong Minded" tier 2 {
           "Tech"
         ],
         "prerequisites": [
-          "Int 35",
+          "Intelligence 35",
           "Tech-Use",
           "Trade (Armourer)"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p124",
+        "_book_page": 123,
         "citation": {
           "book": "Core Rulebook",
           "page": 123,
@@ -13093,7 +14929,8 @@ talent "Strong Minded" tier 2 {
           "Frenzy"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p124",
+        "_book_page": 123,
         "citation": {
           "book": "Core Rulebook",
           "page": 123,
@@ -13110,10 +14947,11 @@ talent "Strong Minded" tier 2 {
           "Offence"
         ],
         "prerequisites": [
-          "S 45"
+          "Strength 45"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p124",
+        "_book_page": 123,
         "citation": {
           "book": "Core Rulebook",
           "page": 123,
@@ -13130,10 +14968,11 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "WS 30"
+          "Weapon Skill 30"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p125",
+        "_book_page": 124,
         "citation": {
           "book": "Core Rulebook",
           "page": 124,
@@ -13150,11 +14989,12 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "Int 35 or Per 35",
-          "Awareness +10"
+          "Awareness +10",
+          "Intelligence 35 or Perception 35"
         ],
         "specialist": true,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p125",
+        "_book_page": 124,
         "citation": {
           "book": "Core Rulebook",
           "page": 124,
@@ -13172,10 +15012,11 @@ talent "Strong Minded" tier 2 {
         ],
         "prerequisites": [
           "Cover-Up",
-          "Int 35"
+          "Intelligence 35"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p125",
+        "_book_page": 124,
         "citation": {
           "book": "Core Rulebook",
           "page": 124,
@@ -13197,7 +15038,8 @@ talent "Strong Minded" tier 2 {
           "Rank 1 (Known) in the Interrogation skill"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p125",
+        "_book_page": 124,
         "citation": {
           "book": "Core Rulebook",
           "page": 124,
@@ -13214,10 +15056,11 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "WS 40"
+          "Weapon Skill 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p126",
+        "_book_page": 125,
         "citation": {
           "book": "Core Rulebook",
           "page": 125,
@@ -13234,10 +15077,11 @@ talent "Strong Minded" tier 2 {
           "Knowledge"
         ],
         "prerequisites": [
-          "Int 35"
+          "Intelligence 35"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p126",
+        "_book_page": 125,
         "citation": {
           "book": "Core Rulebook",
           "page": 125,
@@ -13254,10 +15098,11 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "WP 35"
+          "Willpower 35"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p126",
+        "_book_page": 125,
         "citation": {
           "book": "Core Rulebook",
           "page": 125,
@@ -13274,10 +15119,11 @@ talent "Strong Minded" tier 2 {
           "Offence"
         ],
         "prerequisites": [
-          "WS 35"
+          "Weapon Skill 35"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p126",
+        "_book_page": 125,
         "citation": {
           "book": "Core Rulebook",
           "page": 125,
@@ -13297,7 +15143,8 @@ talent "Strong Minded" tier 2 {
           "Two-Weapon Wielder"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p126",
+        "_book_page": 125,
         "citation": {
           "book": "Core Rulebook",
           "page": 125,
@@ -13315,7 +15162,8 @@ talent "Strong Minded" tier 2 {
         ],
         "prerequisites": [],
         "specialist": true,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p128",
+        "_book_page": 127,
         "citation": {
           "book": "Core Rulebook",
           "page": 127,
@@ -13332,11 +15180,12 @@ talent "Strong Minded" tier 2 {
           "Social"
         ],
         "prerequisites": [
-          "Fel 35",
-          "Clues from the Crowds"
+          "Clues from the Crowds",
+          "Fellowship 35"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p128",
+        "_book_page": 127,
         "citation": {
           "book": "Core Rulebook",
           "page": 127,
@@ -13353,10 +15202,11 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "Ag 40"
+          "Agility 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p129",
+        "_book_page": 128,
         "citation": {
           "book": "Core Rulebook",
           "page": 128,
@@ -13373,10 +15223,11 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "T 40"
+          "Toughness 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p129",
+        "_book_page": 128,
         "citation": {
           "book": "Core Rulebook",
           "page": 128,
@@ -13394,7 +15245,8 @@ talent "Strong Minded" tier 2 {
         ],
         "prerequisites": [],
         "specialist": true,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p129",
+        "_book_page": 128,
         "citation": {
           "book": "Core Rulebook",
           "page": 128,
@@ -13411,11 +15263,12 @@ talent "Strong Minded" tier 2 {
           "Finesse"
         ],
         "prerequisites": [
-          "BS 40",
-          "Ag 40"
+          "Agility 40",
+          "Ballistic Skill 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p129",
+        "_book_page": 128,
         "citation": {
           "book": "Core Rulebook",
           "page": 128,
@@ -13432,10 +15285,11 @@ talent "Strong Minded" tier 2 {
           "Finesse"
         ],
         "prerequisites": [
-          "BS 40"
+          "Ballistic Skill 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p129",
+        "_book_page": 128,
         "citation": {
           "book": "Core Rulebook",
           "page": 128,
@@ -13448,15 +15302,16 @@ talent "Strong Minded" tier 2 {
         "name": "Inescapable Attack",
         "tier": 2,
         "aptitudes": [
-          "Weapon Skill / Ballistic Skill",
+          "Ballistic Skill or Weapon Skill",
           "Finesse"
         ],
         "prerequisites": [
-          "BS 40 or WS 40",
-          "Per 35"
+          "Ballistic Skill 40 or Weapon Skill 40",
+          "Perception 35"
         ],
         "specialist": true,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p129",
+        "_book_page": 128,
         "citation": {
           "book": "Core Rulebook",
           "page": 128,
@@ -13473,10 +15328,11 @@ talent "Strong Minded" tier 2 {
           "Offence"
         ],
         "prerequisites": [
-          "WS 50"
+          "Weapon Skill 50"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p130",
+        "_book_page": 129,
         "citation": {
           "book": "Core Rulebook",
           "page": 129,
@@ -13497,7 +15353,8 @@ talent "Strong Minded" tier 2 {
           "Mechanicus Implants"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p130",
+        "_book_page": 129,
         "citation": {
           "book": "Core Rulebook",
           "page": 129,
@@ -13518,7 +15375,8 @@ talent "Strong Minded" tier 2 {
           "Mechanicus Implants"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p130",
+        "_book_page": 129,
         "citation": {
           "book": "Core Rulebook",
           "page": 129,
@@ -13535,10 +15393,11 @@ talent "Strong Minded" tier 2 {
           "Finesse"
         ],
         "prerequisites": [
-          "BS 35"
+          "Ballistic Skill 35"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p131",
+        "_book_page": 130,
         "citation": {
           "book": "Core Rulebook",
           "page": 130,
@@ -13558,7 +15417,8 @@ talent "Strong Minded" tier 2 {
           "Mechanicus Implants"
         ],
         "specialist": true,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p131",
+        "_book_page": 130,
         "citation": {
           "book": "Core Rulebook",
           "page": 130,
@@ -13571,14 +15431,15 @@ talent "Strong Minded" tier 2 {
         "name": "Precision Killer",
         "tier": 2,
         "aptitudes": [
-          "Ballistic Skill / Weapon Skill",
+          "Ballistic Skill or Weapon Skill",
           "Finesse"
         ],
         "prerequisites": [
-          "BS 40 or WS 40"
+          "Ballistic Skill 40 or Weapon Skill 40"
         ],
         "specialist": true,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p131",
+        "_book_page": 130,
         "citation": {
           "book": "Core Rulebook",
           "page": 130,
@@ -13599,7 +15460,8 @@ talent "Strong Minded" tier 2 {
           "Mechanicus Implants"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p132",
+        "_book_page": 131,
         "citation": {
           "book": "Core Rulebook",
           "page": 131,
@@ -13616,11 +15478,12 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "WP 30",
-          "Resistance (Psychic Powers)"
+          "Resistance (Psychic Powers)",
+          "Willpower 30"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p132",
+        "_book_page": 131,
         "citation": {
           "book": "Core Rulebook",
           "page": 131,
@@ -13637,10 +15500,11 @@ talent "Strong Minded" tier 2 {
           "Finesse"
         ],
         "prerequisites": [
-          "WS 30"
+          "Weapon Skill 30"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p132",
+        "_book_page": 131,
         "citation": {
           "book": "Core Rulebook",
           "page": 131,
@@ -13653,12 +15517,13 @@ talent "Strong Minded" tier 2 {
         "name": "Two-Weapon Wielder",
         "tier": 2,
         "aptitudes": [
-          "Weapon Skill/Ballistic Skill",
+          "Weapon Skill or Ballistic Skill",
           "Finesse"
         ],
         "prerequisites": [],
         "specialist": true,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p133",
+        "_book_page": 132,
         "citation": {
           "book": "Core Rulebook",
           "page": 132,
@@ -13675,12 +15540,13 @@ talent "Strong Minded" tier 2 {
           "Offence"
         ],
         "prerequisites": [
+          "Agility 35",
           "Ambidextrous",
-          "Ag 35",
-          "WS 35"
+          "Weapon Skill 35"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p133",
+        "_book_page": 132,
         "citation": {
           "book": "Core Rulebook",
           "page": 132,
@@ -13697,12 +15563,13 @@ talent "Strong Minded" tier 2 {
           "Psyker"
         ],
         "prerequisites": [
-          "Psy Rating",
+          "Psy rating",
           "Strong Minded",
-          "WP 50"
+          "Willpower 50"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p133",
+        "_book_page": 132,
         "citation": {
           "book": "Core Rulebook",
           "page": 132,
@@ -13719,10 +15586,11 @@ talent "Strong Minded" tier 2 {
           "Finesse"
         ],
         "prerequisites": [
-          "WS 40"
+          "Weapon Skill 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p121",
+        "_source": "src_dh2_core_p134",
+        "_book_page": 133,
         "citation": {
           "book": "Core Rulebook",
           "page": 133,
@@ -13741,10 +15609,11 @@ talent "Strong Minded" tier 2 {
         "prerequisites": [
           "Jaded",
           "Resistance (Fear)",
-          "WP 45"
+          "Willpower 45"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p124",
+        "_book_page": 123,
         "citation": {
           "book": "Core Rulebook",
           "page": 123,
@@ -13761,11 +15630,12 @@ talent "Strong Minded" tier 2 {
           "Fieldcraft"
         ],
         "prerequisites": [
-          "Ag 40",
-          "Acrobatics"
+          "Acrobatics",
+          "Agility 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p124",
+        "_book_page": 123,
         "citation": {
           "book": "Core Rulebook",
           "page": 123,
@@ -13782,12 +15652,13 @@ talent "Strong Minded" tier 2 {
           "Psyker"
         ],
         "prerequisites": [
-          "Psy Rating",
+          "Psy rating",
           "Strong Minded",
-          "WP 40"
+          "Willpower 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p124",
+        "_book_page": 123,
         "citation": {
           "book": "Core Rulebook",
           "page": 123,
@@ -13804,11 +15675,12 @@ talent "Strong Minded" tier 2 {
           "Finesse"
         ],
         "prerequisites": [
-          "WS 30",
-          "Weapon Training (any Melee)"
+          "Weapon Skill 30",
+          "Weapon Training (any melee)"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p124",
+        "_book_page": 123,
         "citation": {
           "book": "Core Rulebook",
           "page": 123,
@@ -13825,10 +15697,11 @@ talent "Strong Minded" tier 2 {
           "Offence"
         ],
         "prerequisites": [
-          "WS 40"
+          "Weapon Skill 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p126",
+        "_book_page": 125,
         "citation": {
           "book": "Core Rulebook",
           "page": 125,
@@ -13845,10 +15718,11 @@ talent "Strong Minded" tier 2 {
           "Finesse"
         ],
         "prerequisites": [
-          "BS 45 or WS 45"
+          "Ballistic Skill 45 or Weapon Skill 45"
         ],
         "specialist": true,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p126",
+        "_book_page": 125,
         "citation": {
           "book": "Core Rulebook",
           "page": 125,
@@ -13865,11 +15739,12 @@ talent "Strong Minded" tier 2 {
           "Finesse"
         ],
         "prerequisites": [
-          "Fel 50",
-          "Coordinated Interrogation"
+          "Coordinated Interrogation",
+          "Fellowship 50"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p126",
+        "_book_page": 125,
         "citation": {
           "book": "Core Rulebook",
           "page": 125,
@@ -13886,10 +15761,11 @@ talent "Strong Minded" tier 2 {
           "Offence"
         ],
         "prerequisites": [
-          "BS 50"
+          "Ballistic Skill 50"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p128",
+        "_book_page": 127,
         "citation": {
           "book": "Core Rulebook",
           "page": 127,
@@ -13906,10 +15782,11 @@ talent "Strong Minded" tier 2 {
           "Psyker"
         ],
         "prerequisites": [
-          "WP 35"
+          "Willpower 35"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p128",
+        "_book_page": 127,
         "citation": {
           "book": "Core Rulebook",
           "page": 127,
@@ -13926,12 +15803,13 @@ talent "Strong Minded" tier 2 {
           "Knowledge"
         ],
         "prerequisites": [
-          "Int 40",
           "Contact Network",
-          "Coordinated Interrogation"
+          "Coordinated Interrogation",
+          "Intelligence 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p128",
+        "_book_page": 127,
         "citation": {
           "book": "Core Rulebook",
           "page": 127,
@@ -13948,11 +15826,12 @@ talent "Strong Minded" tier 2 {
           "Leadership"
         ],
         "prerequisites": [
-          "Fel 40",
-          "WP 40"
+          "Fellowship 40",
+          "Willpower 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p128",
+        "_book_page": 127,
         "citation": {
           "book": "Core Rulebook",
           "page": 127,
@@ -13972,7 +15851,8 @@ talent "Strong Minded" tier 2 {
           "Crushing Blow"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p129",
+        "_book_page": 128,
         "citation": {
           "book": "Core Rulebook",
           "page": 128,
@@ -13989,11 +15869,12 @@ talent "Strong Minded" tier 2 {
           "Knowledge"
         ],
         "prerequisites": [
-          "Int 40",
+          "Intelligence 40",
           "Lore (any one)"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p129",
+        "_book_page": 128,
         "citation": {
           "book": "Core Rulebook",
           "page": 128,
@@ -14013,7 +15894,8 @@ talent "Strong Minded" tier 2 {
           "Swift Attack"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p130",
+        "_book_page": 129,
         "citation": {
           "book": "Core Rulebook",
           "page": 129,
@@ -14035,7 +15917,8 @@ talent "Strong Minded" tier 2 {
           "Mechanicus Implants"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p130",
+        "_book_page": 129,
         "citation": {
           "book": "Core Rulebook",
           "page": 129,
@@ -14055,7 +15938,8 @@ talent "Strong Minded" tier 2 {
           "Rank 4 in selected skill"
         ],
         "specialist": true,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p131",
+        "_book_page": 130,
         "citation": {
           "book": "Core Rulebook",
           "page": 130,
@@ -14072,10 +15956,11 @@ talent "Strong Minded" tier 2 {
           "Offence"
         ],
         "prerequisites": [
-          "BS 40"
+          "Ballistic Skill 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p131",
+        "_book_page": 130,
         "citation": {
           "book": "Core Rulebook",
           "page": 130,
@@ -14092,11 +15977,12 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "WP 50",
-          "T 50"
+          "Willpower 50",
+          "Toughness 50"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p131",
+        "_book_page": 130,
         "citation": {
           "book": "Core Rulebook",
           "page": 130,
@@ -14113,11 +15999,12 @@ talent "Strong Minded" tier 2 {
           "Offence"
         ],
         "prerequisites": [
-          "WS 40",
-          "Ag 50"
+          "Weapon Skill 40",
+          "Agility 50"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p131",
+        "_book_page": 130,
         "citation": {
           "book": "Core Rulebook",
           "page": 130,
@@ -14135,7 +16022,8 @@ talent "Strong Minded" tier 2 {
         ],
         "prerequisites": [],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p132",
+        "_book_page": 131,
         "citation": {
           "book": "Core Rulebook",
           "page": 131,
@@ -14152,11 +16040,12 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "Ag 40",
+          "Agility 40",
           "Dodge or Parry"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p132",
+        "_book_page": 131,
         "citation": {
           "book": "Core Rulebook",
           "page": 131,
@@ -14173,10 +16062,11 @@ talent "Strong Minded" tier 2 {
           "Fieldcraft"
         ],
         "prerequisites": [
-          "Rank 2 in Medicae skill"
+          "Rank 2 in the Medicae skill"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p132",
+        "_book_page": 131,
         "citation": {
           "book": "Core Rulebook",
           "page": 131,
@@ -14193,10 +16083,11 @@ talent "Strong Minded" tier 2 {
           "Finesse"
         ],
         "prerequisites": [
-          "BS 50"
+          "Ballistic Skill 50"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p133",
+        "_book_page": 132,
         "citation": {
           "book": "Core Rulebook",
           "page": 132,
@@ -14213,10 +16104,11 @@ talent "Strong Minded" tier 2 {
           "Offence"
         ],
         "prerequisites": [
-          "S 50"
+          "Strength 50"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p133",
+        "_book_page": 132,
         "citation": {
           "book": "Core Rulebook",
           "page": 132,
@@ -14233,10 +16125,11 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "prerequisites": [
-          "T 40"
+          "Toughness 40"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p133",
+        "_book_page": 132,
         "citation": {
           "book": "Core Rulebook",
           "page": 132,
@@ -14253,13 +16146,14 @@ talent "Strong Minded" tier 2 {
           "Offence"
         ],
         "prerequisites": [
-          "Ag 45",
+          "Agility 45",
           "Ambidextrous",
-          "BS 40 or WS 40",
+          "Ballistic Skill 40 or Weapon Skill 40",
           "Two-Weapon Wielder (Melee, Ranged)"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p133",
+        "_book_page": 132,
         "citation": {
           "book": "Core Rulebook",
           "page": 132,
@@ -14276,12 +16170,13 @@ talent "Strong Minded" tier 2 {
           "Psyker"
         ],
         "prerequisites": [
-          "Psy Rating",
+          "Psy rating",
           "Strong Minded",
-          "WP 50"
+          "Willpower 50"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p122",
+        "_source": "src_dh2_core_p134",
+        "_book_page": 133,
         "citation": {
           "book": "Core Rulebook",
           "page": 133,
@@ -14303,7 +16198,8 @@ talent "Strong Minded" tier 2 {
         ],
         "specialist": false,
         "eliteAdvance": "sister_of_battle",
-        "_source": "src_dh2_within_p38",
+        "_source": "src_dh2_within_p39",
+        "_book_page": 38,
         "citation": {
           "book": "Enemies Within",
           "page": 38,
@@ -14324,7 +16220,8 @@ talent "Strong Minded" tier 2 {
         ],
         "specialist": false,
         "eliteAdvance": "sister_of_battle",
-        "_source": "src_dh2_within_p38",
+        "_source": "src_dh2_within_p39",
+        "_book_page": 38,
         "citation": {
           "book": "Enemies Within",
           "page": 38,
@@ -14345,7 +16242,8 @@ talent "Strong Minded" tier 2 {
         ],
         "specialist": false,
         "eliteAdvance": "sister_of_battle",
-        "_source": "src_dh2_within_p38",
+        "_source": "src_dh2_within_p39",
+        "_book_page": 38,
         "citation": {
           "book": "Enemies Within",
           "page": 38,
@@ -14367,7 +16265,8 @@ talent "Strong Minded" tier 2 {
         ],
         "specialist": false,
         "eliteAdvance": "sister_of_battle",
-        "_source": "src_dh2_within_p38",
+        "_source": "src_dh2_within_p39",
+        "_book_page": 38,
         "citation": {
           "book": "Enemies Within",
           "page": 38,
@@ -14377,7 +16276,7 @@ talent "Strong Minded" tier 2 {
       {
         "id": "emperors_guidance",
         "ref": "dh2:talent:emperors_guidance",
-        "name": "Emperor's Guidance",
+        "name": "Emperor\u2019s Guidance",
         "tier": 2,
         "aptitudes": [
           "Willpower",
@@ -14389,7 +16288,8 @@ talent "Strong Minded" tier 2 {
         ],
         "specialist": false,
         "eliteAdvance": "sister_of_battle",
-        "_source": "src_dh2_within_p39",
+        "_source": "src_dh2_within_p40",
+        "_book_page": 39,
         "citation": {
           "book": "Enemies Within",
           "page": 39,
@@ -14411,7 +16311,8 @@ talent "Strong Minded" tier 2 {
         ],
         "specialist": false,
         "eliteAdvance": "sister_of_battle",
-        "_source": "src_dh2_within_p39",
+        "_source": "src_dh2_within_p40",
+        "_book_page": 39,
         "citation": {
           "book": "Enemies Within",
           "page": 39,
@@ -14433,7 +16334,8 @@ talent "Strong Minded" tier 2 {
         ],
         "specialist": false,
         "eliteAdvance": "sister_of_battle",
-        "_source": "src_dh2_within_p39",
+        "_source": "src_dh2_within_p40",
+        "_book_page": 39,
         "citation": {
           "book": "Enemies Within",
           "page": 39,
@@ -14454,7 +16356,8 @@ talent "Strong Minded" tier 2 {
         ],
         "specialist": false,
         "eliteAdvance": "sister_of_battle",
-        "_source": "src_dh2_within_p39",
+        "_source": "src_dh2_within_p40",
+        "_book_page": 39,
         "citation": {
           "book": "Enemies Within",
           "page": 39,
@@ -14464,7 +16367,7 @@ talent "Strong Minded" tier 2 {
       {
         "id": "zealots_passion",
         "ref": "dh2:talent:zealots_passion",
-        "name": "Zealot's Passion",
+        "name": "Zealot\u2019s Passion",
         "tier": 3,
         "aptitudes": [
           "Fellowship",
@@ -14476,7 +16379,8 @@ talent "Strong Minded" tier 2 {
         ],
         "specialist": false,
         "eliteAdvance": "sister_of_battle",
-        "_source": "src_dh2_within_p39",
+        "_source": "src_dh2_within_p40",
+        "_book_page": 39,
         "citation": {
           "book": "Enemies Within",
           "page": 39,
@@ -14976,6 +16880,7 @@ talent "Strong Minded" tier 2 {
         "name": "Amorphous",
         "rated": false,
         "_source": "src_dh2_core_p135",
+        "_book_page": 134,
         "citation": {
           "book": "Core Rulebook",
           "page": 134,
@@ -14988,6 +16893,7 @@ talent "Strong Minded" tier 2 {
         "name": "Amphibious",
         "rated": false,
         "_source": "src_dh2_core_p135",
+        "_book_page": 134,
         "citation": {
           "book": "Core Rulebook",
           "page": 134,
@@ -15000,6 +16906,7 @@ talent "Strong Minded" tier 2 {
         "name": "Auto-stabilised",
         "rated": false,
         "_source": "src_dh2_core_p135",
+        "_book_page": 134,
         "citation": {
           "book": "Core Rulebook",
           "page": 134,
@@ -15012,6 +16919,7 @@ talent "Strong Minded" tier 2 {
         "name": "Baneful Presence (X)",
         "rated": true,
         "_source": "src_dh2_core_p135",
+        "_book_page": 134,
         "citation": {
           "book": "Core Rulebook",
           "page": 134,
@@ -15024,6 +16932,7 @@ talent "Strong Minded" tier 2 {
         "name": "Bestial",
         "rated": false,
         "_source": "src_dh2_core_p135",
+        "_book_page": 134,
         "citation": {
           "book": "Core Rulebook",
           "page": 134,
@@ -15036,6 +16945,7 @@ talent "Strong Minded" tier 2 {
         "name": "Blind",
         "rated": false,
         "_source": "src_dh2_core_p135",
+        "_book_page": 134,
         "citation": {
           "book": "Core Rulebook",
           "page": 134,
@@ -15046,8 +16956,9 @@ talent "Strong Minded" tier 2 {
         "id": "brutal_charge",
         "ref": "dh2:trait:brutal_charge",
         "name": "Brutal Charge",
-        "rated": false,
+        "rated": true,
         "_source": "src_dh2_core_p135",
+        "_book_page": 134,
         "citation": {
           "book": "Core Rulebook",
           "page": 134,
@@ -15060,6 +16971,7 @@ talent "Strong Minded" tier 2 {
         "name": "Burrower (X)",
         "rated": true,
         "_source": "src_dh2_core_p135",
+        "_book_page": 134,
         "citation": {
           "book": "Core Rulebook",
           "page": 134,
@@ -15072,6 +16984,7 @@ talent "Strong Minded" tier 2 {
         "name": "Crawler",
         "rated": false,
         "_source": "src_dh2_core_p135",
+        "_book_page": 134,
         "citation": {
           "book": "Core Rulebook",
           "page": 134,
@@ -15083,7 +16996,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:daemonic",
         "name": "Daemonic (X)",
         "rated": true,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p136",
+        "_book_page": 135,
         "citation": {
           "book": "Core Rulebook",
           "page": 135,
@@ -15095,7 +17009,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:dark_sight",
         "name": "Dark-sight",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p136",
+        "_book_page": 135,
         "citation": {
           "book": "Core Rulebook",
           "page": 135,
@@ -15107,7 +17022,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:deadly_natural_weapons",
         "name": "Deadly Natural Weapons",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p136",
+        "_book_page": 135,
         "citation": {
           "book": "Core Rulebook",
           "page": 135,
@@ -15119,7 +17035,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:fear",
         "name": "Fear (X)",
         "rated": true,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p137",
+        "_book_page": 136,
         "citation": {
           "book": "Core Rulebook",
           "page": 136,
@@ -15131,7 +17048,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:flyer",
         "name": "Flyer (X)",
         "rated": true,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p137",
+        "_book_page": 136,
         "citation": {
           "book": "Core Rulebook",
           "page": 136,
@@ -15143,7 +17061,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:from_beyond",
         "name": "From Beyond",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p137",
+        "_book_page": 136,
         "citation": {
           "book": "Core Rulebook",
           "page": 136,
@@ -15155,7 +17074,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:hoverer",
         "name": "Hoverer (X)",
         "rated": true,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p137",
+        "_book_page": 136,
         "citation": {
           "book": "Core Rulebook",
           "page": 136,
@@ -15167,7 +17087,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:incorporeal",
         "name": "Incorporeal",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p137",
+        "_book_page": 136,
         "citation": {
           "book": "Core Rulebook",
           "page": 136,
@@ -15179,7 +17100,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:machine",
         "name": "Machine (X)",
         "rated": true,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p137",
+        "_book_page": 136,
         "citation": {
           "book": "Core Rulebook",
           "page": 136,
@@ -15191,7 +17113,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:mechanicus_implants",
         "name": "Mechanicus Implants",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p138",
+        "_book_page": 137,
         "citation": {
           "book": "Core Rulebook",
           "page": 137,
@@ -15203,7 +17126,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:mind_lock",
         "name": "Mind Lock",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p138",
+        "_book_page": 137,
         "citation": {
           "book": "Core Rulebook",
           "page": 137,
@@ -15215,7 +17139,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:multiple_arms",
         "name": "Multiple Arms (X)",
         "rated": true,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p138",
+        "_book_page": 137,
         "citation": {
           "book": "Core Rulebook",
           "page": 137,
@@ -15227,7 +17152,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:natural_armour",
         "name": "Natural Armour (X)",
         "rated": true,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p138",
+        "_book_page": 137,
         "citation": {
           "book": "Core Rulebook",
           "page": 137,
@@ -15239,7 +17165,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:natural_weapons",
         "name": "Natural Weapons",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p138",
+        "_book_page": 137,
         "citation": {
           "book": "Core Rulebook",
           "page": 137,
@@ -15251,7 +17178,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:phase",
         "name": "Phase",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p138",
+        "_book_page": 137,
         "citation": {
           "book": "Core Rulebook",
           "page": 137,
@@ -15262,8 +17190,9 @@ talent "Strong Minded" tier 2 {
         "id": "psyker",
         "ref": "dh2:trait:psyker",
         "name": "Psyker (X)",
-        "rated": true,
-        "_source": "src_dh2_core_p135",
+        "rated": false,
+        "_source": "src_dh2_core_p138",
+        "_book_page": 137,
         "citation": {
           "book": "Core Rulebook",
           "page": 137,
@@ -15275,7 +17204,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:quadruped",
         "name": "Quadruped",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p138",
+        "_book_page": 137,
         "citation": {
           "book": "Core Rulebook",
           "page": 137,
@@ -15287,7 +17217,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:regeneration",
         "name": "Regeneration (X)",
         "rated": true,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p139",
+        "_book_page": 138,
         "citation": {
           "book": "Core Rulebook",
           "page": 138,
@@ -15299,7 +17230,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:sanctioned",
         "name": "Sanctioned",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p139",
+        "_book_page": 138,
         "citation": {
           "book": "Core Rulebook",
           "page": 138,
@@ -15311,7 +17243,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:size",
         "name": "Size (X)",
         "rated": true,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p139",
+        "_book_page": 138,
         "citation": {
           "book": "Core Rulebook",
           "page": 138,
@@ -15323,7 +17256,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:sonar_sense",
         "name": "Sonar Sense",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p139",
+        "_book_page": 138,
         "citation": {
           "book": "Core Rulebook",
           "page": 138,
@@ -15335,7 +17269,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:soul_bound",
         "name": "Soul Bound",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p139",
+        "_book_page": 138,
         "citation": {
           "book": "Core Rulebook",
           "page": 138,
@@ -15347,7 +17282,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:stampede",
         "name": "Stampede",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p139",
+        "_book_page": 138,
         "citation": {
           "book": "Core Rulebook",
           "page": 138,
@@ -15359,7 +17295,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:stuff_of_nightmares",
         "name": "Stuff of Nightmares",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p139",
+        "_book_page": 138,
         "citation": {
           "book": "Core Rulebook",
           "page": 138,
@@ -15371,7 +17308,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:sturdy",
         "name": "Sturdy",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p140",
+        "_book_page": 139,
         "citation": {
           "book": "Core Rulebook",
           "page": 139,
@@ -15383,7 +17321,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:touched_by_the_fates",
         "name": "Touched by the Fates (X)",
         "rated": true,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p140",
+        "_book_page": 139,
         "citation": {
           "book": "Core Rulebook",
           "page": 139,
@@ -15395,7 +17334,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:toxic",
         "name": "Toxic (X)",
         "rated": true,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p140",
+        "_book_page": 139,
         "citation": {
           "book": "Core Rulebook",
           "page": 139,
@@ -15407,7 +17347,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:undying",
         "name": "Undying",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p140",
+        "_book_page": 139,
         "citation": {
           "book": "Core Rulebook",
           "page": 139,
@@ -15419,7 +17360,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:unnatural_characteristic",
         "name": "Unnatural [Characteristic] (X)",
         "rated": true,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p140",
+        "_book_page": 139,
         "citation": {
           "book": "Core Rulebook",
           "page": 139,
@@ -15431,7 +17373,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:unnatural_senses",
         "name": "Unnatural Senses (X)",
         "rated": true,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p140",
+        "_book_page": 139,
         "citation": {
           "book": "Core Rulebook",
           "page": 139,
@@ -15443,7 +17386,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:warp_instability",
         "name": "Warp Instability",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p140",
+        "_book_page": 139,
         "citation": {
           "book": "Core Rulebook",
           "page": 139,
@@ -15455,7 +17399,8 @@ talent "Strong Minded" tier 2 {
         "ref": "dh2:trait:warp_weapons",
         "name": "Warp Weapons",
         "rated": false,
-        "_source": "src_dh2_core_p135",
+        "_source": "src_dh2_core_p140",
+        "_book_page": 139,
         "citation": {
           "book": "Core Rulebook",
           "page": 139,
@@ -15606,8 +17551,8 @@ talent "Strong Minded" tier 2 {
         "alternateCharacteristics": [
           "Fellowship"
         ],
-        "_source": "src_dh2_core_p104",
-        "_book_page": 103,
+        "_source": "src_dh2_core_p103",
+        "_book_page": 102,
         "citation": {
           "book": "Core Rulebook",
           "page": 102,
@@ -15628,8 +17573,8 @@ talent "Strong Minded" tier 2 {
           "Intelligence",
           "Tech-Use"
         ],
-        "_source": "src_dh2_core_p105",
-        "_book_page": 104,
+        "_source": "src_dh2_core_p104",
+        "_book_page": 103,
         "citation": {
           "book": "Core Rulebook",
           "page": 103,
@@ -15646,8 +17591,8 @@ talent "Strong Minded" tier 2 {
           "Defence"
         ],
         "specialist": false,
-        "_source": "src_dh2_core_p106",
-        "_book_page": 105,
+        "_source": "src_dh2_core_p105",
+        "_book_page": 104,
         "citation": {
           "book": "Core Rulebook",
           "page": 104,
@@ -15667,8 +17612,8 @@ talent "Strong Minded" tier 2 {
         "alternateCharacteristics": [
           "Fellowship"
         ],
-        "_source": "src_dh2_core_p107",
-        "_book_page": 106,
+        "_source": "src_dh2_core_p105",
+        "_book_page": 104,
         "citation": {
           "book": "Core Rulebook",
           "page": 104,
@@ -15689,8 +17634,8 @@ talent "Strong Minded" tier 2 {
           "Intelligence",
           "Perception"
         ],
-        "_source": "src_dh2_core_p109",
-        "_book_page": 108,
+        "_source": "src_dh2_core_p106",
+        "_book_page": 105,
         "citation": {
           "book": "Core Rulebook",
           "page": 105,
@@ -15710,8 +17655,8 @@ talent "Strong Minded" tier 2 {
         "alternateCharacteristics": [
           "Fellowship"
         ],
-        "_source": "src_dh2_core_p109",
-        "_book_page": 108,
+        "_source": "src_dh2_core_p106",
+        "_book_page": 105,
         "citation": {
           "book": "Core Rulebook",
           "page": 105,
@@ -15731,8 +17676,8 @@ talent "Strong Minded" tier 2 {
         "alternateCharacteristics": [
           "Willpower"
         ],
-        "_source": "src_dh2_core_p110",
-        "_book_page": 109,
+        "_source": "src_dh2_core_p107",
+        "_book_page": 106,
         "citation": {
           "book": "Core Rulebook",
           "page": 106,
@@ -15752,8 +17697,8 @@ talent "Strong Minded" tier 2 {
         "alternateCharacteristics": [
           "Fellowship"
         ],
-        "_source": "src_dh2_core_p110",
-        "_book_page": 109,
+        "_source": "src_dh2_core_p107",
+        "_book_page": 106,
         "citation": {
           "book": "Core Rulebook",
           "page": 106,
@@ -15773,8 +17718,8 @@ talent "Strong Minded" tier 2 {
         "alternateCharacteristics": [
           "Agility"
         ],
-        "_source": "src_dh2_core_p111",
-        "_book_page": 110,
+        "_source": "src_dh2_core_p108",
+        "_book_page": 107,
         "citation": {
           "book": "Core Rulebook",
           "page": 107,
@@ -15795,8 +17740,8 @@ talent "Strong Minded" tier 2 {
           "Agility",
           "Perception"
         ],
-        "_source": "src_dh2_core_p111",
-        "_book_page": 110,
+        "_source": "src_dh2_core_p109",
+        "_book_page": 108,
         "citation": {
           "book": "Core Rulebook",
           "page": 108,
@@ -15816,8 +17761,8 @@ talent "Strong Minded" tier 2 {
         "alternateCharacteristics": [
           "Perception"
         ],
-        "_source": "src_dh2_core_p112",
-        "_book_page": 111,
+        "_source": "src_dh2_core_p111",
+        "_book_page": 110,
         "citation": {
           "book": "Core Rulebook",
           "page": 110,
@@ -15837,8 +17782,8 @@ talent "Strong Minded" tier 2 {
         "alternateCharacteristics": [
           "Intelligence"
         ],
-        "_source": "src_dh2_core_p113",
-        "_book_page": 112,
+        "_source": "src_dh2_core_p111",
+        "_book_page": 110,
         "citation": {
           "book": "Core Rulebook",
           "page": 110,
@@ -15876,8 +17821,8 @@ talent "Strong Minded" tier 2 {
         "alternateCharacteristics": [
           "Willpower"
         ],
-        "_source": "src_dh2_core_p114",
-        "_book_page": 113,
+        "_source": "src_dh2_core_p113",
+        "_book_page": 112,
         "citation": {
           "book": "Core Rulebook",
           "page": 112,
@@ -15897,8 +17842,8 @@ talent "Strong Minded" tier 2 {
         "alternateCharacteristics": [
           "Fellowship"
         ],
-        "_source": "src_dh2_core_p115",
-        "_book_page": 114,
+        "_source": "src_dh2_core_p114",
+        "_book_page": 113,
         "citation": {
           "book": "Core Rulebook",
           "page": 113,
@@ -15960,8 +17905,8 @@ talent "Strong Minded" tier 2 {
         "alternateCharacteristics": [
           "Intelligence"
         ],
-        "_source": "src_dh2_core_p117",
-        "_book_page": 116,
+        "_source": "src_dh2_core_p116",
+        "_book_page": 115,
         "citation": {
           "book": "Core Rulebook",
           "page": 115,
@@ -15981,8 +17926,8 @@ talent "Strong Minded" tier 2 {
         "alternateCharacteristics": [
           "Perception"
         ],
-        "_source": "src_dh2_core_p117",
-        "_book_page": 116,
+        "_source": "src_dh2_core_p116",
+        "_book_page": 115,
         "citation": {
           "book": "Core Rulebook",
           "page": 115,
@@ -16003,8 +17948,8 @@ talent "Strong Minded" tier 2 {
           "Agility",
           "Intelligence"
         ],
-        "_source": "src_dh2_core_p118",
-        "_book_page": 117,
+        "_source": "src_dh2_core_p117",
+        "_book_page": 116,
         "citation": {
           "book": "Core Rulebook",
           "page": 116,
@@ -16024,8 +17969,8 @@ talent "Strong Minded" tier 2 {
         "alternateCharacteristics": [
           "Agility"
         ],
-        "_source": "src_dh2_core_p119",
-        "_book_page": 118,
+        "_source": "src_dh2_core_p118",
+        "_book_page": 117,
         "citation": {
           "book": "Core Rulebook",
           "page": 117,
@@ -16098,7 +18043,7 @@ talent "Strong Minded" tier 2 {
         ],
         "equipmentGrant": [
           "Adepta Sororitas power armour",
-          "Godwyn-De'az bolt pistol or flamer"
+          "Godwyn-De\u2019az bolt pistol or flamer"
         ],
         "unlockedTalentsSection": "supplement_within_sob_elite_advance",
         "_source": "src_dh2_within_p39",
@@ -17368,20 +19313,20 @@ talent "Strong Minded" tier 2 {
       const cur = (typeof c === "number" ? 0 : c?.advances) ?? 0;
       const max = pack.costs.characteristic.matches_2.length;
       if (cur >= max) continue;
-      const matches = aptitudeMatches(doc, aptPair);
+      const matches2 = aptitudeMatches(doc, aptPair);
       push({
         kind: "characteristic",
         ref: key,
         name: `${key.toUpperCase()} advance ${cur + 1}`,
         rank: cur + 1,
-        matches,
-        cost: advanceCost(pack, { kind: "characteristic", matches, rank: cur + 1 }),
+        matches: matches2,
+        cost: advanceCost(pack, { kind: "characteristic", matches: matches2, rank: cur + 1 }),
         prereqsMet: true,
         prereqProblems: []
       });
     }
     for (const s of pack.skills) {
-      const matches = aptitudeMatches(doc, s.aptitudes);
+      const matches2 = aptitudeMatches(doc, s.aptitudes);
       const canonical = canonicalSkillName(s.name);
       const entry = canonical ? skillEntryFor(doc, canonical) : null;
       const nextFor = (advances, speciality) => {
@@ -17391,9 +19336,9 @@ talent "Strong Minded" tier 2 {
           ref: s.ref,
           name: speciality ? `${s.name} (${speciality})` : s.name,
           rank: advances + 1,
-          matches,
+          matches: matches2,
           speciality: speciality ?? void 0,
-          cost: advanceCost(pack, { kind: "skill", matches, rank: advances + 1 }),
+          cost: advanceCost(pack, { kind: "skill", matches: matches2, rank: advances + 1 }),
           prereqsMet: true,
           prereqProblems: []
         });
@@ -17405,9 +19350,9 @@ talent "Strong Minded" tier 2 {
           ref: s.ref,
           name: `${s.name} (new speciality)`,
           rank: 1,
-          matches,
+          matches: matches2,
           speciality: null,
-          cost: advanceCost(pack, { kind: "skill", matches, rank: 1 }),
+          cost: advanceCost(pack, { kind: "skill", matches: matches2, rank: 1 }),
           prereqsMet: true,
           prereqProblems: []
         });
@@ -17424,14 +19369,14 @@ talent "Strong Minded" tier 2 {
       }
       const isHeld = !t.specialist && held.has(norm2(t.name));
       if (isHeld && !includeHeld) continue;
-      const matches = aptitudeMatches(doc, t.aptitudes);
+      const matches2 = aptitudeMatches(doc, t.aptitudes);
       const { met, problems } = checkPrerequisites(doc, t.prerequisites);
       push({
         kind: "talent",
         ref: t.ref,
         name: t.name,
         tier: t.tier,
-        matches,
+        matches: matches2,
         ...isHeld && { held: true },
         // already on the sheet — display-only row
         ...t.specialist && { specialist: true },
@@ -17442,7 +19387,7 @@ talent "Strong Minded" tier 2 {
           specOptions: specListFor(specLists2, t.name).options,
           specOpen: !!specListFor(specLists2, t.name).open
         },
-        cost: advanceCost(pack, { kind: "talent", matches, tier: t.tier }),
+        cost: advanceCost(pack, { kind: "talent", matches: matches2, tier: t.tier }),
         prereqsMet: met,
         prereqProblems: problems
       });
@@ -18192,14 +20137,14 @@ talent "Strong Minded" tier 2 {
       case "characteristic": {
         const packKey = Object.keys(pack.characteristicAptitudes).find((pk) => docCharKey(pk) === docCharKey(e.ref));
         if (!packKey) return null;
-        const matches = aptitudeMatches(doc, pack.characteristicAptitudes[packKey]);
+        const matches2 = aptitudeMatches(doc, pack.characteristicAptitudes[packKey]);
         return {
           kind: "characteristic",
           ref: docCharKey(e.ref),
           name: e.name,
           rank: e.rank,
-          matches,
-          cost: advanceCost(pack, { kind: "characteristic", matches, rank: e.rank }),
+          matches: matches2,
+          cost: advanceCost(pack, { kind: "characteristic", matches: matches2, rank: e.rank }),
           prereqsMet: true,
           prereqProblems: []
         };
@@ -18207,16 +20152,16 @@ talent "Strong Minded" tier 2 {
       case "skill": {
         const skill = pack.skills.find((s) => s.ref === e.ref);
         if (!skill) return null;
-        const matches = aptitudeMatches(doc, skill.aptitudes);
+        const matches2 = aptitudeMatches(doc, skill.aptitudes);
         const m = String(e.name).match(/\(([^)]+)\)\s*$/);
         return {
           kind: "skill",
           ref: e.ref,
           name: e.name,
           rank: e.rank,
-          matches,
+          matches: matches2,
           speciality: skill.specialist ? e.speciality ?? m?.[1] ?? null : void 0,
-          cost: advanceCost(pack, { kind: "skill", matches, rank: e.rank }),
+          cost: advanceCost(pack, { kind: "skill", matches: matches2, rank: e.rank }),
           prereqsMet: true,
           prereqProblems: []
         };
@@ -18224,15 +20169,15 @@ talent "Strong Minded" tier 2 {
       case "talent": {
         const talent = pack.talents.find((t) => t.ref === e.ref) ?? pack.talents.find((t) => norm2(t.name) === norm2(String(e.name).replace(/\s*\(.*\)$/, "")));
         if (!talent) return null;
-        const matches = aptitudeMatches(doc, talent.aptitudes);
+        const matches2 = aptitudeMatches(doc, talent.aptitudes);
         const { met, problems } = checkPrerequisites(doc, talent.prerequisites);
         return {
           kind: "talent",
           ref: talent.ref,
           name: e.name,
           tier: talent.tier,
-          matches,
-          cost: advanceCost(pack, { kind: "talent", matches, tier: talent.tier }),
+          matches: matches2,
+          cost: advanceCost(pack, { kind: "talent", matches: matches2, tier: talent.tier }),
           prereqsMet: met,
           prereqProblems: problems
         };
@@ -18270,36 +20215,13 @@ talent "Strong Minded" tier 2 {
     }
   }
 
-  // api/lib/policies.mjs
-  var POLICIES = Object.freeze({
-    dh2: Object.freeze({
-      system: "dh2",
-      /** DH2 p.24: DoS = 1 + tens difference. */
-      degrees: (target, roll, success) => success ? 1 + getDegree(target, roll) : 1 + getDegree(roll, target),
-      modifierCap: 60,
-      ship: null
-    }),
-    rt1: Object.freeze({
-      system: "rt1",
-      /** RT core: one degree for every full 10 points the roll beats (or misses) the target. */
-      degrees: (target, roll, success) => success ? getDegree(target, roll) : getDegree(roll, target),
-      modifierCap: 60,
-      ship: Object.freeze({
-        /** A modifier source counts toward the stat tally unless its stat line already includes it: a book ship's
-         *  printed stats already contain its components' effects. */
-        countsInTally: (ship, source) => !(ship.source === "book" && source.fromComponent),
-        /** Power the ship gains or loses from its rules ("the ship suffers −2 Power"): not from components, card
-         *  abilities or the printed modifier line. */
-        adjustsPower: (source, item) => item.target === "Power" && !["component", "card", "printed"].includes(source.kind)
-      })
-    })
-  });
-  var policyFor = (system) => POLICIES[system] ?? POLICIES.dh2;
-
   // api/lib/ship-build.mjs
+  var noDice = () => {
+    throw new Error("A ship_build rule cannot roll dice");
+  };
   var BASE_STATS = ["speed", "manoeuvrability", "detection", "armour", "turrets", "integrity"];
   function indexShipRules(registry) {
-    const one = (checkpoint) => {
+    const one2 = (checkpoint) => {
       const bound = /* @__PURE__ */ new Map();
       const unbound = [];
       for (const e of registry.at(checkpoint)) {
@@ -18310,15 +20232,68 @@ talent "Strong Minded" tier 2 {
       }
       return { bound, unbound };
     };
-    const c = one(CHECKPOINTS.SHIP_COMPONENTS);
-    return { bound: c.bound, unbound: c.unbound, modifiers: one(CHECKPOINTS.SHIP_MODIFIERS), validate: one(CHECKPOINTS.SHIP_VALIDATE) };
+    const c = one2(CHECKPOINTS.SHIP_COMPONENTS);
+    const params = /* @__PURE__ */ new Map();
+    for (const cp of Object.values(CHECKPOINTS)) if (/^(ship_build|ship_change|upkeep)\./.test(cp)) {
+      for (const e of registry.at(cp)) if (e.ref && e.params && !params.has(e.ref)) params.set(e.ref, e);
+    }
+    return {
+      params,
+      bound: c.bound,
+      unbound: c.unbound,
+      modifiers: one2(CHECKPOINTS.SHIP_MODIFIERS),
+      validate: one2(CHECKPOINTS.SHIP_VALIDATE),
+      hull: one2(CHECKPOINTS.SHIP_HULL),
+      derived: one2(CHECKPOINTS.SHIP_DERIVED),
+      base: one2(CHECKPOINTS.SHIP_BASE)
+    };
+  }
+  var carriedRefs = (ship) => [...new Set([...ship.parts ?? [], ...ship.modifierSources ?? []].flatMap((p) => p.refs ?? []))];
+  function runCarried(one2, ship, ctx) {
+    const list = [...one2.unbound, ...new Set(carriedRefs(ship).flatMap((ref) => one2.bound.get(ref) ?? []))];
+    list.sort((a, b) => a.priority - b.priority || a._seq - b._seq);
+    runEffects(list, ctx);
+  }
+  function shipFacts(registry, ship, { index = null, system = "rt1" } = {}) {
+    const idx = (index ?? indexShipRules(registry)).hull;
+    const ctx = new RollContext({ rng: noDice, ship, system, part: null, shipFactsOut: emptyShipFacts() });
+    runEffects(idx.unbound, ctx);
+    const holders = [...ship.parts ?? [], ...ship.modifierSources ?? []];
+    for (const ref of carriedRefs(ship)) {
+      const effects = idx.bound.get(ref);
+      if (!effects) continue;
+      ctx.part = holders.find((p) => (p.refs ?? []).includes(ref)) ?? null;
+      runEffects(effects, ctx);
+    }
+    const facts = ctx.shipFactsOut;
+    facts.toggles = ctx.togglesSeen ?? [];
+    return facts;
+  }
+  function mergeToggles(...lists) {
+    const out = [];
+    for (const t of lists.flat()) if (t && !out.some((x) => x.label === t.label)) out.push(t);
+    return out;
+  }
+  var MISSING = /* @__PURE__ */ Symbol("missing keyword parameter");
+  function bindParams(eff, part) {
+    const given = part?.params?.[eff.ref];
+    const out = {};
+    for (const [i, p] of eff.params.entries()) {
+      const v = Array.isArray(given) ? given[i] : given?.[p.name];
+      if (typeof v === "number") out[p.name] = v;
+      else if (p.default !== null && p.default !== void 0) out[p.name] = p.default;
+      else return MISSING;
+    }
+    return out;
   }
   function runEffects(effects, ctx) {
     for (const eff of effects) {
-      ctx.pendingSituation = null;
+      ctx.params = eff.params ? bindParams(eff, ctx.part) : null;
+      if (ctx.params === MISSING) continue;
+      ctx.pendingCircumstance = null;
       if (eff.when && !eff.when(ctx)) continue;
       eff.apply(ctx);
-      ctx.pendingSituation = null;
+      ctx.pendingCircumstance = null;
       ctx.log.push({ checkpoint: eff.checkpoint, effect: eff.id, part: ctx.part?.name ?? null });
     }
   }
@@ -18329,20 +20304,72 @@ talent "Strong Minded" tier 2 {
     for (const c of counted) if ("set" in c) provided[c.stat] = Math.max(provided[c.stat] ?? -Infinity, c.set);
     Object.assign(s, provided);
     for (const c of counted) if ("delta" in c && s[c.stat] !== null && s[c.stat] !== void 0) s[c.stat] += c.delta;
+    Object.defineProperty(s, "_counted", { value: counted, enumerable: false });
     return s;
+  }
+  var MODIFIER_META = ["group", "arc", "min", "action", "gate", "toggle", "trigger", "receivers", "component", "range", "duration", "against", "shown"];
+  var isSituational = (m) => !!(m.action || m.gate || m.toggle || m.trigger || m.receivers || m.against || m.component || m.shown || m.typed && (m.typed.when || m.typed.for.kind !== "ship" || m.typed.target.kind !== "stat" || m.typed.dice || m.typed.per));
+  function moraleDamage(base, mods = []) {
+    const b = Math.max(0, Number(base) || 0);
+    const sum = mods.reduce((a, m) => a + (Number(m.delta) || 0), 0);
+    const mins = mods.map((m) => m.min).filter((x) => typeof x === "number");
+    const floor = mins.length ? Math.min(b, Math.max(...mins)) : 0;
+    return Math.max(b + sum, floor, 0);
+  }
+  function typedFields(typed, ship, seen) {
+    if (!typed.when) return { typed };
+    const state = { circumstances: ship.circumstances ?? ship.situations ?? [], toggles: ship.toggles ?? {}, damaged: ship.damaged ?? [] };
+    (function walk(c) {
+      for (const x of c.all ?? c.any ?? (c.not ? [c.not] : [])) walk(x);
+      if (c.toggle && !seen.some((t) => t.label === c.label)) seen.push({ label: c.label, id: c.toggle, default: !!c.default, value: evalCondition(c, state), rule: null });
+    })(typed.when);
+    return { typed, active: evalCondition(typed.when, state) };
+  }
+  var isComponentSource = (src) => !!(src.uid || src.fromComponent || src.kind === "component");
+  function sourceParts(ship) {
+    const plain = (name) => String(name ?? "").replace(/^component:/i, "").trim().toLowerCase();
+    const byUid = /* @__PURE__ */ new Map(), byName2 = /* @__PURE__ */ new Map(), out = /* @__PURE__ */ new Map(), nth = /* @__PURE__ */ new Map();
+    for (const p of ship.parts ?? []) {
+      if (p.uid && !byUid.has(p.uid)) byUid.set(p.uid, p);
+      if (p.isHull) continue;
+      const name = plain(p.name);
+      if (!byName2.has(name)) byName2.set(name, []);
+      byName2.get(name).push(p);
+    }
+    for (const src of (ship.modifierSources ?? []).filter(isComponentSource)) {
+      const key = JSON.stringify([plain(src.name), src.refs ?? [], src.text ?? null]);
+      const n = nth.get(key) ?? 0;
+      nth.set(key, n + 1);
+      const part = src.uid ? byUid.get(src.uid) : byName2.get(plain(src.name))?.[n];
+      if (part) out.set(src, part);
+    }
+    return out;
   }
   function shipModifiers(registry, ship, { index = null, system = "rt1" } = {}) {
     const idx = (index ?? indexShipRules(registry)).modifiers;
     const policy = policyFor(system).ship;
     const list = [];
+    const facts = ship.facts ?? shipFacts(registry, ship, { index, system });
+    const seen = [];
+    const from = sourceParts(ship);
     for (const src of ship.modifierSources ?? []) {
-      const ctx = new RollContext({ ship, system, part: src, declaredModifiers: [] });
+      const ctx = new RollContext({ rng: noDice, ship, system, part: src, declaredModifiers: [], facts, togglesSeen: seen });
       runEffects(idx.unbound, ctx);
       for (const ref of src.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
       const items = ctx.declaredModifiers;
+      const uid = from.get(src)?.uid;
       const entry = (text, its) => ({
         text,
-        parsed: its.map((x) => ({ stat: x.target, delta: x.delta, core: x.core, ...x.set !== null ? { set: x.set } : {} })),
+        parsed: its.map((x) => ({
+          stat: x.target,
+          delta: x.delta,
+          core: x.core,
+          ...x.set !== null ? { set: x.set } : {},
+          ...Object.fromEntries(MODIFIER_META.filter((k) => x[k] !== void 0 && x[k] !== null).map((k) => [k, x[k]])),
+          ...uid ? { uid } : {},
+          ...x.note ? { note: true } : {},
+          ...x.typed ? typedFields(x.typed, ship, seen) : {}
+        })),
         source: src.name,
         kind: src.kind,
         fromComponent: !!src.fromComponent
@@ -18361,34 +20388,109 @@ talent "Strong Minded" tier 2 {
     for (const m of list) {
       const src = m._src ?? m;
       for (const p of m.parsed) {
-        if (policy && policy.countsInTally(ship, src) && p.core && p.set === void 0) tally[p.core] = (tally[p.core] ?? 0) + p.delta;
+        if (policy && policy.countsInTally(ship, src) && p.core && p.set === void 0 && !isSituational(p)) {
+          const key = p.arc ? `${p.core}_${p.arc}` : p.core;
+          tally[key] = (tally[key] ?? 0) + p.delta;
+        }
         if (policy && policy.adjustsPower(src, { target: p.stat })) powerAdjustments.push({ source: String(m.source).split(": ").slice(1).join(": ") || m.source, delta: p.delta, text: m.text });
       }
       delete m._src;
     }
-    return { modifiers: list, tally, powerAdjustments };
+    return { modifiers: list, tally, powerAdjustments, facts, toggles: mergeToggles(facts.toggles, seen) };
   }
-  function shipFindings(registry, ship, { index = null, system = "rt1" } = {}) {
-    const idx = (index ?? indexShipRules(registry)).validate;
-    const ctx = new RollContext({ ship, system, part: null, findings: [] });
+  function shipFindings(registry, ship, { index = null, system = "rt1", facts = null } = {}) {
+    const all = index ?? indexShipRules(registry);
+    const idx = all.validate;
+    const own2 = !ship.facts && !facts;
+    const f = facts ?? ship.facts ?? shipFacts(registry, ship, { index: all, system });
+    const ctx = new RollContext({ rng: noDice, ship, system, part: null, findings: [], facts: f });
     (ship.parts ?? []).forEach((part, i) => {
       ctx.part = { ...part, index: part.index ?? i };
       for (const ref of part.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
     });
     ctx.part = null;
     runEffects(idx.unbound, ctx);
+    if (own2) ctx.findings.push(...builtInFindings(ship, f));
+    const told = /* @__PURE__ */ new Set();
+    for (const p of [...ship.parts ?? [], ...ship.modifierSources ?? []]) for (const ref of p.refs ?? []) {
+      const eff = all.params?.get(ref);
+      if (!eff || told.has(`${ref}|${p.name}`) || bindParams(eff, p) !== MISSING) continue;
+      told.add(`${ref}|${p.name}`);
+      ctx.findings.push({
+        kind: "keyword_parameter",
+        message: `${eff.keyword ?? eff.name}: needs a value for ${eff.params.filter((x) => x.default === null).map((x) => x.name).join(", ")}; ${p.name ?? "this part"} gives none, so the rule was skipped.`,
+        value: null,
+        expected: null,
+        field: eff.keyword ?? null,
+        source: eff.keyword ?? null,
+        part: p.name ?? null,
+        partIndex: p.index ?? null,
+        rule: eff.name
+      });
+    }
     return ctx.findings;
   }
-  function shipTotals(ship, powerAdjustments = []) {
+  function builtInFindings(ship, facts) {
+    const out = [];
+    const parts = (ship.parts ?? []).filter((p) => !p.isHull);
+    const disabled = (p) => p.working === false || !!p.disabled || ["unpowered", "damaged", "destroyed"].includes(String(p.state ?? "").toLowerCase());
+    for (const b of facts?.builtIns ?? []) {
+      const mine = parts.filter((p) => p.ref === b.ref);
+      const working = mine.filter((p) => !disabled(p)).length;
+      const label = b.name ?? mine[0]?.name ?? b.ref;
+      const who = b.source ? String(b.source).replace(/^Special rule: /, "") : "Built in";
+      if (working < b.count) {
+        out.push({
+          kind: "built_in",
+          message: `${who}: the hull comes with ${b.count} \xD7 ${label}${b.power != null ? ` (${b.power} Power each)` : ""}; this ship has ${working} working.`,
+          value: working,
+          expected: b.count,
+          field: label,
+          source: null,
+          part: null,
+          partIndex: null,
+          rule: b.rule ?? null
+        });
+      }
+      if (b.at?.length) {
+        const wrong = mine.filter((p) => !b.at.includes(String(p.location ?? "").toLowerCase()));
+        if (wrong.length) out.push({
+          kind: "built_in",
+          message: `${who}: ${label} belongs in the ${b.at.join(" / ")} slot${b.at.length > 1 ? "s" : ""}; fitted at ${wrong.map((p) => p.location || "\u2014").join(", ")}.`,
+          value: wrong.map((p) => p.location ?? null).join(", "),
+          expected: b.at.join(","),
+          field: `${label} slot`,
+          source: null,
+          part: null,
+          partIndex: null,
+          rule: b.rule ?? null
+        });
+      }
+    }
+    return out;
+  }
+  function shipTotals(ship, powerAdjustments = [], facts = null) {
     let usedS = 0, usedP = 0, gen = 0, unknown = 0, idle = 0;
-    for (const c of ship.loadout ?? []) {
-      if (c.isHull || c.option) continue;
-      if (c.powerGenerated != null) gen += c.powerGenerated;
-      else if (c.power != null) usedP += c.power;
-      if (c.space != null) usedS += c.space;
+    const adjustments = [];
+    const mods = (facts ?? ship.facts)?.componentModifiers ?? [];
+    (ship.loadout ?? []).forEach((c, i) => {
+      if (c.isHull || c.option) return;
+      const add = { power_generated: 0, power: 0, space: 0 };
+      for (const m of mods) {
+        if (!(m.field in add)) continue;
+        const hit = m.by === "ref" ? c.ref === m.sel : String(c.type ?? c.role ?? "").toLowerCase() === String(m.sel).toLowerCase();
+        if (!hit) continue;
+        if (m.field === "power_generated" && c.powerGenerated == null) continue;
+        if (m.field === "power" && (c.powerGenerated != null || c.power == null)) continue;
+        add[m.field] += Number(m.value) || 0;
+        adjustments.push({ index: i, field: m.field, delta: Number(m.value) || 0, source: m.source, rule: m.rule, text: m.text ?? null });
+      }
+      if (c.powerGenerated != null) gen += c.powerGenerated + add.power_generated;
+      else if (c.power != null) usedP += c.power + add.power;
+      if (c.space != null) usedS += c.space + add.space;
       if (c.space == null && c.power == null && c.powerGenerated == null) unknown += 1;
       if (c.drawsPower === false && c.power != null) idle += c.power;
-    }
+    });
     let total = ship.powerTotal != null ? ship.powerTotal : (gen || ship.powerTotalPrinted) ?? null;
     if (total != null && powerAdjustments.length) total += powerAdjustments.reduce((a, x) => a + x.delta, 0);
     return {
@@ -18398,24 +20500,30 @@ talent "Strong Minded" tier 2 {
       space_remaining: ship.spaceTotal != null ? ship.spaceTotal - usedS : null,
       power_remaining: total != null ? total - usedP : null,
       components_without_values: unknown,
-      power_idle: idle
+      power_idle: idle,
+      ...adjustments.length ? { component_adjustments: adjustments } : {}
     };
   }
   function buildShip(registry, ship, { index = null, system = "rt1", conditional = false } = {}) {
     const idx = index ?? indexShipRules(registry);
+    const facts = ship.facts ?? shipFacts(registry, ship, { index: idx, system });
+    const seen = [...facts.toggles ?? []];
     const stats = ship.hull?.stats ?? null;
     const base = { shields: null, morale: null, population: null };
     for (const k of BASE_STATS) base[k] = stats && typeof stats[k] === "number" ? stats[k] : null;
     const ctx = new RollContext({
+      rng: noDice,
       ship,
       system,
       shipStats: base,
       shipContributions: [],
       shipFolded: false,
       part: null,
-      collectConditional: conditional
+      collectConditional: conditional,
+      facts,
+      togglesSeen: seen
     });
-    runCheckpoint(registry, CHECKPOINTS.SHIP_BASE, ctx);
+    runCarried(idx.base, ship, ctx);
     for (const c of ctx.shipContributions.splice(0)) {
       if ("set" in c) base[c.stat] = c.set;
       else if (base[c.stat] !== null) base[c.stat] += c.delta;
@@ -18429,8 +20537,19 @@ talent "Strong Minded" tier 2 {
     ctx.collectConditional = false;
     const contributions = ctx.shipContributions;
     const derived = (line) => {
-      const d2 = new RollContext({ ship, system, shipStats: { ...line }, shipContributions: [], shipFolded: true, part: null });
-      runCheckpoint(registry, CHECKPOINTS.SHIP_DERIVED, d2);
+      const d2 = new RollContext({
+        rng: noDice,
+        ship,
+        system,
+        shipStats: { ...line },
+        shipContributions: [],
+        shipFolded: true,
+        part: null,
+        shipCounted: line._counted ?? [],
+        facts,
+        togglesSeen: seen
+      });
+      runCarried(idx.derived, ship, d2);
       return d2.shipStats;
     };
     const out = {
@@ -18440,9 +20559,13 @@ talent "Strong Minded" tier 2 {
       contributions,
       log: ctx.log
     };
-    if (ship.modifierSources) Object.assign(out, shipModifiers(registry, ship, { index: idx, system }));
-    if (ship.loadout) out.totals = shipTotals(ship, out.powerAdjustments ?? []);
-    out.findings = shipFindings(registry, ship, { index: idx, system });
+    const withFacts = ship.facts ? ship : { ...ship, facts };
+    if (ship.modifierSources) Object.assign(out, shipModifiers(registry, withFacts, { index: idx, system }));
+    if (ship.loadout) out.totals = shipTotals(ship, out.powerAdjustments ?? [], facts);
+    out.findings = shipFindings(registry, ship, { index: idx, system, facts: ship.facts ? null : facts });
+    if (!ship.facts) out.findings.push(...builtInFindings(ship, facts));
+    out.facts = facts;
+    out.toggles = mergeToggles(seen, out.toggles ?? []);
     return out;
   }
 
@@ -18456,7 +20579,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
 }
 
 <kind> "<name>" [tier N] {
-  meta { page <N> [ref "\u2026"] }     // optional \u2014 rule provenance (book page / cross-ref)
+  meta { page <N> [ref "\u2026"] }     // optional \u2014 rule provenance (book page / cross-ref); also phase "\u2026", always
   on <PIPELINE.>CHECKPOINT        // required \u2014 where the rule fires (bare = attack pipeline)
   priority <N>                    // optional \u2014 order within a checkpoint (default 0)
   replaces "<pkg>/<rule-id>"      // optional \u2014 layered override: drop the named rule
@@ -18488,6 +20611,9 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
         "Layered overrides (Phase 3): `replaces \"<package>/<rule-id>\"` drops the named rule's effects entirely when this rule's layer (custom rules) is active \u2014 the static, id-based successor to the runtime `suppress` (which remains for same-layer overrides like Overheats\u2192Jam).",
         'Levelled entries (Stage 1): qualities/talents/traits are canonically { name, level } objects internally; strings like "Proven (3)" or "Vengeful 9" are accepted at the API boundary and parsed once. Both forms work everywhere (has_quality, quality_level, bump_quality, \u2026).',
         'A rule may have several "when \u2026 then \u2026" branches; each is evaluated independently (compiles to its own effect, in order). A branch with no "when" is unconditional. Use this for stepped effects \u2014 e.g. Accurate adds one die at DoS\u22653 and a second only at DoS\u22655.',
+        'Action declarations: action "Name" { type <Type> [attack] [subtype <name>] [granted] [meta { page N }] [input component, target, weapon, number] [test "Skill" <expr> [with stat("\u2026")] [opposed "Skill" [with stat("\u2026")]]] [success then \u2026] [per degree then \u2026] [failure then \u2026] }. Only `type` is required. Types depend on the package\'s system (without one: rt1 for rules sent to /api/ship, dh2 elsewhere): Half, Full, Reaction, Free; rt1 and rt2 add Manoeuvre, Shooting, Extended. The later of two declarations with the same name in a rule set wins.',
+        "Effects in a roll_table row or an action's outcome lists are checked when the rules load, like a rule's: an unknown fact, function, slot or flag is an error, and `modify` and `note` are refused there.",
+        'meta { phase "PLAY" always }: a rule bound to a component runs in play even while that component does not work. The compiled effect carries `always: true`.',
         'Within a branch, several actions may be separated by ";". Multiple rules may share a file/snippet.'
       ]
     },
@@ -18508,18 +20634,22 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       { name: "EVASION", group: "Defensive reaction", summary: "Modifiers for a Dodge (Agility) evasion test in an Engagement (POST /api/resolve).", use: "Dodge bonuses from defender talents/conditions." },
       { name: "test.MODIFIERS", group: "Generic test pipeline", summary: "Accumulate modifiers before a GENERIC characteristic/skill test (the test.* pipeline behind /api/test). Gate on test_name, talents, conditions, circumstances.", use: "Test-affecting talents (e.g. Resistance), condition penalties on any test." },
       { name: "test.POST_ROLL", group: "Generic test pipeline", summary: "After a generic test resolves (roll/success/DoS known). May emit narrative effects or fail the result.", use: "Narrative riders on generic tests." },
-      { name: "upkeep.TURN_START", group: "Upkeep pipeline", summary: "Start of an actor's turn, run against the EncounterState (Phase 4). Rules read the actor's active conditions and declare damage/tests; the engine owns duration/decay/cooldown mechanics.", use: "On Fire (declare damage 1d10 per round)." },
-      { name: "upkeep.TURN_END", group: "Upkeep pipeline", summary: "End of an actor's turn. The Recharge cooldown clears here (mechanism).", use: "Toxified (Toughness test \u2192 1d10 damage on failure)." },
-      { name: "upkeep.ROUND_END", group: "Upkeep pipeline", summary: "End of the round. Durations tick down and expire; severities with `decay` reduce (Haywire Field) \u2014 engine mechanism.", use: "Round-scale condition riders." },
+      { name: "upkeep.ROUND_START", group: "Upkeep pipeline", summary: "Start of the round, for ships in play. A ship encounter's tick (/api/encounter/tick) is one round: ROUND_END, TURN_END, the countdown (durations, counters), ROUND_START, TURN_START, each for every ship. The tick of a character encounter has no such phase.", use: "Effects that repeat each round on a ship (a fire that spreads)." },
+      { name: "upkeep.TURN_START", group: "Upkeep pipeline", summary: "Start of an actor's turn (for a ship, the last step of the encounter's tick), run against the EncounterState (Phase 4). Rules read the actor's active conditions and declare damage/tests; the engine owns duration/decay/cooldown mechanics.", use: "On Fire (declare damage 1d10 per round)." },
+      { name: "upkeep.TURN_END", group: "Upkeep pipeline", summary: "End of an actor's turn; for a ship, the step of the encounter's tick after ROUND_END. The Recharge cooldown clears here (mechanism).", use: "Toxified (Toughness test \u2192 1d10 damage on failure)." },
+      { name: "upkeep.ROUND_END", group: "Upkeep pipeline", summary: "End of the round; the first step of a ship encounter's tick, whose countdown comes after TURN_END. Durations tick down and expire; severities with `decay` reduce (Haywire Field) \u2014 engine mechanism.", use: "Round-scale condition riders." },
       { name: "power.MODIFIERS", group: "Power pipeline", summary: "Before the Focus Power d100 (Phase 6, /api/power). The engine has already applied the \xB110-per-point psy-strength modifier and the power's difficulty; rules add modifiers or bonus rating (`set effective_psy_rating += \u2026`).", use: "Warp Conduit (+1d5 rating when pushing with Fate), situational Focus Power bonuses." },
       { name: "power.POST_ROLL", group: "Power pipeline", summary: "The Focus Power roll is known (roll/success/DoS, is_doubles) and the Phenomena decision is made (doubles, or anything but doubles when pushing). Rules may `flag phenomena` / `flag no_phenomena` and add `set phenomena_roll += \u2026`.", use: "Class modifiers (unbound +10), sustaining, Warp Lock (cancel + 1d5 to the Head)." },
       { name: "power.PHENOMENA", group: "Power pipeline", summary: "After the Table 6\u20132 roll (phenomena_roll). `flag reroll_phenomena` rolls again and keeps the lower; 75+ chains into Perils.", use: "Favoured by the Warp." },
       { name: "power.PERILS", group: "Power pipeline", summary: "After the Table 6\u20133 Perils of the Warp roll (perils_roll).", use: "Narrative riders on a Perils result." },
+      { name: "ship_build.HULL", group: "Ship build pipeline", summary: "First (R1, 2026-12-22): the declarations phase. Unbound HULL rules once, then the rules bound to each distinct ref the ship carries (parts and modifier sources), once. `declare builtin | counts_as | component_modifier | action | action_modifier` declare ship FACTS (shipFacts()) that every later phase reads: built-in components (with an automatic VALIDATE check), hull-class grants (class_granted), changes to other components' Power/Space (shipTotals), ship actions and their bonuses (/api/ship/action). toggle() registers the switches a rule reads. Rules bound by meta { ref } run only on ships that carry the ref \u2014 at every ship_build checkpoint.", use: "Cargo Hauler (two Main Cargo Holds built in), Battlecruiser (counts as a cruiser), Fiery Temperament (+2 Power from the Plasma Drive), Easy to Repair (+2 Hull Integrity on Extended Repairs)." },
       { name: "ship_build.BASE", group: "Ship build pipeline", summary: "Once per voidship, before its parts: base values every vessel has (`set morale = 100`). lib/ship-build.mjs (buildShip) runs the pipeline; it rolls no dice.", use: "Morale and Crew Population start at 100 (RT)." },
-      { name: "ship_build.COMPONENTS", group: "Ship build pipeline", summary: "Once per part (hull, component, upgrade, history) with the component scope bound (component.working, component.quality, component.variable, component.location). Only the rules whose meta { ref } the part carries run (plus rules with no ref). `set <stat> += n` contributes; `set <stat> = n` provides a value, the highest provided wins.", use: "Mark-201.b Auger Array (+5 Detection), Field Bracing (+2 Integrity per Power, max 6), void shield counts." },
+      { name: "ship_build.COMPONENTS", group: "Ship build pipeline", summary: "Once per part (hull, component, upgrade, history) with the component scope bound (component.working, component.craftsmanship, component.variable, component.location). Only the rules whose meta { ref } the part carries run (plus rules with no ref). `set <stat> += n` contributes; `set <stat> = n` provides a value, the highest provided wins.", use: "Mark-201.b Auger Array (+5 Detection), Field Bracing (+2 Integrity per Power, max 6), void shield counts." },
       { name: "ship_build.DERIVED", group: "Ship build pipeline", summary: 'After the fold, once per stat line (nominal and current): `set <stat> = \u2026` overwrites the folded value; stat("\u2026") reads it.', use: "House rules on the finished line (armour \u2212 12, shields \xD7 2) gated on ship.house_rules." },
       { name: "ship_build.MODIFIERS", group: "Ship build pipeline", summary: 'Once per modifier source (a rules text on the ship, with the component scope bound to the source): `declare modifier "target" n [core "stat"] [set n] [text "\u2026"]` adds entries to the ship\'s modifier list. shipModifiers() then tallies them and finds the Power adjustments per the system policy (POLICIES.rt1).', use: `"+10 to Ballistic Skill Tests", "the ship suffers \u22122 Power" (Wolf in Sheep's Clothing).` },
       { name: "ship_build.VALIDATE", group: "Ship build pipeline", summary: 'The checks: bound rules once per part carrying their ref (component scope), then unbound rules once for the ship. `declare finding "kind" <message> [value <expr>] [expected <expr>]` reports a problem; the consumer overlays the GM\'s decision.', use: "Lances in the prow on frigates; hull-class eligibility; weapon capacity; a missing essential; two Past Histories." },
+      { name: "ship_change.BEFORE", group: "Ship change pipeline", summary: "One change to a ship in play is known and not yet applied. Rules read the `change` scope and may intercept it: `cancel change`, `reduce change by n [min n]`, `set change = n`, `replace change with <effect>`. These verbs are a load-time error anywhere else.", use: "Armour against a kind of loss, immunity to a status." },
+      { name: "ship_change.AFTER", group: "Ship change pipeline", summary: "The change is applied. Rules raise further effects (lose, restore, component, set counter, apply_status, roll_on, require_test); crossed_below / crossed_above tell whether this change moved a pool across a value.", use: "A Hull Integrity loss that also costs crew; a status gained when Morale falls to 70." },
       { name: "power.EFFECT", group: "Power pipeline", summary: "The power resolves: success/DoS, opposed_won/opposed_dos for opposed powers, effective_psy_rating final. `set rider_dice += \u2026` rolls d10s of direct damage afterwards.", use: "Force weapon rider (+1d10 Energy per DoS on an opposed win, p.145)." }
     ],
     // Read-only variables usable in `when` predicates and action expressions.
@@ -18529,8 +20659,8 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     // Scoped-only bases (no unscoped form): reach them via <scope>.<name>.
     scopes: {
       names: SCOPE_NAMES,
-      summary: 'A fact/function may be read through a scope path \u2014 target.tb, weapon.pen, opposing_weapon.has_quality("Force"). The unscoped name is the attacker scope. Legacy prefixed names (target_sb, opposing_has_quality, \u2026) remain as aliases.',
-      scopedOnly: SCOPED_ONLY_DOCS
+      summary: 'A fact/function may be read through a scope path \u2014 target.tb, weapon.pen, opposing_weapon.has_quality("Force"). The unscoped name is the attacker scope. Legacy prefixed names (target_sb, opposing_has_quality, \u2026) remain as aliases. For a ship in play, `change` is the change in hand, `source` is the other ship (every ship.* fact, e.g. source.faction) and `relation` is where that ship lies.',
+      scopedOnly: [...SCOPED_ONLY_DOCS, ...SCOPED_ONLY_FUNCTION_DOCS]
     },
     // DERIVED from vocabulary.mjs (Stage 2 — single source), incl. legacy aliases.
     functions: FUNCTION_DOCS,
@@ -18545,10 +20675,29 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       { syntax: "declare test|status|table_roll|armour_damage|damage|event \u2026", at: "ON_HIT, POST_ROLL, upkeep.*, \u2026", summary: 'THE generic declaration namespace (Stage 3): alternative surface syntax for require_test / apply_status / roll_on / corrode / emit \u2014 plus `declare damage <expr> [, "reason"]` (Phase 4): direct damage against the actor, used by upkeep ticks (On Fire\'s 1d10/round).' },
       { syntax: "require_test \u2026 => damage <expr>", at: "ON_HIT, upkeep.*", summary: "On-fail damage follow-up (Phase 4): the expression (e.g. 1d10) rolls ONLY when the test fails \u2014 Toxified's end-of-turn Toughness test." },
       { syntax: 'require_test "Char" <expr> "text" avoids_hit', at: "ON_HIT", summary: "INVERTED stakes (Phase 5): a PASSED test negates the hit entirely (wounds voided) \u2014 Spray's Challenging (+0) Agility test." },
+      { syntax: "require_test \u2026 [=> \u2026] on_pass <action>; <action> \u2026", at: "ON_HIT, upkeep.*", summary: "What a PASSED test does. It comes last, and its list runs to the end of the clause. The declared test carries the list as `onPass` for the caller to run: a ship in play runs it, the attack flows and the upkeep tick do not. `modify` and `note` are refused in it." },
       { syntax: "declare smoke <radius> [duration <expr>]", at: "ON_HIT, ON_MISS", summary: "A smokescreen at the impact/scatter point (Smoke (X), p.149): radius in metres, duration in rounds (1d10+10). On a miss it lands at the scatter point without damage unless the weapon also detonates (Blast)." },
       { syntax: "declare scatter_hit <distance-expr>", at: "ON_HIT", summary: "This HIT scatters (Indirect (X), p.147): the engine rolls the Scatter Diagram direction and attaches {direction, distance} to the hit (distance clamped at 0, e.g. 1d10 \u2212 bs_bonus)." },
+      { syntax: 'declare builtin "<record id>" [count <expr>] [at "prow,port,\u2026"] [power <expr>] [space <expr>] [locked] [name "\u2026"] [text "\u2026"]', at: "ship_build.HULL", summary: "A component the hull comes with (its Space already in the hull's; power: per item). Matched on the record id, never the name. Brings an automatic check (kind built_in): that many working, in the slots named." },
+      { syntax: 'declare counts_as "<hull class>" [for "<component type>"] [text "\u2026"]', at: "ship_build.HULL", summary: 'The ship may use components of another hull class (all parts, or one type: Outfitted for War, "cruiser" for "Void Shields"). Read by class_granted() in the hull-class checks.' },
+      { syntax: 'modify <target> [+|-]<expr | dice> [for crew | role("id") | squadrons | allies(n) | enemies(n) | ships[(n)] | other_ships[(n)]] [per degree] [min <expr>] [arc "prow"] [group "\u2026"] [label "\u2026"] [text "\u2026"]', at: "ship_build.MODIFIERS", summary: 'A TYPED entry of the ship\'s modifier list. The target says what kind of number changes, with names from fixed lists and registers: stat("armour"), test("Skill"[, "Specialisation"]), action("ship action id"), attack("bs|damage|range|hits|crit|strength"[, "weapon type"]), achievement("objective"), loss("morale|population|integrity"[, "cause"]), table("id"), and incoming(<target>) for the same number on tests made against this ship. A wrong name is a compile error. In a branch that only modifies, the play conditions in `when` \u2014 aboard, in("circumstance"), toggle("id"), undamaged("bridge"), status("Name"), below("morale", 70), counter("name") >= 2 (any comparison with a plain number), arc("prow|port|starboard|aft") and within(5) (void units to the other ship) \u2014 are not tested while the ship is built: they are stored on the entry (typed.when) and tested when a roll is made (evalCondition / selectModifiers in lib/ship-build.mjs), which lists an entry apart as undecided when the state does not hold the answer; build-time facts joined with `and` still gate the branch. A die (1d5) is carried, never rolled. A stat() entry with no condition and no receiver counts in the tally like `declare modifier \u2026 core`. The entry also carries the older display fields (group, core, gate, toggle, receivers, against, action).' },
+      { syntax: 'keyword "Name" [(p [= default], \u2026)] [for hull | component | ship] { [meta {\u2026}] <statements> [on <checkpoint> [priority n] [when <predicate>] then <actions>] [example \u2026] }', at: "top level", summary: 'ONE definition of a keyword, bound to every part that carries it (meta ref; default "kw:<name-slug>"). It expands to ordinary rules, one per checkpoint: `modify` / `note` -> "<Name> (keyword modifiers)" at ship_build.MODIFIERS; a plain `modify stat("x") \xB1n` or `= n` (no play condition, receiver, arc or die) ALSO -> "<Name> (keyword stats)" at ship_build.COMPONENTS, so one statement feeds the stat line and the list; `builtin | counts_as | component_modifier | action | action_modifier \u2026` (as after `declare`) -> ship_build.HULL; `require <predicate> else "message" [kind "\u2026"] [field <expr>]` -> "<Name> (keyword check)" at ship_build.VALIDATE (a finding when it fails; `finding "kind" <message> \u2026` states a check in full, as after `declare`; slot("prow,dorsal"), hull_at_least("cruiser") and hull_at_most("frigate") check their names at compile time). `when <predicate> then a; b` gates the statements joined by ";". A parameter is a number the carrier supplies (part.params[ref] = [2] or { n: 2 }); a missing value with no default skips the rule and reports a keyword_parameter finding. `on <checkpoint> [priority n] [when <predicate>] then <actions>` is an event rule for a ship in play -> "<Name> (keyword event <n>)" at ship_change.BEFORE | ship_change.AFTER | upkeep.TURN_START | upkeep.TURN_END | upkeep.ROUND_START | upkeep.ROUND_END; it runs once for each working part that carries the keyword (meta { always }: working or not), `component this` is that part, and a parameter is a value in it (reduce change by n). In the play conditions of a `modify` a parameter cannot stand for the number. `example "label" [(args)] { given category|hull_class|faction|location|craftsmanship|type "\u2026" | variable n | house_rules | in "circumstance" | toggle "id" on|off | part "<record id>" [count n] [at "slot"]   expect stat("x") n | modify <target> n [for \u2026] | finding ["kind"] | no finding | builtin "<record id>" [count n] }` is a test the definition carries: runKeywordExamples(sources) (lib/keyword-examples.mjs) builds a small ship for each and reports. An example may also be played through the ship kernel: `given pool "morale" 75 | status "Crippled" | crew_rating 40, then apply <effect> | tick in the written order, dice "label" n   expect event lose|restore [<pool>] n | pool "morale" 72 | status "Shaken" | no status "Shaken" | fired | not fired` (tick: one round passes; fired: an event rule of this keyword ran). A pool the rules give no maximum starts at 100. It fails when a forced die is left over, when the kernel reports a finding it does not expect, or when an expectation cannot be checked.' },
+      { syntax: 'note "<text>" [label "\u2026"] [group "\u2026"]', at: "ship_build.MODIFIERS", summary: "Prose the ship sheet shows and nothing computes (a shown entry with no number)." },
+      { syntax: 'register <kind> { "id" [as "Label"] [default on|off] [reset round|never], \u2026 }', at: "top level", summary: 'The names typed modifiers may use. Kinds: skill, ship_action, objective, circumstance, toggle, table, weapon_type, loss_cause, role, counter, status. `reset` belongs to counters: back to 0 each round, or never (the default). Declarations of one kind merge across files (POST /api/ship checks every file against all of them and returns them as `registers`). A counter must be declared to be used; status names are checked once any status is declared, and the name in a typed modifier\'s status("\u2026") condition always.' },
+      { syntax: 'declare component_modifier type "<type>" | ref "<record id>" power_generated|power|space|capacity_percent <expr> [text "\u2026"]', at: "ship_build.HULL", summary: "A change to other components' numbers: power_generated (only parts that generate Power), power, space \u2014 counted in shipTotals (component_adjustments) \u2014 or capacity_percent (the consumer's torpedo magazine)." },
+      { syntax: 'declare action "<name>" [text "\u2026"]', at: "ship_build.HULL", summary: "A ship action the hull or a component grants (Harvest plasma); listed by the consumer." },
+      { syntax: 'declare action_modifier "<action>" <field> <expr> [text "\u2026"]', at: "ship_build.HULL", summary: "A bonus to a ship action's procedure (POLICIES.rt1.ship.actions, POST /api/ship/action): Extended Repairs hull_integrity 2 (Easy to Repair), test n." },
       { syntax: 'declare finding "kind" <message-expr> [value <expr>] [expected <expr>] [field <expr>] [source "citation"]', at: "ship_build.VALIDATE", summary: `Report a check the ship fails (field: what it is about, e.g. the location; source: the rule's citation) (slot, eligibility, capacity, essential_missing, complication_limit, \u2026): the message may join text and facts with +, e.g. ship.hull_record + " has " + capacity_at("prow") + " prow weapon slot(s)".` },
-      { syntax: 'declare modifier "target" <expr> [core "stat"] [set <expr>] [text "sentence"]', at: "ship_build.MODIFIERS", summary: "An entry of the ship's modifier list: what it modifies, by how much, the ship stat it counts toward (core), a value it provides (set), and the sentence it comes from. Consecutive entries with one sentence form one line." },
+      { syntax: 'declare modifier "target" <expr> [core "stat"] [set <expr>] [text "sentence"] [group "\u2026"] [arc "prow|port|starboard|aft"] [min <expr>] [action "\u2026"] [gate "circumstance"] [toggle "label"] [trigger "\u2026"] [receivers "\u2026"] [range <expr>] [duration <expr>] [component "type"] [against] [shown]', at: "ship_build.MODIFIERS", summary: `An entry of the ship's modifier list: what it modifies, by how much, the ship stat it counts toward (core), a value it provides (set), and the sentence it comes from. Consecutive entries with one sentence form one line. The other clauses (GM 2026-12-21) say where and when it applies and travel on the entry: group (the modifier group: Ship stats, Crew tests, Morale damage, \u2026), arc (an arc-only stat: totals as armour_prow \u2026), min (its own minimum, e.g. Morale damage "to a minimum of 1"), action (a Voidship Extended Action, Manoeuvre or Ramming/Boarding action), gate (a circumstance that must hold where it is applied, e.g. "Aboard"), toggle (offered as an opt-in toggle; GM can override), trigger (the programmatic condition that exposes the toggle, e.g. "Crippled"), receivers / range / duration (an aura on others), component (a component type it modifies), against (applies to tests made against this ship), shown (shown on the ship sheet, no number). An entry with action, gate, toggle, trigger, receivers, component, against or shown is situational: listed, never added to the stat tally.` },
+      { syntax: 'lose <pool> <expr> [cause "\u2026"]', at: "ship_change.AFTER, upkeep.*", summary: 'A ship in play loses points from a pool: integrity, population or morale. `cause` names why ("fire"), for typed modifiers and for change.cause. Like the four effects below it, it raises one record for the ship kernel to apply; the attack, test and power flows do not read it.' },
+      { syntax: "restore <pool> <expr>", at: "ship_change.AFTER, upkeep.*", summary: "A ship in play regains points in a pool." },
+      { syntax: "component <selector> becomes intact|unpowered|damaged|destroyed", at: "ship_change.AFTER, upkeep.*", summary: `Sets a component's state. The selector is chosen (the caller's input), this (the component the rule is bound to), struck (the one that was hit), random ["type"] (rolled over the working ones), named("\u2026") or of_type("\u2026") (the first whose whole name or type matches, case-blind). None matching is a finding and changes nothing.` },
+      { syntax: "component <selector> gains|loses on_fire|depressurised|disabled", at: "ship_change.AFTER, upkeep.*", summary: "Raises or lowers a component's flag, with the same selectors. A rule tells the two apart by change.gained." },
+      { syntax: 'set counter "name" (= | +=) <expr>', at: "ship_change.AFTER, upkeep.*", summary: 'Sets or adds to one of the ship\'s counters, declared with `register counter`; counter("name") reads it. A ship_change rule tells counters apart by change.kind == "counter" and change.to == "name".' },
+      { syntax: "cancel change", at: "ship_change.BEFORE", summary: "The change in hand does not happen." },
+      { syntax: "reduce change by <expr> [min <expr>]", at: "ship_change.BEFORE", summary: "Lowers the change in hand; `min` is the least that remains after this reduction. In one `then` list it acts after any `set change`, whatever the written order." },
+      { syntax: "set change = <expr>", at: "ship_change.BEFORE", summary: "Gives the change in hand this amount. In one `then` list it acts before every `reduce change`, whatever the written order." },
+      { syntax: "replace change with <effect>", at: "ship_change.BEFORE", summary: "Another effect happens instead: lose, restore, component, set counter, apply_status, clear_status, roll_on or require_test." },
       { syntax: 'add modifier "key" = <expr>', at: "MODIFIERS, DAMAGE_MODS", summary: "Add a named modifier (to-hit or damage) with the given value." },
       { syntax: 'set modifier "key" = <expr>', at: "MODIFIERS, DAMAGE_MODS", summary: "Set/overwrite a named modifier's value." },
       { syntax: 'cancel modifier "key"', at: "MODIFIERS, DAMAGE_MODS", summary: "Remove a named modifier entirely." },
@@ -18563,8 +20712,9 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       { syntax: 'emit "name", "text"', at: "POST_ROLL", summary: "Attach a named narrative effect (with optional description) to the result." },
       { syntax: 'suppress "Rule Name"', at: "any", summary: "Skip another rule by name for the rest of this checkpoint run (must run at lower priority than the target). E.g. Overheats suppresses the baseline Jam mechanic." },
       { syntax: 'require_test "Characteristic" <expr> "on-fail" [=> roll_on "Table" | => apply_status "Cond" [value/duration/location <expr>]]', at: "ON_HIT", summary: 'Declare a test the target must pass (modifier = expr) or suffer the on-fail consequence. Auto-rolled when enabled. The optional => follow-up on a FAILED test rolls a roll_table (Hallucinogenic) or applies a Condition with optional structured vars (Flame \u2192 On Fire duration "until extinguished").' },
-      { syntax: 'roll_on "Table Name" [+ <expr>] [area <expr>]', at: "ON_HIT, ON_MISS", summary: "Roll on a roll_table (defined with the roll_table block); the engine rolls its die (+ optional modifier), records the matching row, and applies any statuses it carries. Optional `area` surfaces a radius with the result (Haywire field area). Used by Haywire and by Blast (Scatter Diagram)." },
-      { syntax: 'apply_status "name" [value <expr>] [duration <expr>] [location <expr>] [, "reason"]', at: "ON_HIT", summary: "Apply a Condition to the target (e.g. Prone, Crippled) with optional structured variables \u2014 severity value (e.g. Crippling(X) \u2192 value X), duration in rounds, and hit location \u2014 plus an optional reason shown in the report." },
+      { syntax: 'roll_on "Table Name" [+ <expr>] [area <expr>] [row "Outcome text"]', at: "ON_HIT, ON_MISS", summary: 'Roll on a roll_table (defined with the roll_table block); the engine rolls its die (+ optional modifier), records the matching row, and applies any statuses it carries. Optional `area` surfaces a radius with the result (Haywire field area). Optional `row` names the outcome by its text (case-insensitive) instead of rolling; an unknown row is an error. A table row may also carry effects \u2014 5: "Sparks" then emit "Sparks" \u2014 returned with the result as `actions`; the attack, parry and power flows do not run them. Used by Haywire and by Blast (Scatter Diagram).' },
+      { syntax: 'apply_status "name" [value <expr>] [duration <expr>] [location <expr>] [, "reason"]', at: "ON_HIT", summary: 'Apply a Condition to the target (e.g. Prone, Crippled) with optional structured variables \u2014 severity value (e.g. Crippling(X) \u2192 value X), duration in rounds, and hit location \u2014 plus an optional reason shown in the report. On a ship in play a duration in words ("until extinguished") never counts down: the status stays until clear_status.' },
+      { syntax: 'clear_status "name"', at: "upkeep.*", summary: 'The actor loses the named Condition. The match is on the whole name, ignoring case, spaces, "-" and "_"; the tick reports a `cleared` event when there was one to remove.' },
       { syntax: "corrode <expr>", at: "ON_HIT", summary: "Corrosive: reduce the struck location's Armour Points by <expr> (cumulative across hits); any overflow beyond current AP \u2014 or all of it if unarmoured \u2014 is dealt to the target as wounds, ignoring Toughness." },
       { syntax: 'bump_quality "Name" by <expr>', at: "DAMAGE_POOL, PENETRATION", summary: "Increase an existing weapon quality's rating in place, e.g. Maximal raising Blast (3) \u2192 Blast (5). No-op if the weapon lacks the quality." },
       { syntax: 'add_quality "Name"', at: "any", summary: 'Grant the weapon a quality this shot (e.g. Maximal granting Recharge), so has_quality("Name") becomes true for later checkpoints. No-op if already present.' }
@@ -18572,6 +20722,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     expressions: [
       "Numbers: 10, 0, etc. Negatives via unary minus: -20.",
       "Dice literals: 1d10, 2d6 \u2014 rolled when the action runs, using the engine RNG.",
+      "Percentage chance: chance(25) rolls a d100 and is true on 25 or less, e.g. when chance(25) then \u2026.",
       "Arithmetic: + - * / with parentheses, e.g. (sb * 2) + 1.",
       'Facts and functions may appear in expressions, e.g. quality_level("Proven", 2).',
       "Strings use double or single quotes; booleans are true / false."
@@ -18637,7 +20788,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
         combat: { dualWielding: false, firingOffhand: false, firingBoth: false },
         modifiers: {},
         effects: [],
-        targetEffects: { tests: [], statuses: [], armour: [] },
+        targetEffects: { tests: [], statuses: [], armour: [], cleared: [] },
         declaredDamage: []
       });
       runCheckpoint(registry, checkpoint, ctx);
@@ -18645,12 +20796,18 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
         actor.wounds.taken += d2.amount;
         events.push({ actor: key, type: "damage", source: d2.source, amount: d2.amount, reason: d2.reason });
       }
+      for (const { status } of ctx.targetEffects.cleared) {
+        const kept = actor.conditions.filter((c) => normName(nameOf(c)) !== normName(status));
+        if (kept.length === actor.conditions.length) continue;
+        actor.conditions = kept;
+        events.push({ actor: key, type: "cleared", source: status });
+      }
       for (const t of ctx.targetEffects.tests) {
         const charKey = t.characteristic?.toLowerCase().startsWith("t") ? "t" : t.characteristic?.toLowerCase().startsWith("a") ? "ag" : t.characteristic?.toLowerCase().startsWith("w") ? "wp" : null;
         const target = charKey != null ? actor.stats.characteristics?.[charKey] ?? 0 : 0;
         const unnatural = charKey != null ? actor.stats.unnatural?.[charKey] ?? 0 : 0;
-        const tt = rollTest({ target, modifiers: { test: t.modifier }, label: `${t.characteristic} test (upkeep)`, unnatural }, rng);
-        const ev = { actor: key, type: "test", source: t.source, characteristic: t.characteristic, roll: tt.roll, threshold: tt.modifiedTarget, success: tt.success };
+        const tt = rollTest({ target, modifiers: { test: t.modifier }, label: `${t.characteristic} test (upkeep)`, unnatural, system: encounter.system ?? "dh2" }, rng);
+        const ev = { actor: key, type: "test", source: t.source, characteristic: t.characteristic, roll: tt.roll, threshold: tt.modifiedTarget, success: tt.success, dos: tt.dos, dof: tt.dof };
         if (!tt.success) {
           ev.outcome = t.onFail;
           if (typeof t.onFailDamage === "function") {
@@ -18726,6 +20883,1263 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     return out;
   }
 
+  // api/lib/kernel.mjs
+  var MAX_CHAIN_DEPTH = 8;
+  var MAX_RUN_EVENTS = 200;
+  var MAX_TICK_EVENTS = 5e3;
+  function createRun({ encounter, rules, rng = Math.random, system = "dh2", inputs = {}, relation = null, maxEvents = Infinity }) {
+    return { maxEvents, encounter: structuredClone(encounter), events: [], log: [], findings: [], undecided: [], rng, system, rules, inputs, relation, budget: { from: 0, where: {} } };
+  }
+  function startBudget(run, where = {}) {
+    run.budget = { from: run.events.length, where };
+  }
+  function runSpent(run) {
+    if (run.events.length < run.maxEvents) return false;
+    if (!run.stopped) run.findings.push({ kind: "event_limit", limit: run.maxEvents, scope: "tick", ...run.budget.where });
+    run.stopped = true;
+    return true;
+  }
+  function budgetSpent(run) {
+    if (runSpent(run)) return true;
+    if (run.events.length - run.budget.from < MAX_RUN_EVENTS) return false;
+    if (!run.budget.told) run.findings.push({ kind: "event_limit", limit: MAX_RUN_EVENTS, ...run.budget.where });
+    run.budget.told = true;
+    return true;
+  }
+  var isAmount = (n) => Number.isFinite(n) && n >= 0;
+  var isOpenEnded = (duration) => typeof duration === "string" && duration.trim() !== "" && Number.isNaN(Number(duration));
+  var own = (table, key) => table && Object.hasOwn(table, key) ? table[key] : void 0;
+  function depthUnder(run, parent) {
+    let depth = 0;
+    for (let id = parent; id !== null; id = run.events[id.slice(1) - 1]?.parent ?? null) depth += 1;
+    return depth;
+  }
+  function shipNow(actor) {
+    const { build } = actor;
+    if (!build) return null;
+    const broken = (build.parts ?? []).filter((p) => ["damaged", "destroyed"].includes(partState(p)));
+    const damaged = [...build.damaged ?? [], ...broken.flatMap((p) => [p.type ?? p.role, p.name])];
+    return {
+      ...build,
+      toggles: { ...build.toggles, ...actor.toggles },
+      conditions: [...build.conditions ?? [], ...(actor.statuses ?? []).map((s) => s.name)],
+      statuses: actor.statuses ?? [],
+      damaged: [...new Set(damaged.filter(Boolean).map((x) => String(x).trim().toLowerCase()))]
+    };
+  }
+  var circumstancesNow = (encounter, { build }) => [.../* @__PURE__ */ new Set([...encounter.environment?.circumstances ?? [], ...build?.circumstances ?? build?.situations ?? []])];
+  function relationNow(encounter, actorKey, otherKey, over) {
+    const declared = own(encounter.relations, `${actorKey}>${otherKey}`);
+    return declared || over ? { ...declared, ...over } : null;
+  }
+  function playState(encounter, actorKey, otherKey = null, over = null) {
+    const actor = encounter.actors[actorKey];
+    const relation = relationNow(encounter, actorKey, otherKey, over);
+    const ship = shipNow(actor);
+    const gained = actor.statuses ?? [];
+    const known = new Set(gained.map((s) => normName(s.name)));
+    const listed = shipConditions(ship).filter((name) => !known.has(normName(name))).map((name) => ({ name }));
+    return {
+      aboard: true,
+      circumstances: circumstancesNow(encounter, actor),
+      toggles: ship?.toggles ?? actor.toggles ?? {},
+      ...ship ? { damaged: ship.damaged } : {},
+      distance: relation?.range ?? null,
+      arc: relation?.arc ?? null,
+      statuses: [...gained, ...listed],
+      pools: actor.pools,
+      counters: actor.counters
+    };
+  }
+  function rolledModifier(entry, name, rng) {
+    const dice = entry.typed.dice;
+    if (!dice) return entry;
+    let sum = 0;
+    for (let i = 0; i < Math.min(dice.count, MAX_DICE); i++) sum += d(dice.sides, rng, `modifier:${name}`);
+    return { ...entry, delta: (dice.negative ? -sum : sum) + dice.bonus };
+  }
+  var effectName = (e) => e.name ?? e.pool ?? e.table ?? e.characteristic ?? e.selector?.name ?? e.selector?.type ?? e.selector?.by ?? null;
+  function chainStopped(run, actorKey, effect, chain) {
+    const finding = { kind: "chain_stopped", chain: [...chain], actor: actorKey, effect: effect.kind, name: effectName(effect) };
+    const key = JSON.stringify(finding);
+    if (!run.findings.some((f) => f.kind === "chain_stopped" && JSON.stringify(f) === key)) run.findings.push(finding);
+  }
+  function typedModifiers(run, actorKey, query, source) {
+    const { entries, min, undecided } = selectModifiers(run.rules.modifiersFor(actorKey, run.encounter), query, playState(run.encounter, actorKey, source, run.relation));
+    run.undecided.push(...undecided);
+    return { entries: entries.map((e) => rolledModifier(e, query.name, run.rng)), min, undecided };
+  }
+  var sumOf = (entries) => entries.reduce((sum, e) => sum + (Number(e.delta) || 0), 0);
+  function intercept(change, standing) {
+    if (change.set !== void 0) change.amount = change.set;
+    for (const { by, min } of change.reductions ?? []) {
+      change.amount = Math.max(change.amount - Math.max(0, by), Math.min(change.amount, Math.max(min ?? 0, standing)));
+    }
+    delete change.set;
+    delete change.reductions;
+  }
+  function kernelContext(run, actorKey, { source, change = null, part = null, args = null }) {
+    const actor = run.encounter.actors[actorKey];
+    const sourceActor = own(run.encounter.actors, source);
+    const inPlay = (a) => a?.build ? { ...shipNow(a), circumstances: circumstancesNow(run.encounter, a) } : null;
+    return new RollContext({
+      kernel: true,
+      raised: [],
+      effects: [],
+      findings: run.findings,
+      log: run.log,
+      rng: run.rng,
+      system: run.system,
+      actor,
+      statuses: actor.statuses,
+      circumstances: circumstancesNow(run.encounter, actor),
+      change,
+      part,
+      params: args,
+      ship: inPlay(actor),
+      sourceShip: inPlay(sourceActor),
+      // the `ship` and `source` scopes
+      relation: relationNow(run.encounter, actorKey, source, run.relation)
+    });
+  }
+  function runRules(run, checkpoint, actorKey, event, change, { source, chain, replaced, indirect, afterEach = () => {
+  } }) {
+    const fired = [], raised = [], ran = [];
+    let replacedBy = {};
+    const ctx = kernelContext(run, actorKey, { source, change });
+    const couldFire = (eff) => !eff.when || [0, 1 - Number.EPSILON].some((face) => eff.when({ ...ctx, rng: () => face }));
+    const effects = run.rules.bound(actorKey, run.encounter).filter((e) => e.checkpoint === checkpoint).sort((a, b) => a.priority - b.priority || (a._seq ?? 0) - (b._seq ?? 0));
+    const guarded = effects.map((eff) => ({
+      ...eff,
+      when: () => {
+        ctx.part = eff.part ?? null;
+        ctx.params = eff.args ?? null;
+        if (change?.cancelled || change?.replacement) return false;
+        const id = eff.qualifiedId;
+        if (!chain.includes(id)) return !eff.when || eff.when(ctx);
+        if ((indirect || id !== chain.at(-1)) && !replaced.includes(id) && couldFire(eff)) chainStopped(run, actorKey, event, [...chain, id]);
+        return false;
+      },
+      apply: () => {
+        eff.apply(ctx);
+        ran.push(eff.qualifiedId);
+        if (!fired.includes(eff.qualifiedId)) fired.push(eff.qualifiedId);
+        const from = { part: eff.part?.uid ?? null, args: eff.args ?? null };
+        for (const record of ctx.raised.splice(0)) raised.push({ record, by: eff.qualifiedId, ...from });
+        if (change?.replacement) replacedBy = from;
+        afterEach(change);
+      }
+    }));
+    const logged = run.log.length;
+    runCheckpoint({ at: () => guarded }, checkpoint, ctx);
+    run.log.slice(logged).forEach((entry, i) => {
+      entry.actor = actorKey;
+      entry.rule = ran[i];
+    });
+    for (const e of ctx.effects) run.log.push({ checkpoint, actor: actorKey, report: e.name, text: e.effect });
+    return { fired, raised, replacedBy };
+  }
+  function runUpkeep(run, checkpoint, actorKey, { source = null } = {}) {
+    startBudget(run, { actor: actorKey, checkpoint });
+    const { raised } = runRules(run, checkpoint, actorKey, null, null, { source, chain: [], replaced: [], indirect: false });
+    for (const { record, by, ...from } of raised) applyEffect(run, actorKey, record, { source, chain: [by], ...from });
+  }
+  function applyStatement(run, actorKey, action, label, { source = null } = {}) {
+    const ctx = kernelContext(run, actorKey, { source });
+    applyAction(action, ctx, { ruleName: label });
+    for (const record of ctx.raised) applyEffect(run, actorKey, record, { source });
+  }
+  function recordEvent(run, actorKey, kind, fields, { source, parent }) {
+    const event = { id: `e${run.events.length + 1}`, actor: actorKey, kind, ...fields, source, parent, cancelled: false, rules: [] };
+    run.events.push(event);
+    return event;
+  }
+  function resolveChange(run, actorKey, event, change, { apply, afterEach }, { source, chain, replaced, indirect }) {
+    const met = runRules(run, CHECKPOINTS.SHIP_CHANGE_BEFORE, actorKey, event, change, { source, chain, replaced, indirect, afterEach });
+    event.rules = met.fired;
+    let raised = met.raised.map((r) => ({ ...r, change }));
+    event.cancelled = !!(change.cancelled || change.replacement);
+    if (change.replacement) {
+      const replacement = applyEffect(run, actorKey, change.replacement, {
+        source,
+        parent: event.id,
+        chain: [...chain, ...met.fired],
+        replaced: [...replaced, ...met.fired],
+        ...met.replacedBy,
+        change
+      });
+      if (replacement) event.replacedBy = replacement.id;
+    }
+    const applied = event.cancelled ? null : apply(change);
+    if (applied) {
+      const then = runRules(run, CHECKPOINTS.SHIP_CHANGE_AFTER, actorKey, event, applied, { source, chain, replaced, indirect });
+      event.rules = [...event.rules, ...then.fired];
+      raised = [...raised, ...then.raised.map((r) => ({ ...r, change: applied }))];
+    }
+    for (const { record, by, ...from } of raised) applyEffect(run, actorKey, record, { source, parent: event.id, chain: [...chain, by], replaced, ...from });
+    return event;
+  }
+  function changePool(run, actorKey, effect, opts) {
+    const actor = run.encounter.actors[actorKey];
+    const pool = own(actor.pools, effect.pool);
+    if (typeof pool?.cur !== "number") {
+      run.findings.push({ kind: "no_pool", actor: actorKey, pool: effect.pool });
+      return null;
+    }
+    const losing = effect.kind === "lose";
+    const event = recordEvent(run, actorKey, effect.kind, {
+      pool: effect.pool,
+      requested: effect.amount,
+      amount: 0,
+      before: pool.cur,
+      after: pool.cur,
+      ...losing ? { cause: effect.cause ?? null } : {}
+    }, opts);
+    const badAmount = (amount) => {
+      run.findings.push({ kind: "bad_amount", actor: actorKey, pool: effect.pool, amount });
+      return event;
+    };
+    if (!isAmount(effect.amount)) return badAmount(effect.amount);
+    const change = { kind: effect.kind, pool: effect.pool, amount: effect.amount, cause: effect.cause ?? null };
+    let standing = 0;
+    if (losing) {
+      const { entries, min, undecided } = typedModifiers(run, actorKey, { kind: "loss", name: effect.pool, cause: effect.cause ?? void 0 }, opts.source);
+      change.amount = moraleDamage(effect.amount, entries);
+      standing = Math.min(effect.amount, min ?? 0);
+      if (undecided.length) event.undecided = undecided;
+    }
+    const apply = () => {
+      if (!isAmount(change.amount)) {
+        badAmount(change.amount);
+        return null;
+      }
+      const room = losing ? pool.cur : (pool.max ?? Infinity) - pool.cur;
+      event.amount = Math.min(change.amount, Math.max(0, room));
+      pool.cur += losing ? -event.amount : event.amount;
+      event.after = pool.cur;
+      return event.amount > 0 ? { kind: effect.kind, pool: effect.pool, amount: event.amount, cause: change.cause, before: event.before, after: event.after } : null;
+    };
+    return resolveChange(run, actorKey, event, change, { apply, afterEach: (c) => intercept(c, standing) }, opts);
+  }
+  var STATUS_FIELDS = ["name", "severity", "duration", "location"];
+  function changeStatus(run, actorKey, effect, opts) {
+    const actor = run.encounter.actors[actorKey];
+    const { kind, name } = effect;
+    if (typeof name !== "string" || !name.trim()) {
+      run.findings.push({ kind: "no_status_name", actor: actorKey, effect: kind });
+      return null;
+    }
+    const gaining = kind === "status";
+    const entry = { name, severity: effect.value ?? null, duration: effect.duration ?? null, ...effect.location != null ? { location: effect.location } : {} };
+    const isText = { location: (x) => typeof x === "string", duration: isOpenEnded };
+    const bad = (field) => !Number.isFinite(entry[field]) && !isText[field]?.(entry[field]);
+    for (const field of ["severity", "duration", "location"]) if ((entry[field] ?? null) !== null && bad(field)) {
+      run.findings.push({ kind: "bad_amount", actor: actorKey, status: name, field, amount: entry[field] });
+      return null;
+    }
+    const at = actor.statuses.findIndex((s) => normName(s.name) === normName(name));
+    const had = at >= 0, old = actor.statuses[at];
+    const event = recordEvent(run, actorKey, kind, { ...gaining ? { ...entry, reason: effect.reason ?? null } : { name }, had }, opts);
+    const change = { kind, to: name };
+    const apply = () => {
+      if (!had && gaining) actor.statuses.push(entry);
+      else if (had) actor.statuses.splice(at, 1, ...gaining ? [entry] : []);
+      const changed = gaining ? !had || STATUS_FIELDS.some((f) => (old[f] ?? null) !== (entry[f] ?? null)) : had;
+      if (changed && actor.build) run.rules.derive?.(run, actorKey, event);
+      return gaining === had ? null : { ...change };
+    };
+    return resolveChange(run, actorKey, event, change, { apply }, opts);
+  }
+  function changeCounter(run, actorKey, effect, opts) {
+    const { counters } = run.encounter.actors[actorKey];
+    const { name, value } = effect;
+    if (!run.rules.registers?.counter?.some((c) => c.id === name)) {
+      run.findings.push({ kind: "no_counter", actor: actorKey, counter: name });
+      return null;
+    }
+    if (!Number.isFinite(value)) {
+      run.findings.push({ kind: "bad_amount", actor: actorKey, counter: name, amount: value });
+      return null;
+    }
+    const before = own(counters, name) ?? 0;
+    const event = recordEvent(run, actorKey, "counter", { name, before, after: before }, opts);
+    const change = { kind: "counter", to: name };
+    const apply = () => {
+      event.after = effect.op === "+=" ? before + value : value;
+      counters[name] = event.after;
+      return event.after === before ? null : { ...change };
+    };
+    return resolveChange(run, actorKey, event, change, { apply }, opts);
+  }
+  var under = (opts, event) => ({ ...opts, parent: event.id, indirect: true, replaced: [] });
+  function runActions(run, actorKey, actions, event, opts, label) {
+    const part = run.encounter.actors[actorKey].build?.parts?.find((p) => p.uid === opts.part) ?? null;
+    for (const action of actions) {
+      const ctx = kernelContext(run, actorKey, { source: opts.source, change: opts.change, part, args: opts.args });
+      applyAction(action, ctx, { ruleName: label });
+      for (const e of ctx.effects) run.log.push({ event: event.id, actor: actorKey, report: e.name, text: e.effect });
+      for (const record of ctx.raised) applyEffect(run, actorKey, record, under(opts, event));
+    }
+  }
+  function rollOnTable(run, actorKey, effect, opts) {
+    const table = run.rules.registry.table(effect.table);
+    const row = effect.row ?? null, declared = effect.value ?? 0;
+    const refuse = (finding) => {
+      run.findings.push({ ...finding, actor: actorKey, table: effect.table });
+      return null;
+    };
+    if (!table) return refuse({ kind: "no_table" });
+    if (row !== null && !table.rows.some((r) => r.text.toLowerCase() === String(row).toLowerCase())) return refuse({ kind: "no_row", row });
+    if (!Number.isFinite(declared)) return refuse({ kind: "bad_amount", amount: declared });
+    const { entries, undecided } = row !== null ? { entries: [], undecided: [] } : typedModifiers(run, actorKey, { kind: "table", name: table.name }, opts.source);
+    const modifier = row !== null ? 0 : declared + sumOf(entries);
+    const { roll, text, statuses, actions } = resolveTable(table, run.rng, modifier, { row });
+    const event = recordEvent(run, actorKey, "table", {
+      table: table.name,
+      roll,
+      modifier,
+      text,
+      ...effect.area != null ? { area: effect.area } : {},
+      ...undecided.length ? { undecided } : {}
+    }, opts);
+    if (row === null && !table.rows.some((r) => r.text === text)) run.findings.push({ kind: "no_matching_row", actor: actorKey, table: table.name, roll });
+    for (const name of statuses) applyEffect(run, actorKey, { kind: "status", name }, under(opts, event));
+    runActions(run, actorKey, actions, event, opts, `table:${table.name}`);
+    return event;
+  }
+  function crewRating(run, actorKey, source) {
+    const { build } = run.encounter.actors[actorKey];
+    const base = build?.crewRating ?? build?.crew_rating ?? null;
+    if (!Number.isFinite(base)) return { rating: base, undecided: [] };
+    const { entries, undecided } = typedModifiers(run, actorKey, { kind: "stat", name: "crew_rating" }, source);
+    return { rating: base + sumOf(entries), undecided };
+  }
+  function takeTest(run, actorKey, effect, opts) {
+    const skill = effect.characteristic, declared = effect.value ?? 0;
+    if (!Number.isFinite(declared)) {
+      run.findings.push({ kind: "bad_amount", actor: actorKey, skill, amount: declared });
+      return null;
+    }
+    const seat = run.inputs.seatTarget ?? run.encounter.actors[actorKey].seats?.crew?.crew_rating ?? null;
+    const rated = seat === null ? crewRating(run, actorKey, opts.source) : null;
+    const given = rated ? rated.rating : seat;
+    if (given === null) run.findings.push({ kind: "no_test_target", actor: actorKey, skill });
+    const target = given ?? 0;
+    if (!Number.isFinite(target)) {
+      run.findings.push({ kind: "bad_amount", actor: actorKey, skill, field: "target", amount: target });
+      return null;
+    }
+    const [ship, crew] = ["ship", "crew"].map((receiver) => typedModifiers(run, actorKey, { kind: "test", name: skill, receiver }, opts.source));
+    const undecided = [...rated?.undecided ?? [], ...ship.undecided, ...crew.undecided];
+    const t = rollTest({ target, modifiers: { declared, ship: sumOf(ship.entries), crew: sumOf(crew.entries) }, system: run.system, label: `test:${skill}` }, run.rng);
+    const event = recordEvent(run, actorKey, "test", {
+      skill,
+      roll: t.roll,
+      target: t.target,
+      modifiers: t.modifiers,
+      modifiedTarget: t.modifiedTarget,
+      success: t.success,
+      dos: t.dos,
+      dof: t.dof,
+      outcome: t.success ? null : effect.onFail ?? null,
+      ...undecided.length ? { undecided } : {}
+    }, opts);
+    const unsupported = (followUp) => run.findings.push({ kind: "unsupported_follow_up", actor: actorKey, skill, followUp });
+    if (effect.avoidsHit) unsupported("avoids_hit");
+    if (t.success) runActions(run, actorKey, effect.onPass ?? [], event, opts, `on_pass:${skill}`);
+    else {
+      if (effect.onFailRollTable) applyEffect(run, actorKey, { kind: "table", table: effect.onFailRollTable }, under(opts, event));
+      if (effect.onFailApply) applyEffect(run, actorKey, { kind: "status", ...effect.onFailApply }, under(opts, event));
+      if (effect.onFailDamage) unsupported("damage");
+    }
+    return event;
+  }
+  var HANDLERS = { lose: changePool, restore: changePool, status: changeStatus, clear_status: changeStatus, counter: changeCounter, table: rollOnTable, test: takeTest };
+  function registerEffectKind(kind, handler) {
+    HANDLERS[kind] = handler;
+  }
+  function applyEffect(run, actorKey, effect, { source = null, parent = null, chain = [], replaced = [], part = null, args = null, change = null, indirect = false } = {}) {
+    if (!own(run.encounter.actors, actorKey)) throw new Error(`Unknown actor '${actorKey}'`);
+    const handler = own(HANDLERS, effect.kind);
+    if (!handler) {
+      run.findings.push({ kind: "unknown_effect", actor: actorKey, effect: effect.kind });
+      return null;
+    }
+    if (budgetSpent(run)) return null;
+    if (depthUnder(run, parent) >= MAX_CHAIN_DEPTH) {
+      chainStopped(run, actorKey, effect, chain);
+      return null;
+    }
+    return handler(run, actorKey, effect, { source, parent, chain, replaced, part, args, change, indirect });
+  }
+
+  // api/lib/ship-actor.mjs
+  var FLAG_FIELDS = { on_fire: "onFire", depressurised: "depressurised", disabled: "disabled" };
+  var PART_FIELDS = ["state", ...Object.values(FLAG_FIELDS)];
+  var isWorking = (part) => part.working !== false && !partDisabled(part);
+  var sameText = (a, b) => String(a ?? "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
+  function newShipActor(build, rulesEntry, { name, system = "dh2", houseRules, environment } = {}) {
+    const ship = structuredClone(build);
+    if (houseRules !== void 0) ship.houseRules = !!houseRules;
+    const seen = /* @__PURE__ */ new Set();
+    for (const p of ship.parts ?? []) {
+      if (!p.uid || seen.has(p.uid)) throw new Error(`Component '${p.name ?? ""}' needs a uid of its own (${p.uid ? `'${p.uid}' is taken` : "it has none"})`);
+      seen.add(p.uid);
+      if (p.working === false && !partDisabled(p)) p.disabled = true;
+    }
+    const actor = {
+      type: "ship",
+      name,
+      rules: "standard",
+      build: ship,
+      derived: null,
+      pools: Object.fromEntries(LOSS_POOLS.map((pool) => [pool, { cur: null, max: null }])),
+      components: {},
+      statuses: [],
+      counters: {},
+      toggles: {},
+      magazine: {},
+      squadrons: [],
+      seats: {}
+    };
+    return deriveActor(actor, rulesEntry, system, circumstancesNow({ environment }, actor));
+  }
+  function deriveActor(actor, rulesEntry, system = "dh2", circumstances = null) {
+    for (const part of actor.build.parts ?? []) {
+      const entry = own(actor.components, part.uid) ?? {};
+      for (const field of PART_FIELDS) if (field in entry) part[field] = entry[field];
+      if (partDisabled(part)) part.working = false;
+      else if ("state" in entry || "disabled" in entry) part.working = true;
+    }
+    const built = (ship) => buildShip(rulesEntry.registry, ship, { index: rulesEntry.index, system });
+    const now = { ...shipNow(actor), ...circumstances ? { circumstances } : {} };
+    const { current, modifiers = [], facts, findings } = built(now);
+    const { nominal } = built({ ...now, damaged: actor.build.damaged, conditions: actor.build.conditions, statuses: [] });
+    const linked = sourceParts(actor.build);
+    for (const src of actor.build.modifierSources ?? []) {
+      if (!isComponentSource(src) || linked.has(src)) continue;
+      findings.push({ kind: "modifier_source_unlinked", message: `${src.name}: no component of this ship has that name or uid, so its modifiers always count.`, source: src.name });
+    }
+    actor.derived = { nominal, current, modifiers, facts, findings };
+    for (const [name, pool] of Object.entries(actor.pools)) {
+      if (typeof nominal[name] !== "number") continue;
+      pool.max = Math.max(0, Math.min(nominal[name], current[name] ?? nominal[name]));
+      pool.cur = Math.min(pool.cur ?? pool.max, pool.max);
+    }
+    return actor;
+  }
+  function rederive(run, actorKey, event) {
+    const actor = run.encounter.actors[actorKey];
+    const before = Object.entries(actor.pools).map(([pool, { cur }]) => [pool, cur]);
+    deriveActor(actor, run.rules, run.system, circumstancesNow(run.encounter, actor));
+    for (const [pool, cur] of before) {
+      const after = actor.pools[pool].cur;
+      if (cur !== null && after !== cur) recordEvent(run, actorKey, "pool_capped", { pool, before: cur, after }, { source: event.source, parent: event.id });
+    }
+  }
+  function actorRules(rulesEntry, encounter) {
+    const inPlay = effectsForPhase(rulesEntry.registry.all(), "PLAY", { untagged: true });
+    return {
+      registry: rulesEntry.registry,
+      index: rulesEntry.index,
+      registers: rulesEntry.registers,
+      derive: rederive,
+      modifiersFor: (key, now = encounter) => {
+        const { build, derived } = now.actors[key];
+        const broken = new Set((build.parts ?? []).filter((p) => !isWorking(p)).map((p) => p.uid));
+        return derived.modifiers.filter((m) => !m.parsed.some((x) => broken.has(x.uid)));
+      },
+      bound: (key, now = encounter) => {
+        const { build } = now.actors[key];
+        const linked = sourceParts(build);
+        const reaches = (e, part) => e.always || isWorking(part);
+        const bind = (e, part, carrier = part) => {
+          const args = e.params ? bindParams(e, carrier) : null;
+          return args === MISSING ? [] : [{ ...e, part, args }];
+        };
+        return inPlay.flatMap((e) => {
+          if (!e.ref) return [e];
+          const carriers = (build.parts ?? []).filter((p) => p.refs?.includes(e.ref));
+          if (carriers.length) return carriers.filter((p) => reaches(e, p)).flatMap((part) => bind(e, part));
+          const partOf = (s) => linked.get(s) ?? s;
+          const source = (build.modifierSources ?? []).find((s) => s.refs?.includes(e.ref) && reaches(e, partOf(s)));
+          return source ? bind(e, partOf(source), source) : [];
+        });
+      }
+    };
+  }
+  function selectPart(run, actor, selector, carrier) {
+    const parts = (actor.build?.parts ?? []).filter((p) => !p.isHull);
+    const ofType = (p) => sameText(p.type ?? p.role, selector.type);
+    switch (selector?.by) {
+      case "chosen":
+        return parts.find((p) => p.uid === run.inputs.component);
+      case "this":
+        return parts.find((p) => p.uid === carrier);
+      case "named":
+        return parts.find((p) => sameText(p.name, selector.name));
+      case "of_type":
+        return parts.find(ofType);
+      case "random": {
+        const working = parts.filter((p) => isWorking(p) && (selector.type === void 0 || ofType(p)));
+        return working.length ? working[d(working.length, run.rng, "component:random") - 1] : void 0;
+      }
+      default:
+        return void 0;
+    }
+  }
+  function changeComponent(run, actorKey, effect, opts) {
+    const actor = run.encounter.actors[actorKey];
+    const { selector, state, flag } = effect;
+    const field = flag === void 0 ? "state" : own(FLAG_FIELDS, flag);
+    if (!field || field === "state" && !COMPONENT_STATES.includes(state)) {
+      run.findings.push({ kind: "bad_component_change", actor: actorKey, ...flag === void 0 ? { state } : { flag } });
+      return null;
+    }
+    const part = selectPart(run, actor, selector, opts.part);
+    if (!part) {
+      run.findings.push({ kind: "no_component", selector });
+      return null;
+    }
+    const from = field === "state" ? partState(part) : !!part[field];
+    const to = field === "state" ? state : !!effect.on;
+    const event = recordEvent(run, actorKey, "component", { uid: part.uid, name: part.name, ...flag === void 0 ? {} : { flag }, from, to }, opts);
+    const change = { kind: "component", ...flag === void 0 ? { to } : { flag, gained: to } };
+    const apply = () => {
+      actor.components[part.uid] = { ...own(actor.components, part.uid), [field]: to };
+      rederive(run, actorKey, event);
+      return from === to ? null : { ...change };
+    };
+    return resolveChange(run, actorKey, event, change, { apply }, opts);
+  }
+  registerEffectKind("component", changeComponent);
+
+  // api/lib/ship-encounter.mjs
+  var SHIP_ENCOUNTER_VERSION = 2;
+  var BASES = ["campaign", "book"];
+  var MAX_SHIPS = 50;
+  var MAX_EFFECTS = 200;
+  var isShipEncounter = (encounter) => encounter?.schemaVersion === SHIP_ENCOUNTER_VERSION || encounter?.kind === "encounter";
+  var fail = (message) => {
+    throw new Error(message);
+  };
+  var isObject = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
+  var isBlank2 = (x) => x === null || x === void 0;
+  var show = (x) => JSON.stringify(x) ?? String(x);
+  function objectAt(x, what) {
+    if (!isObject(x)) fail(`${what} must be an object (received ${show(x)?.slice(0, 80)})`);
+    return x;
+  }
+  function listAt(x, what) {
+    if (!Array.isArray(x)) fail(`${what} must be an array (received ${show(x)?.slice(0, 80)})`);
+    return x;
+  }
+  function atMost(n, most, what) {
+    if (n > most) fail(`${what} has ${n} entries (at most ${most})`);
+  }
+  function only(x, fields, what) {
+    const extra = Object.keys(objectAt(x, what)).find((k) => !fields.includes(k));
+    if (extra !== void 0) fail(`${what} has an unknown field '${extra}' (known: ${fields.join(", ")})`);
+    return x;
+  }
+  function numberAt(x, what, min = -Infinity) {
+    if (!Number.isFinite(x) || x < min) fail(`${what} must be a number${min > -Infinity ? `, ${min} or more` : ""} (received ${show(x)})`);
+    return x;
+  }
+  function nameAt(x, what) {
+    if (typeof x !== "string" || !x.trim()) fail(`${what} must be a name (received ${show(x)})`);
+    return x;
+  }
+  function oneOf(x, list, what) {
+    if (!list.includes(x)) fail(`${what}: unknown value ${show(x)} (one of: ${list.join(", ")})`);
+    return x;
+  }
+  var ASKED_BY = { has_circumstance: "circumstance", toggle: "toggle" };
+  function playNames(texts, registers) {
+    const names = Object.fromEntries(Object.entries(registers).map(([kind, entries]) => [kind, new Set(entries.map((e) => e.id))]));
+    for (const text of texts) {
+      const tokens = tokenize(text);
+      tokens.forEach((t, i) => {
+        if (t.type === "string" && tokens[i - 1]?.value === "(") names[own(ASKED_BY, tokens[i - 2]?.value)]?.add(t.value);
+      });
+    }
+    return names;
+  }
+  function registeredAt(entry, kind, name, what) {
+    nameAt(name, what);
+    if (!entry.names[kind] || entry.names[kind].has(name)) return name;
+    return fail(`${what}: "${name}" is not a registered ${kind} (known: ${entry.registers[kind].map((e) => e.id).join(", ")})`);
+  }
+  var MAX_CIRCUMSTANCES = 100;
+  function circumstancesOf(given, entry, what) {
+    atMost(listAt(given, what).length, MAX_CIRCUMSTANCES, what);
+    given.forEach((c, i) => registeredAt(entry, "circumstance", c, `${what}[${i}]`));
+    return [...new Set(given)];
+  }
+  function environmentOf(given, entry) {
+    const { circumstances = [] } = only(given ?? {}, ["circumstances"], "environment");
+    return { circumstances: circumstancesOf(circumstances, entry, "environment.circumstances") };
+  }
+  function relationOf(key, given, actors) {
+    const pair = key.split(">");
+    if (pair.length !== 2 || pair[0] === pair[1]) fail(`relations: '${key}' must name two ships as "a>b"`);
+    for (const k of pair) if (!own(actors, k)) fail(`relations['${key}']: unknown actor '${k}' (known: ${Object.keys(actors).join(", ")})`);
+    const what = `relations['${key}']`;
+    const { range = null, arc = null, facing = null } = only(given, ["range", "arc", "facing"], what);
+    if (range !== null) numberAt(range, `${what}.range`, 0);
+    for (const [field, side] of [["arc", arc], ["facing", facing]]) if (side !== null) oneOf(side, RELATION_ARCS, `${what}.${field}`);
+    return { range, arc, facing };
+  }
+  function seatOf(seat, holder, entry, what) {
+    if (seat !== "crew") registeredAt(entry, "role", seat, what);
+    return { crew_rating: numberAt(only(holder, ["crew_rating"], `${what}.${seat}`).crew_rating, `${what}.${seat}.crew_rating`) };
+  }
+  function toggleOf(id, on, entry, what) {
+    registeredAt(entry, "toggle", id, what);
+    return typeof on === "boolean" ? on : fail(`${what}.${id} must be true or false (received ${show(on)})`);
+  }
+  function sourceOf(source, encounter) {
+    if (isBlank2(source)) return null;
+    if (typeof source !== "string" || !own(encounter.actors, source)) fail(`source: unknown actor ${show(source)} (known: ${Object.keys(encounter.actors).join(", ")})`);
+    return source;
+  }
+  function actorAt(encounter, key) {
+    const actor = typeof key === "string" ? own(encounter.actors, key) : void 0;
+    return actor ?? fail(`Unknown actor ${show(key)} (known: ${Object.keys(encounter.actors).join(", ")})`);
+  }
+  function systemOf(system) {
+    if (typeof system !== "string" || !Object.hasOwn(POLICIES, system)) fail(`Unknown system ${show(system)} (one of: ${Object.keys(POLICIES).join(", ")})`);
+    return system;
+  }
+  function shipKeyAt(key, what) {
+    if (!/^[\w-]+$/.test(key) || key === "__proto__") fail(`${what}: the key '${key}' may hold only letters, digits, '_' and '-'`);
+  }
+  var NO_UIDS = ["__proto__", "constructor", "prototype"];
+  function checkBuild(build, what, entry) {
+    for (const field of ["conditions", "damaged"]) if (!isBlank2(build[field])) listAt(build[field], `${what}.${field}`).forEach((x, i) => nameAt(x, `${what}.${field}[${i}]`));
+    for (const field of ["circumstances", "situations"]) if (!isBlank2(build[field])) build[field] = circumstancesOf(build[field], entry, `${what}.${field}`);
+    for (const field of ["parts", "modifierSources"]) if (build[field] !== void 0) listAt(build[field], `${what}.${field}`).forEach((x, i) => objectAt(x, `${what}.${field}[${i}]`));
+    for (const field of ["parts", "modifierSources"]) for (const [i, { refs }] of (build[field] ?? []).entries()) {
+      const at = `${what}.${field}[${i}].refs`;
+      if (!isBlank2(refs)) listAt(refs, at).forEach((ref, j) => {
+        if (typeof ref !== "string") fail(`${at}[${j}] must be text (received ${show(ref)})`);
+      });
+    }
+    (build.parts ?? []).forEach(({ state }, i) => {
+      if (!isBlank2(state)) oneOf(typeof state === "string" ? state.toLowerCase() : state, COMPONENT_STATES, `${what}.parts[${i}].state`);
+    });
+    if (!isBlank2(build.toggles)) objectAt(build.toggles, `${what}.toggles`);
+    const rating = build.crewRating ?? build.crew_rating;
+    if (!isBlank2(rating)) numberAt(rating, `${what}.crewRating`);
+    const taken = /* @__PURE__ */ new Set();
+    for (const [i, { uid }] of (build.parts ?? []).entries()) {
+      if (isBlank2(uid) || uid === "") continue;
+      const at = `${what}.parts[${i}].uid`;
+      if (NO_UIDS.includes(nameAt(uid, at))) fail(`${at}: '${uid}' cannot be a uid`);
+      if (taken.has(uid)) fail(`${at}: '${uid}' is taken`);
+      taken.add(uid);
+    }
+  }
+  var DOCUMENT_FIELDS = ["schemaVersion", "kind", "system", "basis", "round", "dslKey", "environment", "relations", "actors"];
+  var SHIP_FIELDS = ["type", "name", "rules", "build", "derived", "pools", "components", "statuses", "counters", "toggles", "magazine", "squadrons", "seats", "generatedUids"];
+  var mapped = (map, what, read) => Object.fromEntries(Object.entries(objectAt(map, what)).map(([key, value]) => [key, read(key, value)]));
+  function readDocument(encounter, entry) {
+    only(encounter, DOCUMENT_FIELDS, "encounter");
+    systemOf(encounter.system);
+    oneOf(encounter.basis, BASES, "encounter.basis");
+    if (!Number.isInteger(encounter.round)) fail(`encounter.round must be a whole number (received ${show(encounter.round)})`);
+    atMost(Object.keys(objectAt(encounter.actors, "encounter.actors")).length, MAX_SHIPS, "encounter.actors");
+    for (const [key, actor] of Object.entries(encounter.actors)) {
+      shipKeyAt(key, "encounter.actors");
+      const at = `encounter.actors.${key}`;
+      if (objectAt(actor, at).type !== "ship") fail(`${at}: only ships take part in this encounter (type ${show(actor.type)})`);
+      only(actor, SHIP_FIELDS, at);
+      nameAt(actor.name, `${at}.name`);
+      checkBuild(objectAt(actor.build, `${at}.build`), `${at}.build`, entry);
+      (actor.build.parts ?? []).forEach((p, i) => nameAt(p.uid, `${at}.build.parts[${i}].uid`));
+      only(actor.pools, LOSS_POOLS, `${at}.pools`);
+      for (const name of LOSS_POOLS) {
+        const pool = only(actor.pools[name], ["cur", "max"], `${at}.pools.${name}`);
+        if (pool.max !== null) numberAt(pool.max, `${at}.pools.${name}.max`);
+        if (pool.max !== null || pool.cur !== null) numberAt(pool.cur, `${at}.pools.${name}.cur`, 0);
+      }
+      actor.components = mapped(actor.components, `${at}.components`, (uid, state) => {
+        partAt(actor, uid, `${at}.components`);
+        return componentEdit(objectAt(state, `${at}.components.${uid}`), `${at}.components.${uid}`);
+      });
+      actor.statuses = statusList(actor.statuses, entry, `${at}.statuses`);
+      actor.counters = mapped(actor.counters, `${at}.counters`, (id, n) => numberAt(n, `${at}.counters.${id}`));
+      actor.toggles = mapped(actor.toggles, `${at}.toggles`, (id, on) => toggleOf(id, on, entry, `${at}.toggles`));
+      actor.seats = mapped(actor.seats, `${at}.seats`, (seat, holder) => seatOf(seat, holder, entry, `${at}.seats`));
+      listAt(actor.generatedUids ?? [], `${at}.generatedUids`);
+    }
+    encounter.environment = environmentOf(encounter.environment, entry);
+    encounter.relations = mapped(encounter.relations ?? {}, "encounter.relations", (key, relation) => relationOf(key, relation, encounter.actors));
+  }
+  function runOver(encounter, { dslKey, entry }, options = {}) {
+    if (encounter?.schemaVersion !== SHIP_ENCOUNTER_VERSION || encounter.kind !== "encounter") fail(`encounter must be a ship encounter (schemaVersion ${SHIP_ENCOUNTER_VERSION}, kind "encounter"); /api/encounter/new makes one`);
+    const run = createRun({ ...options, encounter, rules: actorRules(entry, encounter), system: encounter.system });
+    readDocument(run.encounter, entry);
+    run.encounter.dslKey = dslKey;
+    for (const key of Object.keys(run.encounter.actors)) {
+      run.encounter.actors[key].derived = null;
+      rederive(run, key, NO_EVENT);
+    }
+    return run;
+  }
+  var NO_EVENT = { id: null, source: null };
+  var resultOf = ({ encounter, events, findings, undecided, log, rng }) => ({ encounter, events, findings, undecided, log, rollTrace: rng.trace, unused: rng.unused() });
+  function withUids(given, what, entry) {
+    const build = structuredClone(objectAt(given, what));
+    checkBuild(build, what, entry);
+    const taken = new Set((build.parts ?? []).map((p) => p.uid));
+    const generated = {};
+    let n = 0;
+    for (const part of build.parts ?? []) {
+      if (part.uid) continue;
+      do
+        n += 1;
+      while (taken.has(`p${n}`));
+      part.uid = `p${n}`;
+      generated[part.uid] = part.name ?? null;
+    }
+    return { build, generated };
+  }
+  var NEW_FIELDS = ["dsl", "dslKey", "system", "basis", "ships", "environment", "relations"];
+  function newShipEncounter(body, { dslKey, entry }) {
+    only(body, NEW_FIELDS, "the request");
+    const system = systemOf(body.system ?? "rt2");
+    const basis = oneOf(body.basis ?? "campaign", BASES, "basis");
+    const environment = environmentOf(body.environment, entry);
+    const ships = Object.entries(objectAt(body.ships, "ships"));
+    if (!ships.length) fail("ships must name at least one ship");
+    atMost(ships.length, MAX_SHIPS, "ships");
+    const encounter = { schemaVersion: SHIP_ENCOUNTER_VERSION, kind: "encounter", system, basis, round: 1, dslKey, environment, relations: {}, actors: {} };
+    const generatedUids = {};
+    for (const [key, ship] of ships) {
+      shipKeyAt(key, "ships");
+      only(ship, ["name", "build", "seats"], `ships.${key}`);
+      const { build, generated } = withUids(ship.build, `ships.${key}.build`, entry);
+      const name = isBlank2(ship.name) ? key : nameAt(ship.name, `ships.${key}.name`);
+      encounter.actors[key] = newShipActor(build, entry, { name, system, houseRules: basis === "campaign", environment });
+      encounter.actors[key].generatedUids = Object.keys(generated);
+      editMap(encounter.actors[key].seats, ship.seats ?? {}, `ships.${key}.seats`, (seat, holder) => seatOf(seat, holder, entry, `ships.${key}.seats`));
+      if (Object.keys(generated).length) generatedUids[key] = generated;
+    }
+    for (const [key, relation] of Object.entries(objectAt(body.relations ?? {}, "relations"))) encounter.relations[key] = relationOf(key, relation, encounter.actors);
+    return { dslKey, encounter, generatedUids };
+  }
+  var poolAt = (e, at) => oneOf(e.pool, LOSS_POOLS, `${at}.pool`);
+  var optionalNumber = (x, what, min) => {
+    if (!isBlank2(x)) numberAt(x, what, min);
+  };
+  var optionalDuration = (x, what, min) => {
+    if (!isOpenEnded(x)) optionalNumber(x, what, min);
+  };
+  var optionalText = (x, what) => {
+    if (!isBlank2(x) && typeof x !== "string") fail(`${what} must be text (received ${show(x)})`);
+  };
+  function statusAt(e, at, entry) {
+    registeredAt(entry, "status", e.name, `${at}.name`);
+    optionalNumber(e.value, `${at}.value`);
+    optionalDuration(e.duration, `${at}.duration`, 1);
+    if (!isBlank2(e.location) && typeof e.location !== "number") optionalText(e.location, `${at}.location`);
+  }
+  function tableAt(name, at, entry, row = null) {
+    const table = entry.registry.table(nameAt(name, at)) ?? fail(`${at}: unknown table "${name}" (known: ${entry.registry.tables().map((t) => t.name).join(", ") || "none"})`);
+    if (!isBlank2(row) && !table.rows.some((r) => r.text.toLowerCase() === String(row).toLowerCase())) fail(`${at}: table "${table.name}" has no row ${show(row)}`);
+  }
+  var SELECTORS = { chosen: [], this: [], struck: [], random: ["type"], named: ["name"], of_type: ["type"] };
+  var EFFECTS = {
+    lose: { fields: ["pool", "amount", "cause"], check(e, at) {
+      poolAt(e, at);
+      numberAt(e.amount, `${at}.amount`, 0);
+      optionalText(e.cause, `${at}.cause`);
+    } },
+    restore: { fields: ["pool", "amount"], check(e, at) {
+      poolAt(e, at);
+      numberAt(e.amount, `${at}.amount`, 0);
+    } },
+    component: { fields: ["selector", "state", "flag", "on"], check(e, at) {
+      const by = oneOf(objectAt(e.selector, `${at}.selector`).by, Object.keys(SELECTORS), `${at}.selector.by`);
+      only(e.selector, ["by", ...SELECTORS[by]], `${at}.selector`);
+      for (const field of SELECTORS[by]) if (by !== "random" || field in e.selector) nameAt(e.selector[field], `${at}.selector.${field}`);
+      if ("state" in e === "flag" in e) fail(`${at} must give either a state or a flag`);
+      if ("state" in e) oneOf(e.state, COMPONENT_STATES, `${at}.state`);
+      else oneOf(e.flag, Object.keys(FLAG_FIELDS), `${at}.flag`);
+      if ("state" in e ? "on" in e : typeof e.on !== "boolean") fail(`${at}.on must be true or false, and goes with a flag`);
+    } },
+    status: { fields: ["name", "value", "duration", "location", "reason"], check(e, at, entry) {
+      statusAt(e, at, entry);
+      optionalText(e.reason, `${at}.reason`);
+    } },
+    clear_status: { fields: ["name"], check(e, at, entry) {
+      registeredAt(entry, "status", e.name, `${at}.name`);
+    } },
+    counter: { fields: ["name", "op", "value"], check(e, at, entry) {
+      const known = (entry.registers?.counter ?? []).map((c) => c.id);
+      if (!known.includes(e.name)) fail(`${at}.name: ${show(e.name)} is not a registered counter (known: ${known.join(", ") || "none"})`);
+      if ("op" in e) oneOf(e.op, ["=", "+="], `${at}.op`);
+      numberAt(e.value, `${at}.value`);
+    } },
+    table: { fields: ["table", "value", "area", "row"], check(e, at, entry) {
+      tableAt(e.table, `${at}.table`, entry, e.row);
+      optionalNumber(e.value, `${at}.value`);
+      optionalNumber(e.area, `${at}.area`);
+    } },
+    test: { fields: ["characteristic", "value", "onFail", "onFailRollTable", "onFailApply"], check(e, at, entry) {
+      nameAt(e.characteristic, `${at}.characteristic`);
+      optionalNumber(e.value, `${at}.value`);
+      optionalText(e.onFail, `${at}.onFail`);
+      if (!isBlank2(e.onFailRollTable)) tableAt(e.onFailRollTable, `${at}.onFailRollTable`, entry);
+      if (!isBlank2(e.onFailApply)) statusAt(only(e.onFailApply, ["name", "value", "duration", "location"], `${at}.onFailApply`), `${at}.onFailApply`, entry);
+    } }
+  };
+  var EFFECT_RECORDS = Object.keys(EFFECTS);
+  var STATEMENT = "apply";
+  function readEffect(given, at, entry) {
+    if (typeof given === "string") {
+      let action;
+      try {
+        action = parseEffect(given);
+        const rule = { type: "Rule", kind: "ship", name: STATEMENT, on: CHECKPOINTS.UPKEEP_ROUND_END, branches: [{ when: null, actions: [action] }], line: 1, col: 1 };
+        const registers = new Registers().add({ registers: Object.entries(entry.registers ?? {}).map(([kind2, entries]) => ({ kind: kind2, entries })) });
+        compileRule(rule, null, registers);
+        checkPlayNames({ rules: [rule] }, registers);
+      } catch (err) {
+        fail(`${at} (${given}): ${err.message}`);
+      }
+      if (action.action === "roll_on") tableAt(action.table, at, entry, action.row);
+      if (action.onFailRollTable) tableAt(action.onFailRollTable, at, entry);
+      return (run, key, opts) => applyStatement(run, key, action, STATEMENT, opts);
+    }
+    const { kind } = objectAt(given, at);
+    const how = (typeof kind === "string" ? own(EFFECTS, kind) : null) ?? fail(`${at}: unknown kind of effect ${show(kind)} (one of: ${EFFECT_RECORDS.join(", ")})`);
+    only(given, ["kind", ...how.fields], at);
+    how.check(given, at, entry);
+    return (run, key, opts) => applyEffect(run, key, structuredClone(given), opts);
+  }
+  function inputsOf(given, actor) {
+    const inputs = only(given ?? {}, ["component", "seatTarget"], "inputs");
+    if (!isBlank2(inputs.component)) partAt(actor, inputs.component, "inputs.component");
+    optionalNumber(inputs.seatTarget, "inputs.seatTarget");
+    return { ...inputs };
+  }
+  function partAt(actor, uid, what) {
+    const parts = (actor.build.parts ?? []).filter((p) => !p.isHull);
+    return parts.find((p) => p.uid === uid) ?? fail(`${what}: '${actor.name}' has no component ${show(uid)} (known: ${parts.map((p) => p.uid).join(", ")})`);
+  }
+  function relationGiven(given, source, actorKey) {
+    if (isBlank2(given)) return null;
+    if (source === null || source === actorKey) fail("relation needs a source: another ship, whose key goes in `source`");
+    const { distance, arc } = only(given, ["distance", "arc"], "relation");
+    if (!isBlank2(distance)) numberAt(distance, "relation.distance", 0);
+    if (!isBlank2(arc)) oneOf(arc, RELATION_ARCS, "relation.arc");
+    return { ...isBlank2(distance) ? {} : { range: distance }, ...isBlank2(arc) ? {} : { arc } };
+  }
+  var APPLY_FIELDS = ["encounter", "actor", "source", "relation", "effects", "inputs", "dsl", "forcedRolls", "seed"];
+  function applyToShip(body, rules, rng) {
+    only(body, APPLY_FIELDS, "the request");
+    atMost(listAt(body.effects, "effects").length, MAX_EFFECTS, "effects");
+    const run = runOver(body.encounter, rules, { rng });
+    run.inputs = inputsOf(body.inputs, actorAt(run.encounter, body.actor));
+    const source = sourceOf(body.source, run.encounter);
+    run.relation = relationGiven(body.relation, source, body.actor);
+    const effects = body.effects.map((e, i) => readEffect(e, `effects[${i}]`, rules.entry));
+    startBudget(run);
+    for (const apply of effects) {
+      if (budgetSpent(run)) break;
+      apply(run, body.actor, { source });
+    }
+    return resultOf(run);
+  }
+  function editMap(map, edits, what, read) {
+    for (const [key, value] of Object.entries(objectAt(edits, what))) {
+      if (value === null) delete map[key];
+      else Object.defineProperty(map, key, { value: read(key, value), enumerable: true, configurable: true, writable: true });
+    }
+  }
+  function componentEdit(given, what) {
+    if (given === null) return Object.fromEntries(PART_FIELDS.map((f) => [f, f === "state" ? "intact" : false]));
+    const out = {};
+    for (const [field, value] of Object.entries(only(given, ["state", ...new Set(Object.entries(FLAG_FIELDS).flat())], what))) {
+      if (field === "state") oneOf(value, COMPONENT_STATES, `${what}.state`);
+      else if (typeof value !== "boolean") fail(`${what}.${field} must be true or false (received ${show(value)})`);
+      out[own(FLAG_FIELDS, field) ?? field] = value;
+    }
+    return out;
+  }
+  function statusList(given, entry, what = "statuses") {
+    const seen = /* @__PURE__ */ new Set();
+    return listAt(given, what).map((s, i) => {
+      const at = `${what}[${i}]`;
+      const { name, severity = null, duration = null, location, decay } = only(s, ["name", "severity", "duration", "location", "decay"], at);
+      statusAt({ name, location }, at, entry);
+      optionalDuration(duration, `${at}.duration`);
+      optionalNumber(severity, `${at}.severity`);
+      optionalNumber(decay, `${at}.decay`, 0);
+      if (seen.has(normName(name))) fail(`${at}: "${name}" is listed twice`);
+      seen.add(normName(name));
+      return { name, severity, duration, ...isBlank2(location) ? {} : { location }, ...isBlank2(decay) ? {} : { decay } };
+    });
+  }
+  function replaceBuild(run, key, given, entry) {
+    const actor = run.encounter.actors[key];
+    const { build, generated } = withUids(given, "build", entry);
+    const { system, basis, environment } = run.encounter;
+    const fresh = newShipActor(build, entry, { name: actor.name, system, houseRules: basis === "campaign", environment });
+    actor.build = fresh.build;
+    const aboard = new Set((build.parts ?? []).map((p) => p.uid).filter((uid) => !Object.hasOwn(generated, uid) && !actor.generatedUids?.includes(uid)));
+    actor.generatedUids = Object.keys(generated);
+    actor.components = Object.fromEntries(Object.entries(actor.components).filter(([uid]) => aboard.has(uid)));
+    for (const pool of LOSS_POOLS) if (actor.pools[pool].cur === null || fresh.pools[pool].max === null) actor.pools[pool] = fresh.pools[pool];
+    return generated;
+  }
+  var ACTOR_FIELDS = ["build", "toggles", "seats", "components", "pools", "statuses"];
+  var SET_FIELDS = ["encounter", "relations", "environment", "actor", ...ACTOR_FIELDS, "dsl"];
+  function setShipEncounter(body, rules) {
+    only(body, SET_FIELDS, "the request");
+    const { entry } = rules;
+    const run = runOver(body.encounter, rules);
+    const { encounter } = run;
+    const given = (field) => body[field] !== void 0;
+    let generated = null;
+    if (given("relations")) editMap(encounter.relations, body.relations, "relations", (key, r) => relationOf(key, r, encounter.actors));
+    if (given("environment")) encounter.environment = environmentOf(body.environment, entry);
+    const stale = new Set(given("environment") ? Object.keys(encounter.actors) : []);
+    const edits = ACTOR_FIELDS.filter(given);
+    if (edits.length && !given("actor")) fail(`actor must name the ship whose ${edits.join(", ")} to set`);
+    const actor = given("actor") ? actorAt(encounter, body.actor) : null;
+    if (edits.some((field) => field !== "seats" && field !== "pools")) stale.add(body.actor);
+    if (given("build")) generated = replaceBuild(run, body.actor, body.build, entry);
+    if (given("toggles")) editMap(actor.toggles, body.toggles, "toggles", (id, on) => toggleOf(id, on, entry, "toggles"));
+    if (given("components")) for (const [uid, edit] of Object.entries(objectAt(body.components, "components"))) {
+      partAt(actor, uid, "components");
+      actor.components[uid] = { ...own(actor.components, uid), ...componentEdit(edit, `components.${uid}`) };
+    }
+    if (given("statuses")) actor.statuses = statusList(body.statuses, entry);
+    for (const key of stale) rederive(run, key, NO_EVENT);
+    if (given("seats")) editMap(actor.seats, body.seats, "seats", (seat, holder) => seatOf(seat, holder, entry, "seats"));
+    if (given("pools")) for (const [name, edit] of Object.entries(only(body.pools, LOSS_POOLS, "pools"))) {
+      const pool = actor.pools[name];
+      const cur = numberAt(isObject(edit) ? only(edit, ["cur"], `pools.${name}`).cur : edit, `pools.${name}`, 0);
+      if (pool.max !== null && cur > pool.max) fail(`pools.${name}: ${cur} is above the ship's maximum of ${pool.max}`);
+      pool.cur = cur;
+    }
+    return { encounter, events: run.events, ...generated && Object.keys(generated).length ? { generatedUids: { [body.actor]: generated } } : {} };
+  }
+  function ageStatuses(run, key, held) {
+    const actor = run.encounter.actors[key];
+    const record = (kind, fields) => recordEvent(run, key, kind, fields, { source: null, parent: null });
+    let last = null, changed = false;
+    actor.statuses = actor.statuses.filter((s) => {
+      if (!held.has(s)) return true;
+      if (typeof s.duration === "number") {
+        changed = true;
+        s.duration -= 1;
+        if (s.duration <= 0) {
+          last = record("expired", { name: s.name, reason: "duration" });
+          return false;
+        }
+      }
+      if (typeof s.decay === "number" && s.decay > 0 && typeof s.severity === "number") {
+        changed = true;
+        const before = s.severity;
+        s.severity -= s.decay;
+        if (s.severity <= 0) {
+          last = record("expired", { name: s.name, reason: "decay" });
+          return false;
+        }
+        last = record("decayed", { name: s.name, before, after: s.severity });
+      }
+      return true;
+    });
+    if (changed) rederive(run, key, last ?? NO_EVENT);
+  }
+  function resetCounters(run, key) {
+    const { counters } = run.encounter.actors[key];
+    for (const { id, reset } of run.rules.registers?.counter ?? []) {
+      const before = reset === "round" ? own(counters, id) : 0;
+      if (!before) continue;
+      counters[id] = 0;
+      recordEvent(run, key, "counter_reset", { name: id, before, after: 0 }, { source: null, parent: null });
+    }
+  }
+  var TICK_FIELDS = ["encounter", "phase", "source", "dsl", "forcedRolls", "seed"];
+  function tickShipEncounter(body, rules, rng) {
+    only(body, TICK_FIELDS, "the request");
+    if (!isBlank2(body.phase) && body.phase !== "ROUND_END") fail(`phase ${show(body.phase)}: a ship encounter ticks a whole round (leave phase out, or send ROUND_END)`);
+    const run = runOver(body.encounter, rules, { rng, maxEvents: MAX_TICK_EVENTS });
+    const ships = Object.keys(run.encounter.actors);
+    const source = sourceOf(body.source, run.encounter);
+    const held = new Set(Object.values(run.encounter.actors).flatMap((actor) => actor.statuses));
+    const step = (checkpoint) => {
+      for (const key of ships) if (!runSpent(run)) runUpkeep(run, checkpoint, key, { source });
+    };
+    step(CHECKPOINTS.UPKEEP_ROUND_END);
+    step(CHECKPOINTS.UPKEEP_TURN_END);
+    if (run.stopped) return resultOf(run);
+    for (const key of ships) {
+      ageStatuses(run, key, held);
+      resetCounters(run, key);
+    }
+    run.encounter.round += 1;
+    step(CHECKPOINTS.UPKEEP_ROUND_START);
+    step(CHECKPOINTS.UPKEEP_TURN_START);
+    return resultOf(run);
+  }
+
+  // api/lib/scenario.mjs
+  var SCENARIO_SCHEMA = "ship-scenario/1";
+  var MAX_SCENARIO_STEPS = 200;
+  var MAX_SCENARIO_EVENTS = 2e4;
+  var MAX_PATH_VISITS = 1e6;
+  var MAX_EXPECTED = 200;
+  var MAX_PATH = 200;
+  var MAX_SEGMENTS = 20;
+  var MAX_FAILURES = 50;
+  var FIELDS = ["schema", "title", "cites", "system", "basis", "rules", "ships", "setup", "steps"];
+  var STEPS = { set: ["set"], apply: ["apply", "effects", "source", "relation", "inputs", "dice", "expect"], tick: ["tick", "source", "dice", "expect"] };
+  var LISTS = ["events", "fired", "not_fired", "findings"];
+  var isObject2 = (x) => x !== null && typeof x === "object";
+  var cut = (text, most = 100) => text.length > most ? `${text.slice(0, most)}\u2026` : text;
+  function keysOf(x, lists) {
+    if (!lists.has(x)) lists.set(x, Object.keys(x));
+    return lists.get(x);
+  }
+  function jsonStart(x, room, lists) {
+    if (typeof x === "string") return JSON.stringify(x.slice(0, room + 1));
+    if (!isObject2(x)) return JSON.stringify(x) ?? String(x);
+    const [open, close] = Array.isArray(x) ? "[]" : "{}";
+    let out = open;
+    for (const key of keysOf(x, lists)) {
+      if (out.length > room) break;
+      out += `${out === open ? "" : ","}${Array.isArray(x) ? "" : `${jsonStart(key, room, lists)}:`}`;
+      out += jsonStart(x[key], Math.max(0, room - out.length), lists);
+    }
+    return out + close;
+  }
+  var show2 = (x, lists = /* @__PURE__ */ new WeakMap()) => cut(jsonStart(x, 200, lists), 200);
+  var notEmpty = (x, what) => {
+    if (!Object.keys(x).length) fail(`${what} is empty and checks nothing`);
+  };
+  function textsAt(given, what) {
+    listAt(given, what).forEach((x, i) => {
+      if (typeof x !== "string") fail(`${what}[${i}] must be text (received ${show2(x)})`);
+    });
+    return given;
+  }
+  function checkDice(dice, what) {
+    for (const [label, faces] of Object.entries(objectAt(dice, what))) {
+      const at = `${what}.${label}`;
+      if (Array.isArray(faces) && !faces.length) fail(`${at} is empty`);
+      for (const [i, face] of [faces].flat().entries()) {
+        if (!Number.isInteger(face) || face < 1) fail(`${at}${Array.isArray(faces) ? `[${i}]` : ""} must be a whole number, 1 or more (received ${show2(face)})`);
+      }
+    }
+  }
+  function checkExpect(expect, what) {
+    objectAt(expect, what);
+    for (const field of LISTS) {
+      if (expect[field] === void 0) continue;
+      const at = `${what}.${field}`;
+      notEmpty(listAt(expect[field], at), at);
+      atMost(expect[field].length, MAX_EXPECTED, at);
+      expect[field].forEach((x, i) => {
+        if (field === "events") notEmpty(objectAt(x, `${at}[${i}]`), `${at}[${i}]`);
+        else nameAt(x, `${at}[${i}]`);
+      });
+    }
+    const paths = Object.keys(expect).filter((key) => !LISTS.includes(key));
+    if (paths.length > MAX_EXPECTED) fail(`${what} has ${paths.length} paths (at most ${MAX_EXPECTED})`);
+    for (const path of paths) {
+      if (path.length > MAX_PATH) fail(`${what}: the path "${cut(path)}" has ${path.length} characters (at most ${MAX_PATH})`);
+      const n = path.split(".").length;
+      if (n > MAX_SEGMENTS) fail(`${what}: the path "${cut(path)}" has ${n} segments (at most ${MAX_SEGMENTS})`);
+    }
+  }
+  function checkStep(step, what) {
+    const kinds = Object.keys(STEPS).filter((kind2) => kind2 in objectAt(step, what));
+    if (kinds.length !== 1) fail(`${what} must be one of ${Object.keys(STEPS).join(", ")} (received the fields: ${Object.keys(step).join(", ")})`);
+    const [kind] = kinds;
+    only(step, STEPS[kind], what);
+    if (kind === "set") {
+      for (const field of ["encounter", "dsl"]) if (field in objectAt(step.set, `${what}.set`)) fail(`${what}.set cannot hold '${field}'`);
+    }
+    if (kind === "apply") {
+      nameAt(step.apply, `${what}.apply`);
+      listAt(step.effects, `${what}.effects`);
+    }
+    if (kind === "tick" && step.tick !== true) fail(`${what}.tick must be true (received ${show2(step.tick)})`);
+    if (step.dice !== void 0) checkDice(step.dice, `${what}.dice`);
+    if (step.expect !== void 0) checkExpect(step.expect, `${what}.expect`);
+  }
+  function checkScenario(scenario) {
+    objectAt(scenario, "scenario");
+    if (scenario.schema !== SCENARIO_SCHEMA) fail(`scenario.schema: unknown schema ${show2(scenario.schema)} (this engine runs ${SCENARIO_SCHEMA})`);
+    only(scenario, FIELDS, "scenario");
+    nameAt(scenario.title, "scenario.title");
+    listAt(scenario.cites, "scenario.cites").forEach((x, i) => nameAt(x, `scenario.cites[${i}]`));
+    textsAt(scenario.rules, "scenario.rules");
+    objectAt(scenario.ships, "scenario.ships");
+    const n = ["setup", "steps"].reduce((sum, list) => sum + listAt(scenario[list], `scenario.${list}`).length, 0);
+    if (n > MAX_SCENARIO_STEPS) fail(`scenario has ${n} steps, the setup included (at most ${MAX_SCENARIO_STEPS})`);
+    for (const list of ["setup", "steps"]) scenario[list].forEach((step, i) => checkStep(step, `scenario.${list}[${i}]`));
+  }
+  function matches(expected, actual, partly, lists) {
+    if (!isObject2(expected) || !isObject2(actual)) return expected === actual;
+    if (Array.isArray(expected) !== Array.isArray(actual)) return false;
+    const keys = keysOf(expected, lists);
+    if ((!partly || Array.isArray(expected)) && keys.length !== keysOf(actual, lists).length) return false;
+    return keys.every((key) => Object.hasOwn(actual, key) && matches(expected[key], actual[key], partly, lists));
+  }
+  function valueAt(node, path, visits) {
+    if (!isObject2(node) || visits.spent) return null;
+    if (visits.n >= MAX_PATH_VISITS) {
+      visits.spent = true;
+      return null;
+    }
+    visits.n += 1;
+    for (let end = path.length; end >= 0; end = end > 0 ? path.lastIndexOf(".", end - 1) : -1) {
+      const key = path.slice(0, end);
+      if (!Object.hasOwn(node, key)) continue;
+      const found = end < path.length ? valueAt(node[key], path.slice(end + 1), visits) : node[key] === void 0 ? null : { value: node[key] };
+      if (found) return found;
+    }
+    return null;
+  }
+  var inEncounter = (encounter, path, visits) => valueAt(encounter.actors, path, visits) ?? valueAt(encounter, path, visits);
+  function pathFailures(paths, encounter, { visits, lists }) {
+    const out = [];
+    for (const [path, want] of Object.entries(paths)) {
+      const at = inEncounter(encounter, path, visits);
+      if (visits.spent) break;
+      if (!at) out.push(`${path}: no such path in the encounter`);
+      else if (!matches(want, at.value, false, lists)) out.push(`${path}: expected ${show2(want, lists)}, got ${show2(at.value, lists)}`);
+    }
+    return out;
+  }
+  function eventFailures(expected, events, lists) {
+    const out = [];
+    let from = 0;
+    for (const [i, want] of expected.entries()) {
+      const at = events.findIndex((e, k) => k >= from && matches(want, e, true, lists));
+      if (at < 0) out.push(`events[${i}]: no event ${from ? `after ${events[from - 1].id} ` : ""}matches ${show2(want, lists)}`);
+      else from = at + 1;
+    }
+    return out;
+  }
+  function rulesInPlay(dslKey) {
+    const ids = /* @__PURE__ */ new Map(), names = /* @__PURE__ */ new Set();
+    for (const e of effectsForPhase(shipRuleSet(dslKey).registry.all(), "PLAY", { untagged: true })) {
+      if (!/^(ship_change|upkeep)\./.test(e.checkpoint)) continue;
+      names.add(e.name);
+      for (const name of [e.name, e.ruleId, e.qualifiedId]) ids.set(name, (ids.get(name) ?? /* @__PURE__ */ new Set()).add(e.qualifiedId));
+    }
+    const known = [...names].slice(0, 20).map((name) => cut(name)).join(", ") || "none";
+    return { ids, known: names.size > 20 ? `${known} \u2026 and ${names.size - 20} more` : known };
+  }
+  function firedFailures(field, names, inPlay, ran) {
+    return names.flatMap((name) => {
+      const ids = inPlay.ids.get(name);
+      if (!ids) return [`${field}: no rule in play is named "${cut(name)}" (known: ${inPlay.known})`];
+      const fired = [...ids].some((id) => ran.has(id));
+      if (fired === (field === "fired")) return [];
+      return [`${field}: "${cut(name)}" ${fired ? "fired" : "did not fire"}`];
+    });
+  }
+  function check({ events: wanted = [], fired = [], not_fired = [], findings = [], ...paths }, { encounter, events, log, findings: found }, inPlay, run) {
+    const kinds = new Set(found.map((f) => f.kind)), ran = new Set(log.map((entry) => entry.rule));
+    return {
+      checked: wanted.length + fired.length + not_fired.length + findings.length + Object.keys(paths).length,
+      failures: [
+        ...eventFailures(wanted, events, run.lists),
+        ...firedFailures("fired", fired, inPlay, ran),
+        ...firedFailures("not_fired", not_fired, inPlay, ran),
+        ...findings.filter((kind) => !kinds.has(kind)).map((kind) => `findings: no "${cut(kind)}" (found: ${[...kinds].join(", ") || "none"})`),
+        ...pathFailures(paths, encounter, run)
+      ]
+    };
+  }
+  function firstOf(failures) {
+    const more = failures.length - MAX_FAILURES;
+    return more > 0 ? [...failures.slice(0, MAX_FAILURES), `\u2026 and ${more} more failure${more === 1 ? "" : "s"}`] : failures;
+  }
+  function requestOf(step, encounter, seed) {
+    if ("set" in step) return ["/api/encounter/set", { ...step.set, encounter }];
+    const { source, relation, inputs, effects, dice } = step;
+    const common = { encounter, source, forcedRolls: dice ?? {}, seed };
+    return "tick" in step ? ["/api/encounter/tick", common] : ["/api/encounter/apply", { ...common, actor: step.apply, effects, relation, inputs }];
+  }
+  function takeFaces(left, rollTrace) {
+    for (const { label } of rollTrace) if (own(left, label)) left[label].shift();
+    for (const label of Object.keys(left)) if (!left[label].length) delete left[label];
+  }
+  function runScenario(scenario, { rules = [], detail, dice = {}, rulesRan = false } = {}) {
+    if (detail !== void 0 && detail !== "full") fail(`detail: unknown value ${show2(detail)} ("full", or left out)`);
+    checkScenario(scenario);
+    checkDice(dice, "dice");
+    const forced = Object.fromEntries(Object.entries(dice).map(([label, faces]) => [label, [faces].flat()]));
+    const { title, system, basis, ships } = scenario;
+    const begun = dispatch("POST", "/api/encounter/new", { dsl: [...textsAt(rules, "rules"), ...scenario.rules], ships, system, basis });
+    if (begun.status !== 200) fail(begun.body.error);
+    let { encounter } = begun.body;
+    const inPlay = rulesInPlay(begun.body.dslKey);
+    const out = { title, ok: false, expectations: 0, noExpectations: false, pathVisits: 0, failures: [], setup: [], steps: [] };
+    const run = { visits: { n: 0, spent: false }, lists: /* @__PURE__ */ new WeakMap() };
+    let total = 0, failed = false;
+    const todo = ["setup", "steps"].flatMap((list) => scenario[list].map((step, index) => ({ list, step, index })));
+    for (const [n, { list, step, index }] of todo.entries()) {
+      const { status, body } = dispatch("POST", ...requestOf("set" in step ? step : { dice: forced, ...step }, encounter, n + 1));
+      const refused = status !== 200;
+      const answer = { encounter, events: [], findings: [], undecided: [], log: [], rollTrace: [], unused: [], ...refused ? {} : body };
+      ({ encounter } = answer);
+      const { events, findings, undecided, rollTrace } = answer;
+      const unused = step.dice ? answer.unused : [];
+      if (!step.dice) takeFaces(forced, rollTrace);
+      total += events.length;
+      const over = total > MAX_SCENARIO_EVENTS;
+      const met = refused ? { failures: [`refused: ${body.error}`], checked: 0 } : check(step.expect ?? {}, answer, inPlay, run);
+      const failures = firstOf([
+        ...over ? [`the scenario has ${total} events, more than the ${MAX_SCENARIO_EVENTS} it may have`] : [],
+        ...run.visits.spent ? [`the paths of the scenario led through more than the ${MAX_PATH_VISITS} nodes they may visit`] : [],
+        ...met.failures,
+        ...unused.map((label) => `unused forced die: ${cut(label)}`)
+      ]);
+      out.expectations += met.checked;
+      out.failures.push(...failures.map((f) => `${list}[${index}]: ${f}`));
+      out.pathVisits = run.visits.n;
+      const stops = refused || over || run.visits.spent;
+      const shown = detail === "full" || stops || n === todo.length - 1 || failures.length > 0 && !failed;
+      failed || (failed = failures.length > 0);
+      out[list].push({
+        index,
+        ok: !failures.length,
+        failures,
+        events,
+        findings,
+        undecided,
+        unused,
+        rollTrace,
+        ...shown ? { encounter } : {},
+        ...rulesRan ? { fired: [...new Set(answer.log.flatMap((entry) => entry.rule ?? []))] } : {}
+      });
+      if (!stops) continue;
+      const left = todo.length - n - 1;
+      if (left) out.failures.push(left === 1 ? "1 later step was not run" : `${left} later steps were not run`);
+      return out;
+    }
+    out.failures.push(...Object.keys(forced).map((label) => `unused forced die: ${cut(label)}`));
+    out.noExpectations = !out.expectations;
+    if (out.noExpectations) out.failures.push("the scenario has no expectations: nothing was checked");
+    out.ok = !out.failures.length;
+    return out;
+  }
+  function scenarioRoute(body) {
+    const { scenario, rules, detail } = only(body, ["scenario", "rules", "detail"], "the request");
+    return runScenario(scenario, { rules, detail });
+  }
+
   // api/lib/api-router.mjs
   function specListsFor(body) {
     if (typeof body?.customRules !== "string" || !body.customRules.trim()) return specLists;
@@ -18788,6 +22202,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     })
   };
   var SHIP_RULES = /* @__PURE__ */ new Map();
+  var shipRuleSet = (dslKey) => SHIP_RULES.get(dslKey);
   var shipSeq = 0;
   var fnv = (str2) => {
     let h = 0xcbf29ce484222325n;
@@ -18803,11 +22218,14 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       for (const [k, e] of SHIP_RULES) if (e.text === text) return [k, e];
       const key = `${fnv(text)}-${(++shipSeq).toString(36)}`;
       const registry = new Registry();
-      const effects = body.dsl.flatMap((text2) => compile(String(text2)));
+      const { programs, registers } = compileRegisters(body.dsl.map(String));
+      const effects = programs.flatMap((p) => compile(p, { registers }));
+      for (const p of programs) checkPlayNames(p, registers);
       const reps = effects.flatMap((e) => (Array.isArray(e.replaces) ? e.replaces : e.replaces ? [e.replaces] : []).map((id) => [id, e.ref ?? null]));
       const gone = (e) => reps.some(([id, ref]) => (id === e.qualifiedId || id === e.ruleId) && (ref === null || ref === e.ref));
       registry.addAll(effects.filter((e) => !gone(e)));
-      SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry) });
+      registry.addTables(programs.flatMap(compileTables));
+      SHIP_RULES.set(key, { text, registry, index: indexShipRules(registry), registers: registers.toJSON(), names: playNames(body.dsl.map(String), registers.toJSON()), actions: programs.flatMap((p) => compileActions(p, { fallback: "rt1" })) });
       while (SHIP_RULES.size > 4) SHIP_RULES.delete(SHIP_RULES.keys().next().value);
       return [key, SHIP_RULES.get(key)];
     }
@@ -18815,15 +22233,48 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     if (!hit) throw new Error("unknown dslKey: send the rules again as dsl: [texts]");
     return [String(body.dslKey), hit];
   }
+  var MAX_SHIP_ENTRIES = 500;
+  function checkShipSize(ship, name = "ship") {
+    for (const field of ["parts", "modifierSources"]) {
+      const n = ship?.[field]?.length;
+      if (n > MAX_SHIP_ENTRIES) throw new Error(`${name}.${field} has ${n} entries (at most ${MAX_SHIP_ENTRIES})`);
+    }
+  }
   function shipRoute(body) {
+    checkShipSize(body.ship);
     const [dslKey, { registry, index }] = shipRules(body);
-    if (!body.ship || typeof body.ship !== "object") return { dslKey };
+    if (!body.ship || typeof body.ship !== "object") {
+      const registers = SHIP_RULES.get(dslKey)?.registers;
+      return { dslKey, ...registers && Object.keys(registers).length ? { registers } : {} };
+    }
     const r = buildShip(registry, body.ship, { index, system: body.system ?? "rt1", conditional: !!body.conditional });
     delete r.log;
     return { dslKey, ...r };
   }
+  function checkDsl({ dsl }) {
+    if (dsl !== void 0 && !(Array.isArray(dsl) && dsl.every((text) => typeof text === "string"))) throw new Error("dsl must be an array of rule texts");
+  }
+  function encounterRules(body) {
+    checkDsl(body);
+    for (const [key, actor] of Object.entries(body.encounter?.actors ?? {})) checkShipSize(actor?.build, `encounter.actors.${key}.build`);
+    checkShipSize(body.build, "build");
+    const [dslKey, entry] = shipRules({ dsl: body.dsl, dslKey: body.encounter?.dslKey });
+    return { dslKey, entry };
+  }
   var POST = {
     "/api/ship": (body) => shipRoute(body),
+    // A ship action (R5, 2026-12-22): { dsl|dslKey, ship, action: "Extended Repairs", inputs: {…} } -> the RT
+    // procedure's result, with the ship's `declare action_modifier` bonuses for that action.
+    "/api/ship/action": (body) => {
+      checkShipSize(body.ship);
+      const [dslKey, { registry, index }] = shipRules(body);
+      const system = body.system ?? "rt1";
+      const proc = policyFor(system).ship?.actions?.[String(body.action ?? "")];
+      if (!proc) throw new Error(`no procedure for the ship action "${body.action}" (system ${system})`);
+      const facts = body.ship?.facts ?? shipFacts(registry, body.ship ?? {}, { index, system });
+      const mods = facts.actionModifiers.filter((m) => m.action === body.action);
+      return { dslKey, ...proc(body.inputs ?? {}, mods) };
+    },
     // Generic test through the test.* pipeline (Phase 3): rules gated on
     // test_name / talents / conditions apply; response stays flat (v1 shape)
     // plus `effects`. customRules/disabledRules select the rule layers.
@@ -18899,26 +22350,27 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       };
     },
     // forcedRolls: caller-supplied die results (Foundry rolls its own dice for
-    // the table UX; the engine judges them — the dh2-roll-vm pattern).
-    "/api/test": (body) => resolveTest(body, body.forcedRolls ? rollScript(body.forcedRolls) : void 0, registryFor(body)),
+    // the table UX; the engine judges them — the dh2-roll-vm pattern), by
+    // position or by label. seed: makes the dice that are not forced repeatable.
+    "/api/test": (body) => resolveTest(body, rngFor(body), registryFor(body)),
     // Phase 6: a Focus Power test through the power.* pipeline (psy strength,
     // doubles → Phenomena → Perils, opposed resist, attack-mode hits, riders).
     "/api/power": (body) => {
-      const rng = rollScript(body.forcedRolls ?? []);
+      const rng = rngFor(body);
       const out = resolveFocusPower(body, rng, registryFor(body));
       out.rollTrace = rng.trace;
       return out;
     },
     "/api/damage": (body) => {
-      const out = rollDamage(body, body.forcedRolls ? rollScript(body.forcedRolls) : void 0, registryFor(body));
+      const out = rollDamage(body, rngFor(body), registryFor(body));
       if (out.error) throw new Error(out.error);
       return out;
     },
     "/api/soak": (body) => applySoak(body),
-    "/api/parry": (body) => resolveParry(body, body.forcedRolls ? rollScript(body.forcedRolls) : void 0, registryFor(body)),
-    "/api/attack": (body) => resolveAttack(body, body.forcedRolls ? rollScript(body.forcedRolls) : void 0, registryFor(body)),
+    "/api/parry": (body) => resolveParry(body, rngFor(body), registryFor(body)),
+    "/api/attack": (body) => resolveAttack(body, rngFor(body), registryFor(body)),
     "/api/resolve": (body) => {
-      const rng = rollScript(body.forcedRolls ?? []);
+      const rng = rngFor(body);
       const input = withEncounter(body);
       const out = resolveEngagement(input, rng, registryFor(body));
       annotateRecharge(out, body);
@@ -18936,9 +22388,9 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     },
     "/api/engage": (body) => {
       const { phase, options = {}, state = {} } = body;
-      const { attacker = {}, defender = {}, options: opts } = withEncounter({ ...body, options });
+      const { attacker, defender, options: opts } = withEngagementSystem(withEncounter({ ...body, options }));
       const reg = registryFor(body);
-      const rng = rollScript(body.forcedRolls ?? []);
+      const rng = rngFor(body);
       let out;
       switch (phase) {
         case "attack":
@@ -18969,15 +22421,30 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       out.rollTrace = rng.trace;
       return out;
     },
+    // Ship encounters (version 2 documents, ship-encounter.mjs): make one, apply effects through the kernel, edit it.
+    "/api/encounter/new": (body) => {
+      checkDsl(body);
+      for (const [key, ship] of Object.entries(body.ships ?? {})) checkShipSize(ship?.build, `ships.${key}.build`);
+      const [dslKey, entry] = shipRules(body);
+      return newShipEncounter(body, { dslKey, entry });
+    },
+    "/api/encounter/apply": (body) => applyToShip(body, encounterRules(body), rngFor(body)),
+    "/api/encounter/set": (body) => setShipEncounter(body, encounterRules(body)),
+    // A ship encounter ticks a whole round. For any other document,
     // Phase 4: run one upkeep phase over the encounter document.
     // { encounter, phase: 'TURN_START'|'TURN_END'|'ROUND_END', actorKey?, customRules?, disabledRules? }
     "/api/encounter/tick": (body) => {
+      const { encounter } = body;
+      if (encounter !== void 0 && (encounter === null || typeof encounter !== "object" || Array.isArray(encounter))) throw new Error(`encounter must be an object (received ${encounter === null ? "null" : typeNameOf(encounter)})`);
+      if (isShipEncounter(encounter)) return tickShipEncounter(body, encounterRules(body), rngFor(body));
       const reg = registryFor(body);
-      const rng = rollScript(body.forcedRolls ?? []);
+      const rng = rngFor(body);
       const out = tickEncounter(body.encounter ?? emptyEncounter(), body.phase, reg, rng, body.actorKey ?? null);
       out.rollTrace = rng.trace;
       return out;
     },
+    // A scenario: a script of encounter steps with forced dice and expectations (scenario.mjs). Rule text comes in the body only.
+    "/api/scenario/run": (body) => scenarioRoute(body),
     // Configuration sanity: RAW prerequisite violations in the active talent/
     // trait toggles (the Roll page's Warnings/errors log). Prerequisites not in
     // the DSL (or characteristics not supplied) are skipped — see dependencies.mjs.
@@ -19000,6 +22467,16 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       throw new Error(`\`${field}\` must be an array of rule ids (received ${typeNameOf(value)})`);
     }
     return value;
+  }
+  function seedOf({ seed }) {
+    if (seed === void 0 || seed === null || seed === "") return null;
+    const n = typeof seed === "number" ? seed : typeof seed === "string" && seed.trim() ? Number(seed) : NaN;
+    if (!Number.isFinite(n)) throw new Error(`seed must be a finite number (received ${JSON.stringify(seed)})`);
+    return n;
+  }
+  function rngFor(body) {
+    const seed = seedOf(body);
+    return rollScript(body.forcedRolls ?? [], seed === null ? Math.random : seededRng(seed));
   }
   function registryFor(body) {
     return buildRegistry(dslText(body.customRules, "customRules"), ruleIds(body.disabledRules, "disabledRules"));
@@ -19046,7 +22523,12 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
   }
   function validateRules(body) {
     try {
-      const effects = compile(dslText(body?.rules, "rules") ?? "");
+      const text = dslText(body?.rules, "rules") ?? "";
+      const { programs: [program], registers } = compileRegisters([text]);
+      const effects = compile(program, { registers });
+      compileTables(program);
+      compileActions(program, { fallback: body?.system });
+      checkPlayNames(program, registers);
       return {
         status: 200,
         body: {
@@ -19065,6 +22547,21 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       return { status: 400, body: out };
     }
   }
+  var POST_OWN_STATUS = {
+    "/api/rules/validate": validateRules,
+    "/api/character/validate": validateCharacterRoute
+  };
+  var GET_ROUTES = Object.keys(GET);
+  var POST_ROUTES = [...Object.keys(POST_OWN_STATUS), ...Object.keys(POST)];
+  var LARGE_BODY_ROUTES = Object.freeze([
+    "/api/ship",
+    "/api/ship/action",
+    "/api/encounter/new",
+    "/api/encounter/apply",
+    "/api/encounter/set",
+    "/api/encounter/tick",
+    "/api/scenario/run"
+  ]);
   function dispatch(method, path, body = {}) {
     const verb = String(method || "GET").toUpperCase();
     if (verb === "GET") {
@@ -19084,8 +22581,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       }
     }
     if (verb === "POST") {
-      if (path === "/api/rules/validate") return validateRules(body ?? {});
-      if (path === "/api/character/validate") return validateCharacterRoute(body ?? {});
+      if (Object.hasOwn(POST_OWN_STATUS, path)) return POST_OWN_STATUS[path](body ?? {});
       const fn = POST[path];
       if (!fn) return { status: 404, body: { error: `Unknown endpoint ${path}` } };
       try {

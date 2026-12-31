@@ -7,7 +7,7 @@ Minimalist API + HTML front-end for Dark Heresy 2e d100 tests and weapon damage 
 ```
 npm install
 npm start          # Express dev server → http://localhost:3210
-npm test           # 857 tests (engine + pipeline + DSL + docs + rules content + character schema v3/adapters + Foundry actor mapper + phase0–5 suites + fire modes + ammo + name normalization + dependencies + campaign roster + crit table + weapon data + HTTP endpoints + prose + script coverage)
+npm test           # 1365 tests (engine + pipeline + DSL + docs + rules content + character schema v3/adapters + Foundry actor mapper + phase0–5 suites + fire modes + ammo + name normalization + dependencies + campaign roster + crit table + weapon data + HTTP endpoints + prose + script coverage)
 npm run build:static   # bundle a server-free build → ./docs (for GitHub Pages)
 npm run serve:static   # preview ./docs as Pages would → http://localhost:8080 (no API)
 npm run build:engine-lib # bundle the engine as a host-agnostic library → ./dist (vendored by rogue-trader-2e)
@@ -385,6 +385,10 @@ talent "Ambidextrous" tier 1 {
 - `api/lib/actions.mjs` — the combat Actions taxonomy (type + subtypes like `attack`), populated from `actions.dsl` at load and read by `is_action`/`action_type`/`is_reaction`/`is_attack`/`action_subtype`
 - `api/lib/dsl/` — trait DSL: `grammar.md` (spec), `tokenizer.mjs`, `parser.mjs` (→ AST + roll_table/action declarations), `interpreter.mjs` (whitelisted facts/actions), `compiler.mjs` (→ Effect/Table/Action), `docs.mjs` (reference metadata served at `/api/dsl-docs`)
 - `api/data/rules/*.dsl` — rule content authored in the DSL, compiled into the default registry: `weapon-qualities.dsl`, `talents.dsl`, `traits.dsl` (DH2.0 traits), `conditions.dsl`, `circumstances.dsl`, `configurations.dsl` (Maximal), `mechanics.dsl` (Jam + craftsmanship), `actions.dsl` (the Actions taxonomy), `roll-tables.dsl` (Scatter/Haywire/Hallucinogenic)
+- `api/lib/kernel.mjs` — the event kernel: the one way a ship's play state changes (see [DSL_ARCHITECTURE.md](DSL_ARCHITECTURE.md) §3.5)
+- `api/lib/ship-actor.mjs`, `api/lib/ship-encounter.mjs` — a ship in play, and the version 2 encounter document with its routes
+- `api/lib/scenario.mjs`, `api/lib/keyword-examples.mjs` — scenarios with forced dice and expectations, and the `example` tests of keyword blocks; `tools/run-scenarios.mjs` runs a directory of scenarios
+- `api/lib/tables.mjs` — `resolveTable`: a roll on a `roll_table`, or a named row of it
 - `api/lib/critical-damage.mjs` — crit table copied verbatim from the Foundry system
 - `api/data/weapons.json` — generated from the codified DH2 corpus (provenance preserved per entry)
 - `api/lib/rules/psychic-strength.mjs` — Table 6–1 push caps per psyker class + Psychic Bolt/Barrage/Storm/Blast hit counts (native rule data for the power.* pipeline)
@@ -427,6 +431,10 @@ talent "Ambidextrous" tier 1 {
 - `engagement.test.mjs`, `engagement-steps.test.mjs` — full + stepped (`/api/engage`) engagement resolution
 - `ship-encounter.test.mjs` — the ship encounter document and its routes: new, apply, set, tick, and what each refuses
 - `scenario.test.mjs` — scenarios: every kind of expectation and how it fails, unused forced dice, the shape checks, `/api/scenario/run` and `tools/run-scenarios.mjs`
+- `kernel.test.mjs`, `ship-actor.test.mjs` — the event kernel (pools, intercepts, chains and their limits, statuses, counters, tables, tests) and the ship actor (component changes, derivation, rules bound to working parts)
+- `ship-effects-grammar.test.mjs` — effect and intercept verbs, the `ship_change` checkpoints and their scopes
+- `system-threading.test.mjs` — the rule system reaches every test of an engagement, the on-hit tests and upkeep; `ui-escape.test.mjs` — pages escape error text
+- `no-corpus-content.test.mjs` — the scenario fixtures and the ship-combat tests hold no component or hull of the private corpus
 - `roll-script.test.mjs` — debug force-rolls: `rollScript` trace + face-forcing by index and by label, `unused()`, `seededRng`, and `seed` on the routes
 - `critical-damage.test.mjs` — crit-table lookups, fuzzy location mapping, clamping
 - `weapons-data.test.mjs` — integrity checks on the 144 weapon profiles

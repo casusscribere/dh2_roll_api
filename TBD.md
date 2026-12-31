@@ -66,6 +66,12 @@ lane detail in [ROADMAP.md](ROADMAP.md). Suite baseline: 339/339.
       bonus degrees wired into every d100 test (2026-12-21, `rollTest({system})`)**;
       RF procedure and evasion economy still open; `rt1.*` packages layered over
       `core.*` via `replaces`.
+- [x] **Ship combat foundation** (2026-12-30, branch `ship-combat`, not merged): one rule system for a whole engagement
+      and in upkeep, with the policy `rt2`; tables, actions and event rules in a caller's rule set; the event kernel
+      (`ship_change.*`, chains, intercepts); the ship encounter (`/api/encounter/new|apply|set|tick`); scenarios; dice
+      forced by label, and seeds. See [DSL_ARCHITECTURE.md](DSL_ARCHITECTURE.md) §3.5.
+- [ ] Ship actions through the kernel and the round ledger; rules that reach an event from the *other* ship (they arrive
+      with `ship_attack`).
 - [ ] `ship_attack` pipeline (components-as-qualities, facing armour via scoped
       facts); Profit Factor / acquisition through `test.*`.
 - [ ] Lane B: dh2/rt1 system selector; ship-combat roller. Lane C: RT packs;
@@ -101,8 +107,9 @@ lane detail in [ROADMAP.md](ROADMAP.md). Suite baseline: 339/339.
       blocks Double Tap.
 - [ ] **Shooting-into-melee circumstance** — blocks Target Selection.
 - [ ] **Regeneration healing is advisory** — the upkeep Toughness test rolls
-      but does not decrement `wounds.taken`; needs an on-PASS effect primitive
-      (`require_test … => heal <expr>`-style).
+      but does not decrement `wounds.taken`. The grammar has `require_test … on_pass …`
+      (2026-12-30) and the ship kernel runs it; character upkeep does not run it yet,
+      and there is no healing effect for a character.
 
 ## 3. Decisions pending
 

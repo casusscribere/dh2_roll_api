@@ -249,6 +249,36 @@ generalised), **Critical effects** (already `roll_table`-shaped), **Ship
 components** (RT — qualities scoped to `ship`). Each is a `kind` + a file + a
 `KIND_GROUP` row, exactly like the last four taxonomy stages.
 
+### 3.5 The event kernel (ships in play, 2026-12-30)
+
+The pipelines above run rules at fixed points of one procedure. A ship in play changes for many reasons, and a rule may
+answer any of them, so its state has one way in: an **effect** (`lose`, `restore`, `component … becomes | gains | loses`,
+`apply_status`, `clear_status`, `set counter`, `roll_on`, `require_test`), applied by
+[kernel.mjs](api/lib/kernel.mjs) in four steps:
+
+1. the ship's typed modifiers (`modify loss("morale") -1`) adjust the amount;
+2. rules at `ship_change.BEFORE` may reduce, set, cancel or replace the change;
+3. the state changes, and an **event** records what was asked for and what was applied;
+4. rules at `ship_change.AFTER` may raise further effects, which go through the same steps as its children.
+
+- **Loops end.** A rule does not run again within a chain it is already part of, a chain holds at most 8 changes, and a
+  run at most 200 events (a tick: 200 for each ship at each step, 5,000 in all). A cut is a finding (`chain_stopped`,
+  `event_limit`), except where a rule meets only the change it made itself.
+- **Nothing is guessed.** A modifier whose condition the state of play cannot answer (a distance nobody gave) is listed
+  as `undecided` and not counted. An effect that cannot be carried out is a finding.
+- **Rules are bound to parts.** A rule with a ref runs for each working part that carries it (`meta { always }`: working
+  or not), and the modifiers of a part that does not work (damaged, destroyed, unpowered, disabled) do not count; what
+  belongs to the ship itself always does.
+- **The caller holds the document.** The version 2 encounter ([ship-encounter.mjs](api/lib/ship-encounter.mjs)) goes in
+  and comes back whole, as with the stepped engagement (F7). A **scenario** ([scenario.mjs](api/lib/scenario.mjs)) is a
+  list of such calls with forced dice and expectations: the content-test of F9 for a fight.
+- **No rule content.** The kernel names no ship rule; the caller supplies them as DSL text. The kinds of effect are a
+  table (`registerEffectKind`), so other actors can be added. Characters still use `upkeep.*` in
+  [encounter.mjs](api/lib/encounter.mjs).
+
+Grammar: [grammar.md](api/lib/dsl/grammar.md), under `ship_change.BEFORE`. The design, with what is still to be built,
+is `docs/VOIDSHIP_COMBAT_ENGINE_DESIGN_2026-12-30.md` in the campaign monorepo (private).
+
 ---
 
 ## 4. Cross-system coverage strategy

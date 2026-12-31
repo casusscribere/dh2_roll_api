@@ -120,7 +120,9 @@ bundle into `rogue-trader-2e`). See README → "Psychic powers (Phase 6)".
 | **C** | Psychic-power packs + power rolls through the vendored VM in the module. |
 
 ## Phase 7 — Rogue Trader
-*(stage 8)*
+*(stage 8)* — **Lane A started 2026-12-30** (branch `ship-combat`, not merged): the event kernel, ship actors, the version 2
+ship encounter (`/api/encounter/*`), scenarios and keyword examples in play. Still to come: `ship_attack`, ship actions,
+the round ledger, all of Lane B. Design: `docs/VOIDSHIP_COMBAT_ENGINE_DESIGN_2026-12-30.md` in the campaign monorepo.
 
 | Lane | Work |
 |---|---|

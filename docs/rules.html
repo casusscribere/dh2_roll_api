@@ -280,7 +280,7 @@ async function addRule() {
     out.innerHTML = `<span class="ok">ADDED &amp; ACTIVE</span> — ${entry.effects.length} effect${entry.effects.length !== 1 ? 's' : ''}`;
     $('add-dsl').value = '';
   } else {
-    out.innerHTML = `<span class="bad">NOT SAVED — PARSE ERROR</span> ${entry.line ? `<span class="dim">(line ${entry.line}, col ${entry.col})</span>` : ''}\n${entry.error}`;
+    out.innerHTML = `<span class="bad">NOT SAVED — PARSE ERROR</span> ${entry.line ? `<span class="dim">(line ${entry.line}, col ${entry.col})</span>` : ''}\n${esc(entry.error)}`;
     // remove the invalid entry that add() stored so the list only holds it intentionally? Keep it so the user can fix it.
   }
   renderUserRules();
