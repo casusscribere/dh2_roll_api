@@ -20311,6 +20311,14 @@ talent "Strong Minded" tier 2 {
     }
     return out;
   }
+  var isSpent = (work) => !!work && work.n >= work.max;
+  function addFinding(list, work, finding) {
+    if (isSpent(work)) return false;
+    if (work) work.n += 1;
+    list.push(finding);
+    return true;
+  }
+  var brief = (name, most = 80) => String(name).length > most ? `${String(name).slice(0, most)}\u2026` : name;
   var carriedRefs = (ship) => [...new Set([...ship.parts ?? [], ...ship.modifierSources ?? []].flatMap((p) => p.refs ?? []))];
   function runCarried(one2, ship, ctx) {
     const list = [...one2.unbound, ...new Set(carriedRefs(ship).flatMap((ref) => one2.bound.get(ref) ?? []))];
@@ -20349,8 +20357,10 @@ talent "Strong Minded" tier 2 {
     return out;
   }
   function runEffects(effects, ctx) {
-    if (ctx.work) ctx.work.n += effects.length;
+    const { work } = ctx;
     for (const eff of effects) {
+      if (isSpent(work)) return;
+      if (work) work.n += 1;
       ctx.params = eff.params ? bindParams(eff, ctx.part) : null;
       if (ctx.params === MISSING) continue;
       ctx.pendingCircumstance = null;
@@ -20424,7 +20434,7 @@ talent "Strong Minded" tier 2 {
     for (const src of ship.modifierSources ?? []) {
       const ctx = new RollContext({ rng: noDice, ship, system, work, part: src, declaredModifiers: [], facts, togglesSeen: seen });
       runEffects(idx.unbound, ctx);
-      for (const ref of src.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
+      for (const ref of refsOf(src)) runEffects(idx.bound.get(ref) ?? [], ctx);
       const items = ctx.declaredModifiers;
       const uid = from.get(src)?.uid;
       const entry = (text, its) => ({
@@ -20475,27 +20485,32 @@ talent "Strong Minded" tier 2 {
     const ctx = new RollContext({ rng: noDice, ship, system, work, part: null, findings: [], facts: f });
     (ship.parts ?? []).forEach((part, i) => {
       ctx.part = { ...part, index: part.index ?? i };
-      for (const ref of part.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
+      for (const ref of refsOf(part)) runEffects(idx.bound.get(ref) ?? [], ctx);
     });
     ctx.part = null;
     runEffects(idx.unbound, ctx);
-    if (own2) ctx.findings.push(...builtInFindings(ship, f));
-    const told = /* @__PURE__ */ new Set();
-    for (const p of [...ship.parts ?? [], ...ship.modifierSources ?? []]) for (const ref of p.refs ?? []) {
+    if (own2) {
+      for (const finding of builtInFindings(ship, f)) if (!addFinding(ctx.findings, work, finding)) break;
+    }
+    const told = /* @__PURE__ */ new Map();
+    for (const p of [...ship.parts ?? [], ...ship.modifierSources ?? []]) for (const ref of refsOf(p)) {
       const eff = all.params?.get(ref);
-      if (!eff || told.has(`${ref}|${p.name}`) || bindParams(eff, p) !== MISSING) continue;
-      told.add(`${ref}|${p.name}`);
-      ctx.findings.push({
+      if (!eff || told.get(ref)?.has(p.name) || bindParams(eff, p) !== MISSING) continue;
+      if (!told.has(ref)) told.set(ref, /* @__PURE__ */ new Set());
+      told.get(ref).add(p.name);
+      const keyword = eff.keyword ? brief(eff.keyword, 200) : null;
+      const missing = eff.params.filter((x) => x.default === null).map((x) => x.name).join(", ");
+      if (!addFinding(ctx.findings, work, {
         kind: "keyword_parameter",
-        message: `${eff.keyword ?? eff.name}: needs a value for ${eff.params.filter((x) => x.default === null).map((x) => x.name).join(", ")}; ${p.name ?? "this part"} gives none, so the rule was skipped.`,
+        message: `${brief(eff.keyword ?? eff.name)}: needs a value for ${brief(missing)}; ${brief(p.name ?? "this part")} gives none, so the rule was skipped.`,
         value: null,
         expected: null,
-        field: eff.keyword ?? null,
-        source: eff.keyword ?? null,
+        field: keyword,
+        source: keyword,
         part: p.name ?? null,
         partIndex: p.index ?? null,
-        rule: eff.name
-      });
+        rule: brief(eff.name, 240)
+      })) return ctx.findings;
     }
     return ctx.findings;
   }
@@ -20601,7 +20616,7 @@ talent "Strong Minded" tier 2 {
     for (const part of ship.parts ?? []) {
       ctx.part = part;
       runEffects(idx.unbound, ctx);
-      for (const ref of part.refs ?? []) runEffects(idx.bound.get(ref) ?? [], ctx);
+      for (const ref of refsOf(part)) runEffects(idx.bound.get(ref) ?? [], ctx);
     }
     ctx.part = null;
     ctx.collectConditional = false;
@@ -20634,7 +20649,10 @@ talent "Strong Minded" tier 2 {
     if (ship.modifierSources) Object.assign(out, shipModifiers(registry, withFacts, { index: idx, system, work }));
     if (ship.loadout) out.totals = shipTotals(ship, out.powerAdjustments ?? [], facts);
     out.findings = shipFindings(registry, ship, { index: idx, system, work, facts: ship.facts ? null : facts });
-    if (!ship.facts) out.findings.push(...builtInFindings(ship, facts));
+    if (!ship.facts) {
+      for (const finding of builtInFindings(ship, facts)) if (!addFinding(out.findings, work, finding)) break;
+    }
+    if (isSpent(work)) out.findings.push({ kind: "work_limit", limit: work.max });
     out.facts = facts;
     out.toggles = mergeToggles(seen, out.toggles ?? []);
     return out;
@@ -21126,7 +21144,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     let replacedBy = {};
     const ctx = kernelContext(run, actorKey, { source, change });
     const couldFire = (eff) => !eff.when || [0, 1 - Number.EPSILON].some((face) => eff.when({ ...ctx, rng: () => face }));
-    const reaching = run.rules.bound(actorKey, run.encounter, checkpoint);
+    const reaching = run.rules.bound(actorKey, run.encounter, checkpoint, run.work);
     const effects = Array.isArray(reaching) ? reaching.filter((e) => e.checkpoint === checkpoint).sort((a, b) => a.priority - b.priority || (a._seq ?? 0) - (b._seq ?? 0)) : reaching;
     const guard = (eff) => ({
       id: eff.id,
@@ -21158,6 +21176,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
         if (!spend(run)) return;
         yield guard(eff);
       }
+      workSpent(run);
     }
     const logged = run.log.length;
     runCheckpoint({ at: guarded }, checkpoint, ctx);
@@ -21451,9 +21470,15 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     const linked = sourceParts(actor.build);
     for (const src of actor.build.modifierSources ?? []) {
       if (!isComponentSource(src) || linked.has(src)) continue;
-      findings.push({ kind: "modifier_source_unlinked", message: `${src.name}: no component of this ship has that name or uid, so its modifiers always count.`, source: src.name });
+      const message = `${brief(src.name)}: no component of this ship has that name or uid, so its modifiers always count.`;
+      if (!addFinding(findings, work, { kind: "modifier_source_unlinked", message, source: src.name })) break;
     }
-    findings.push(...missingSources(actor.build, rulesEntry.index));
+    tellMissingSources(findings, work, actor.build, rulesEntry.index);
+    if (isSpent(work)) {
+      if (!findings.some((f) => f.kind === "work_limit")) findings.push({ kind: "work_limit", limit: work.max });
+      actor.derived ?? (actor.derived = { nominal, current, modifiers, facts, findings });
+      return actor;
+    }
     actor.derived = { nominal, current, modifiers, facts, findings };
     for (const [name, pool] of Object.entries(actor.pools)) {
       if (typeof nominal[name] !== "number") continue;
@@ -21462,15 +21487,16 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     }
     return actor;
   }
-  function missingSources(build, index) {
+  function tellMissingSources(findings, work, build, index) {
     const rules = index?.modifiers.bound ?? /* @__PURE__ */ new Map(), sources = byRef(build.modifierSources ?? []);
-    return [...byRef(build.parts ?? [])].filter(([ref]) => rules.has(ref) && !sources.has(ref)).flatMap(([ref, parts]) => parts.map((part) => ({
-      kind: "modifier_source_missing",
-      ref,
-      part: part.name ?? null,
-      uid: part.uid,
-      message: `${part.name ?? part.uid}: the modifiers of ${rules.get(ref)[0].keyword ?? ref} do not count, because no modifier source of this ship carries "${ref}" (add one to modifierSources, with the uid "${part.uid}").`
-    })));
+    for (const [ref, parts] of byRef(build.parts ?? [])) {
+      if (!rules.has(ref) || sources.has(ref)) continue;
+      for (const part of parts) {
+        const uid = brief(part.uid), of = brief(rules.get(ref)[0].keyword ?? ref);
+        const message = `${brief(part.name ?? part.uid)}: the modifiers of ${of} do not count, because no modifier source of this ship carries "${brief(ref)}" (add one to modifierSources, with the uid "${uid}").`;
+        if (!addFinding(findings, work, { kind: "modifier_source_missing", ref, part: part.name ?? null, uid: part.uid, message })) return;
+      }
+    }
   }
   function rederive(run, actorKey, event) {
     const actor = run.encounter.actors[actorKey];
@@ -21498,26 +21524,37 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
         const broken = new Set((build.parts ?? []).filter((p) => !isWorking(p)).map((p) => p.uid));
         return derived.modifiers.filter((m) => !m.parsed.some((x) => broken.has(x.uid)));
       },
-      *bound(key, now, checkpoint) {
+      *bound(key, now, checkpoint, work = null) {
         const { build } = now.actors[key];
         if (!carriers.has(build)) carriers.set(build, carriersOf(build));
         const { parts, sources, linked } = carriers.get(build);
         const partOf = (s) => linked.get(s) ?? s;
         const working = /* @__PURE__ */ new Map();
         const workingWith = (ref) => working.get(ref) ?? working.set(ref, parts.get(ref).filter(isWorking)).get(ref);
+        const workingSource = /* @__PURE__ */ new Map();
+        const sourceWith = (ref) => {
+          if (!workingSource.has(ref)) workingSource.set(ref, sources.get(ref)?.find((s) => isWorking(partOf(s))));
+          return workingSource.get(ref);
+        };
         for (const e of inPlay.get(checkpoint) ?? []) {
           if (!e.ref) {
             yield e;
             continue;
           }
-          const bind = (part, carrier = part) => {
-            const args = e.params ? bindParams(e, carrier) : null;
-            return args === MISSING ? [] : [{ ...e, part, args }];
-          };
-          if (parts.has(e.ref)) for (const part of e.always ? parts.get(e.ref) : workingWith(e.ref)) yield* bind(part);
+          let from;
+          if (parts.has(e.ref)) from = (e.always ? parts.get(e.ref) : workingWith(e.ref)).map((part) => [part, part]);
           else {
-            const source = sources.get(e.ref)?.find((s) => e.always || isWorking(partOf(s)));
-            if (source) yield* bind(partOf(source), source);
+            const source = e.always ? sources.get(e.ref)?.[0] : sourceWith(e.ref);
+            from = source ? [[partOf(source), source]] : [];
+          }
+          for (const [part, carrier] of from) {
+            const args = e.params ? bindParams(e, carrier) : null;
+            if (args !== MISSING) {
+              yield { ...e, part, args };
+              continue;
+            }
+            if (isSpent(work)) return;
+            if (work) work.n += 1;
           }
         }
       }
@@ -21574,6 +21611,8 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
   var BASES = ["campaign", "book"];
   var MAX_SHIPS = 50;
   var MAX_EFFECTS = 200;
+  var MAX_PART_REFS = 100;
+  var MAX_NAME_LENGTH = 200;
   var isShipEncounter = (encounter) => encounter?.schemaVersion === SHIP_ENCOUNTER_VERSION || encounter?.kind === "encounter";
   var fail = (message) => {
     throw new Error(message);
@@ -21676,9 +21715,15 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     for (const field of ["parts", "modifierSources"]) if (build[field] !== void 0) listAt(build[field], `${what}.${field}`).forEach((x, i) => objectAt(x, `${what}.${field}[${i}]`));
     for (const field of ["parts", "modifierSources"]) for (const [i, { refs }] of (build[field] ?? []).entries()) {
       const at = `${what}.${field}[${i}].refs`;
-      if (!isBlank2(refs)) listAt(refs, at).forEach((ref, j) => {
+      if (!isBlank2(refs)) atMost(listAt(refs, at).length, MAX_PART_REFS, at);
+      if (!isBlank2(refs)) refs.forEach((ref, j) => {
         if (typeof ref !== "string") fail(`${at}[${j}] must be text (received ${show(ref)})`);
       });
+    }
+    for (const field of ["parts", "modifierSources"]) for (const [i, entryOf] of (build[field] ?? []).entries()) for (const key of ["name", "uid"]) {
+      const text = entryOf[key], at = `${what}.${field}[${i}].${key}`;
+      if (key === "name") optionalText(text, at);
+      if (typeof text === "string" && text.length > MAX_NAME_LENGTH) fail(`${at} has ${text.length} characters (at most ${MAX_NAME_LENGTH})`);
     }
     (build.parts ?? []).forEach(({ state }, i) => {
       if (!isBlank2(state)) oneOf(typeof state === "string" ? state.toLowerCase() : state, COMPONENT_STATES, `${what}.parts[${i}].state`);
@@ -21736,22 +21781,36 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     const run = createRun({ ...options, encounter, rules: actorRules(entry, encounter), system: encounter.system });
     readDocument(run.encounter, entry);
     run.encounter.dslKey = dslKey;
+    for (const actor of Object.values(run.encounter.actors)) actor.derived = null;
     for (const key of Object.keys(run.encounter.actors)) {
-      run.encounter.actors[key].derived = null;
+      if (workSpent(run)) break;
       rederive(run, key, NO_EVENT);
     }
     return run;
   }
   var NO_EVENT = { id: null, source: null };
-  function derivedFindings({ actors }) {
-    const told = /* @__PURE__ */ new Map();
-    for (const [actor, { derived }] of Object.entries(actors)) for (const f of derived.findings) {
-      const key = JSON.stringify([actor, f.kind, f.part, f.partIndex, f.uid, f.field, f.source, f.ref, f.rule]);
+  function derivedFindings(run) {
+    const told = /* @__PURE__ */ new Map(), names = /* @__PURE__ */ new Map();
+    const nameId = (name) => names.get(name) ?? names.set(name, names.size).get(name);
+    for (const [actor, { derived }] of Object.entries(run.encounter.actors)) for (const f of derived?.findings ?? []) {
+      if (f.kind === "work_limit") continue;
+      if (workSpent(run)) return [...told.values()];
+      run.work.n += 1;
+      const part = f.uid !== void 0 ? { uid: f.uid } : f.partIndex ?? { name: nameId(f.part) };
+      const key = JSON.stringify([actor, f.kind, part, ...[f.field, f.source, f.ref, f.rule].map(nameId)]);
       if (!told.has(key)) told.set(key, { ...f, actor, from: "derived" });
     }
+    workSpent(run);
     return [...told.values()];
   }
-  var resultOf = ({ encounter, events, findings, undecided, log, rng }) => ({ encounter, events, findings: [...findings, ...derivedFindings(encounter)], undecided, log, rollTrace: rng.trace, unused: rng.unused() });
+  function resultOf(run) {
+    const derived = derivedFindings(run);
+    const { encounter, events, findings, undecided, log, rng } = run;
+    return { encounter, events, findings: [...findings, ...derived], undecided, log, rollTrace: rng.trace, unused: rng.unused() };
+  }
+  function notSpent(work) {
+    if (isSpent(work)) fail(`these ships take more than the ${work.max} rules and findings one request may consider (work_limit)`);
+  }
   function withUids(given, what, entry) {
     const build = structuredClone(objectAt(given, what));
     checkBuild(build, what, entry);
@@ -21769,7 +21828,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     return { build, generated };
   }
   var NEW_FIELDS = ["dsl", "dslKey", "system", "basis", "ships", "environment", "relations"];
-  function newShipEncounter(body, { dslKey, entry }) {
+  function newShipEncounter(body, { dslKey, entry }, { work = newWork() } = {}) {
     only(body, NEW_FIELDS, "the request");
     const system = systemOf(body.system ?? "rt2");
     const basis = oneOf(body.basis ?? "campaign", BASES, "basis");
@@ -21784,7 +21843,8 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       only(ship, ["name", "build", "seats"], `ships.${key}`);
       const { build, generated } = withUids(ship.build, `ships.${key}.build`, entry);
       const name = isBlank2(ship.name) ? key : nameAt(ship.name, `ships.${key}.name`);
-      encounter.actors[key] = newShipActor(build, entry, { name, system, houseRules: basis === "campaign", environment });
+      encounter.actors[key] = newShipActor(build, entry, { name, system, houseRules: basis === "campaign", environment, work });
+      notSpent(work);
       encounter.actors[key].generatedUids = Object.keys(generated);
       editMap(encounter.actors[key].seats, ship.seats ?? {}, `ships.${key}.seats`, (seat, holder) => seatOf(seat, holder, entry, `ships.${key}.seats`));
       if (Object.keys(generated).length) generatedUids[key] = generated;
@@ -21956,6 +22016,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     const { build, generated } = withUids(given, "build", entry);
     const { system, basis, environment } = run.encounter;
     const fresh = newShipActor(build, entry, { name: actor.name, system, houseRules: basis === "campaign", environment, work: run.work });
+    notSpent(run.work);
     actor.build = fresh.build;
     const aboard = new Set((build.parts ?? []).map((p) => p.uid).filter((uid) => !Object.hasOwn(generated, uid) && !actor.generatedUids?.includes(uid)));
     actor.generatedUids = Object.keys(generated);
@@ -21969,6 +22030,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     only(body, SET_FIELDS, "the request");
     const { entry } = rules;
     const run = runOver(body.encounter, rules, { work });
+    notSpent(run.work);
     const { encounter } = run;
     const given = (field) => body[field] !== void 0;
     let generated = null;
@@ -21986,7 +22048,10 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       actor.components[uid] = { ...own(actor.components, uid), ...componentEdit(edit, `components.${uid}`) };
     }
     if (given("statuses")) actor.statuses = statusList(body.statuses, entry);
-    for (const key of stale) rederive(run, key, NO_EVENT);
+    for (const key of stale) {
+      rederive(run, key, NO_EVENT);
+      notSpent(run.work);
+    }
     if (given("seats")) editMap(actor.seats, body.seats, "seats", (seat, holder) => seatOf(seat, holder, entry, "seats"));
     if (given("pools")) for (const [name, edit] of Object.entries(only(body.pools, LOSS_POOLS, "pools"))) {
       const pool = actor.pools[name];
@@ -22050,6 +22115,7 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
     for (const key of ships) {
       ageStatuses(run, key, held);
       resetCounters(run, key);
+      if (workSpent(run)) return resultOf(run);
     }
     run.encounter.round += 1;
     step(CHECKPOINTS.UPKEEP_ROUND_START);
@@ -22598,11 +22664,11 @@ package "dh2.core.example" {      // optional, one per file \u2014 provenance fo
       return out;
     },
     // Ship encounters (version 2 documents, ship-encounter.mjs): make one, apply effects through the kernel, edit it.
-    "/api/encounter/new": (body) => {
+    "/api/encounter/new": (body, { work } = {}) => {
       checkDsl(body);
       for (const [key, ship] of Object.entries(body.ships ?? {})) checkShipSize(ship?.build, `ships.${key}.build`);
       const [dslKey, entry] = shipRules(body);
-      return newShipEncounter(body, { dslKey, entry });
+      return newShipEncounter(body, { dslKey, entry }, { work });
     },
     "/api/encounter/apply": (body, { work } = {}) => applyToShip(body, encounterRules(body), rngFor(body), { work }),
     "/api/encounter/set": (body, { work } = {}) => setShipEncounter(body, encounterRules(body), { work }),
