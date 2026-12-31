@@ -1325,7 +1325,7 @@
     { name: "template", type: "bool", summary: "ship_build: the ship is a template \u2014 a design whose choices may stay open (choose-from weapons, a faction rule to pick), not one built ship. Scope: ship.", scopes: {
       ship: (c) => !!c.ship?.template
     } },
-    { name: "hull_name", type: "string", summary: `ship_build: the ship's hull as it names it ("Sword-class Frigate"); "" if none. Scope: ship.`, scopes: {
+    { name: "hull_name", type: "string", summary: `ship_build: the ship's hull as it names it ("Kestrel-class Frigate"); "" if none. Scope: ship.`, scopes: {
       ship: (c) => String(c.ship?.hull?.label ?? "")
     } },
     { name: "hull_record", type: "string", summary: `ship_build: the hull record's name; "" if none. Scope: ship.`, scopes: {
@@ -1623,7 +1623,7 @@
     { name: "has_variant", params: [str("Class")], returns: "bool", summary: `ship_build: the current part's record has a profile (variant) for that hull class ("cruiser", "transport"). Scope: component (bare call reads the current part).`, scopes: {
       attacker: (c, [cls]) => (c.part?.variants ?? []).some((v) => (Array.isArray(v) ? v : String(v).split(",")).map(classWord).includes(classWord(cls)))
     } },
-    { name: "hull_name_has", params: [str("Text")], returns: "bool", summary: `ship_build: the ship's hull name contains the text (case-blind) \u2014 "Valid hulls: Sword-class only".`, scopes: {
+    { name: "hull_name_has", params: [str("Text")], returns: "bool", summary: `ship_build: the ship's hull name contains the text (case-blind) \u2014 "Valid hulls: Kestrel-class only".`, scopes: {
       attacker: (c, [t]) => String(c.ship?.hull?.label ?? "").toLowerCase().includes(String(t).toLowerCase())
     } },
     // --- a ship in play: the ship actor (ctx.actor) and the change in hand ---
