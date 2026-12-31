@@ -302,6 +302,55 @@ test('playState gathers what a stored condition may ask', () => {
     assert.deepEqual(playState(doc, 'a', 'c'), { ...shared, distance: null, arc: null });
 });
 
+test('a circumstance of the encounter and one of the ship both hold in play', () => {
+    const extra = 'register circumstance { "fog", "warp" }\n'
+        + 'ship "Fog" { on ship_build.MODIFIERS when in("fog") then modify loss("morale") -1 }\nship "Warp" { on ship_build.MODIFIERS when in("warp") then modify loss("morale") -1 }\n'
+        + ['fog', 'warp'].map((c) => `ship "Calm ${c}" { on ship_change.BEFORE when change.is("population") and has_circumstance("${c}") then reduce change by 1 }\n`).join('');
+    const given = { ...build(), modifierSources: [{ name: 'Orders', refs: [], kind: 'other' }] };
+    for (const [environment, own, held] of [[['fog'], ['warp', 'fog'], ['fog', 'warp']], [['fog'], undefined, ['fog']], [undefined, ['warp'], ['warp']], [undefined, undefined, []]]) {
+        const run = start({ extra, ship: { ...given, ...(own ? { circumstances: own } : {}) } });
+        if (environment) run.encounter.environment = { circumstances: environment };
+        assert.deepEqual(playState(run.encounter, 'a').circumstances, held);
+        assert.equal(applyEffect(run, 'a', loseMorale).amount, 5 - held.length);                                 // typed modifiers
+        assert.equal(applyEffect(run, 'a', { ...loseMorale, pool: 'population' }).amount, 5 - held.length);      // event rules
+    }
+});
+
+test('an actor without a build still meets the circumstances of the encounter', () => {
+    const entry = entryFor('ship "Calm" { on ship_change.BEFORE when has_circumstance("fog") then reduce change by 1 }');
+    const encounter = { environment: { circumstances: ['fog'] }, actors: { a: { pools: { morale: { cur: 10, max: 10 } }, statuses: [], counters: {} } } };
+    const run = createRun({ encounter, rng: riggedDice([]), rules: { ...actorRules(entry, encounter), modifiersFor: () => [], bound: () => entry.registry.all() } });
+    assert.equal(applyEffect(run, 'a', loseMorale).amount, 4);
+});
+
+test('a loss modifier with a condition on play reads the encounter; without a relation it is undecided', () => {
+    const REG = 'register status { "Shaken" }\nregister counter { "hits" }\n';
+    const lost = (when, change = () => {}, source = 'b') => {
+        const run = start({ extra: `${REG}ship "Calm" { on ship_build.MODIFIERS when ${when} then modify loss("morale") -1 }`,
+            ship: { ...build(), modifierSources: [{ name: 'Orders', refs: [], kind: 'other' }] } });
+        change(run.encounter, ship(run));
+        const e = applyEffect(run, 'a', loseMorale, { source });
+        assert.equal(run.undecided.length, e.undecided?.length ?? 0);
+        return [e.amount, run.undecided.length];
+    };
+    const near = (range, arc) => (doc) => { doc.relations = { 'a>b': { range, arc } }; };
+    const [on, off, open] = [[4, 0], [5, 0], [5, 1]];
+    assert.deepEqual(lost('status("Shaken")', (_, a) => a.statuses.push({ name: 'shaken' })), on);
+    assert.deepEqual(lost('status("Shaken")'), off);
+    assert.deepEqual(lost('counter("hits") >= 2', (_, a) => { a.counters.hits = 2; }), on);
+    assert.deepEqual(lost('counter("hits") >= 2'), off);
+    assert.deepEqual(lost('below("morale", 70)', (_, a) => { a.pools.morale.cur = 70; }), on);
+    assert.deepEqual(lost('below("morale", 70)'), off);
+    assert.deepEqual(lost('within(5)', near(5)), on);
+    assert.deepEqual(lost('within(5)', near(6)), off);
+    assert.deepEqual(lost('arc("prow")', near(5, 'prow')), on);
+    assert.deepEqual(lost('arc("prow")', near(5)), open);                       // a relation that does not give the arc
+    for (const when of ['within(5)', 'arc("prow")', 'not within(5)']) {
+        assert.deepEqual(lost(when), open, when);
+        assert.deepEqual(lost(when, near(5, 'prow'), null), open, when);         // no other ship in the matter
+    }
+});
+
 // ---- the ship as it now stands: what is damaged, which switches are set ----
 const SCREEN = 'undamaged("void screen")';
 const screenDown = (run) => applyEffect(run, 'a', becomes(NAMED('Invented Shield'), 'damaged'));

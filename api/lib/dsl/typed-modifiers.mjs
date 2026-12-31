@@ -14,11 +14,13 @@
  *   - REGISTERS: the names a target, receiver or condition may use. Fixed ones live here (ship stats, attack fields,
  *     loss pools); the rest are declared in DSL (`register skill { "Investigation" }`) and checked at compile time,
  *     so a misspelt or mis-capitalised name is a compile error, not a rule that never fires.
- *   - STORED CONDITIONS: `aboard`, `in("warp")`, `toggle("id")` describe play, not the build. In a branch that only
+ *   - STORED CONDITIONS: `aboard`, `in("warp")`, `toggle("id")`, `status("…")`, `below("morale", 70)`, `counter("…") >= 2`,
+ *     `arc("prow")`, `within(5)` describe play, not the build. In a branch that only
  *     modifies, they are lifted out of `when` and stored on the entry (never tested while the ship is built).
  *   - evalCondition / selectModifiers: what a consumer (a sheet, a roll) uses to pick the entries that apply.
  */
 import { DslError } from './tokenizer.mjs';
+import { normName } from '../rules/_util.mjs';
 
 /** The ship stats `stat("…")` may name (the stat line, the two crew pools, and the two budgets). */
 export const SHIP_STATS = ['speed', 'manoeuvrability', 'detection', 'armour', 'turrets', 'integrity', 'shields', 'morale', 'population', 'power', 'space',
@@ -28,6 +30,8 @@ export const ATTACK_FIELDS = ['bs', 'damage', 'range', 'hits', 'crit', 'strength
 /** The pools `loss("…")` may name. */
 export const LOSS_POOLS = ['morale', 'population', 'integrity'];
 export const ARCS = ['prow', 'port', 'starboard', 'aft', 'dorsal', 'keel'];
+/** The arcs another ship can be in: what `arc("…")` may ask. */
+export const RELATION_ARCS = ['prow', 'port', 'starboard', 'aft'];
 
 /** The registers DSL files declare: kind -> what an entry is. */
 export const REGISTER_KINDS = {
@@ -126,13 +130,17 @@ export function checkTypedAction(a, registers, rule) {
 }
 
 const PLAY_FACTS = new Set(['aboard']);
+const PLAY_CALLS = new Set(['in', 'undamaged', 'status', 'below', 'arc', 'within']);
+const isCounter = (n) => n.type === 'Call' && !n.scope && n.name === 'counter';
 const isPlayAtom = (n) => (n.type === 'Identifier' && !n.scope && PLAY_FACTS.has(n.name))
-    || (n.type === 'Call' && !n.scope && (n.name === 'in' || n.name === 'undamaged'))
-    || (n.type === 'Call' && !n.scope && n.name === 'toggle' && n.args.length === 1);
+    || (n.type === 'Call' && !n.scope && PLAY_CALLS.has(n.name))
+    || (n.type === 'Call' && !n.scope && n.name === 'toggle' && n.args.length === 1)
+    || (n.type === 'Comparison' && isCounter(n.left) && classify(n.right) === 'build');
 /** 'play' (only play conditions), 'build' (none) or 'mixed'. */
 function classify(n) {
     if (!n || typeof n !== 'object') return 'build';
     if (isPlayAtom(n)) return 'play';
+    if (isCounter(n)) return 'mixed';                                   // a counter is a number: only its comparison is a condition
     const kids = n.type === 'Logical' ? [n.left, n.right] : n.type === 'Unary' ? [n.operand]
         : n.type === 'Comparison' || n.type === 'Binary' ? [n.left, n.right] : n.type === 'Call' ? n.args : [];
     const kinds = new Set(kids.map(classify));
@@ -140,7 +148,10 @@ function classify(n) {
     if (kinds.has('play')) return (n.type === 'Logical' || (n.type === 'Unary' && n.op === 'not')) ? 'play' : 'mixed';
     return 'build';
 }
+/** The value of a number written in the text, else null. */
+const plainNumber = (n) => (n?.type === 'Number' ? n.value : null);
 function toCondition(n, registers, where) {
+    const refuse = (message) => { throw new DslError(`${message} in ${where}`, where.line, where.col); };
     if (n.type === 'Logical') {
         const key = n.op === 'and' ? 'all' : 'any';
         const parts = [toCondition(n.left, registers, where), toCondition(n.right, registers, where)].flatMap((c) => (c[key] ? c[key] : [c]));
@@ -148,8 +159,34 @@ function toCondition(n, registers, where) {
     }
     if (n.type === 'Unary') return { not: toCondition(n.operand, registers, where) };
     if (n.type === 'Identifier') return { is: n.name };
-    const arg = n.args[0];
-    if (n.args.length !== 1 || arg?.type !== 'String') throw new DslError(`${n.name}() takes one quoted name in ${where}`, where.line, where.col);
+    const call = n.type === 'Comparison' ? n.left : n;
+    const arg = call.args[0];
+    if (call.name === 'within') {
+        const range = plainNumber(arg);
+        if (call.args.length !== 1 || range === null) refuse('within() takes a number (void units)');
+        return { within: range };
+    }
+    if (call.name === 'below') {
+        const limit = plainNumber(call.args[1]);
+        if (call.args.length !== 2 || arg.type !== 'String' || limit === null) refuse('below() takes a pool and a number');
+        checkFixed(arg.value, LOSS_POOLS, 'pool', where);
+        return { below: arg.value, n: limit };
+    }
+    if (call.args.length !== 1 || arg?.type !== 'String') refuse(`${call.name}() takes one quoted name`);
+    if (call.name === 'counter') {
+        const value = plainNumber(n.right);
+        if (value === null) refuse('counter() is compared with a plain number');
+        checkRegistered(registers, 'counter', arg.value, where);
+        return { counter: arg.value, op: n.op, n: value };
+    }
+    if (n.name === 'status') {
+        checkRegistered(registers, 'status', arg.value, where);
+        return { status: arg.value };
+    }
+    if (n.name === 'arc') {
+        checkFixed(arg.value, RELATION_ARCS, 'arc', where);
+        return { arc: arg.value };
+    }
     if (n.name === 'undamaged') return { undamaged: arg.value.trim().toLowerCase(), label: `The ${titled(arg.value.trim())} is not Damaged` };
     if (n.name === 'in') {
         checkRegistered(registers, 'circumstance', arg.value, where);
@@ -173,7 +210,7 @@ export function liftConditions(when, registers, rule) {
     const build = [], play = [];
     for (const t of terms) {
         const c = classify(t);
-        if (c === 'mixed') throw new DslError(`A condition about play (aboard, in(), toggle()) can only be joined to build-time facts with 'and' in ${where}`, where.line, where.col);
+        if (c === 'mixed') throw new DslError(`A condition about play (aboard, in(), toggle(), undamaged(), status(), below(), arc(), within()) can only be joined to build-time facts with 'and' in ${where}; a counter is asked as counter("name") >= n`, where.line, where.col);
         (c === 'play' ? play : build).push(t);
     }
     const stored = play.map((t) => toCondition(t, registers, where));
@@ -204,13 +241,26 @@ export function targetLabel(t, registers = null) {
 }
 const RECEIVER_LABEL = { crew: 'the crew', squadrons: 'its squadrons', allies: 'allied ships', enemies: 'enemy ships', ships: 'all ships', other_ships: 'all other ships' };
 const AURA = new Set(['allies', 'enemies', 'ships', 'other_ships']);
-const conditionAtoms = (c, out = []) => {
+/** The single conditions of a stored condition, in order. */
+export const conditionAtoms = (c, out = []) => {
     if (!c) return out;
     if (c.all || c.any) (c.all ?? c.any).forEach((x) => conditionAtoms(x, out));
     else if (c.not) conditionAtoms(c.not, out);
     else out.push(c);
     return out;
 };
+
+/** The printed name of a stored condition other than a toggle. */
+function gateLabel(x, registers) {
+    const lab = (kind, id) => registers?.get(kind, id)?.label ?? id;
+    if (x.is) return titled(x.is);
+    if (x.status) return lab('status', x.status);
+    if (x.below) return `${titled(x.below)} ${x.n} or less`;
+    if (x.counter) return `${lab('counter', x.counter)} ${x.op} ${x.n}`;
+    if (x.arc) return `${titled(x.arc)} arc`;
+    if (x.within !== undefined) return `Within ${x.within} void units`;
+    return x.label;
+}
 
 /**
  * The modifier-list item a `modify` produces (run time, ship_build.MODIFIERS). Carries the typed fields
@@ -221,7 +271,7 @@ export function typedItem(a, { delta, min = null, registers = null }) {
     const t = a.target, inner = t.kind === 'incoming' ? t.of : t;
     const target = t.kind === 'incoming' ? { kind: 'incoming', of: plainTarget(t.of) } : plainTarget(t);
     const atoms = conditionAtoms(a.condition);
-    const gates = atoms.filter((x) => x.is || x.in || x.undamaged).map((x) => (x.is ? titled(x.is) : x.label));
+    const gates = atoms.filter((x) => !x.toggle).map((x) => gateLabel(x, registers));
     const toggles = atoms.filter((x) => x.toggle).map((x) => x.label);
     const recv = a.receiver && a.receiver.kind !== 'ship' ? a.receiver : null;
     return {
@@ -244,10 +294,18 @@ const plainTarget = (t) => ({ kind: t.kind, name: t.args[0], ...(t.args[1] !== u
 const SECOND_ARG = { test: 'spec', attack: 'weapon', loss: 'cause' };
 
 // ---- play: which entries apply -------------------------------------------------------------------------------------------
+const COMPARE = {
+    '==': (a, b) => a === b, '!=': (a, b) => a !== b, '>': (a, b) => a > b, '<': (a, b) => a < b, '>=': (a, b) => a >= b, '<=': (a, b) => a <= b,
+};
+/** `test(value)` for a number, null for anything else: an unknown number decides nothing. */
+const ifNumber = (value, test) => (Number.isFinite(value) ? test(value) : null);
 /**
  * A stored condition against the state of play -> true | false | null (null: the state does not say).
- * state = { aboard: bool, circumstances: ["warp", …], toggles: { id: bool }, damaged: ["bridge", …] }; a toggle left unset
- * reads its default. `damaged` lists the component types (or names) that are Damaged, lower case.
+ * state = { aboard: bool, circumstances: ["warp", …], toggles: { id: bool }, damaged: ["bridge", …],
+ *           statuses: [{ name } | "name", …], pools: { morale: { cur } }, counters: { id: n }, arc: "prow", distance: void units };
+ * a toggle left unset reads its default, a counter left unset is 0. `damaged` lists the component types (or names) that are
+ * Damaged, lower case. A status matches by its whole name (case, spaces, `-` and `_` ignored). A field that is absent or null is
+ * not known: `arc` and `distance` are null when no relation to another ship is declared.
  */
 export function evalCondition(c, state = {}) {
     if (!c) return true;
@@ -258,6 +316,11 @@ export function evalCondition(c, state = {}) {
     if (c.in) return Array.isArray(state.circumstances) ? state.circumstances.includes(c.in) : null;
     if (c.undamaged) return Array.isArray(state.damaged) ? !state.damaged.some((d) => String(d).trim().toLowerCase() === c.undamaged) : null;
     if (c.toggle) { const v = state.toggles?.[c.toggle] ?? state.toggles?.[c.label]; return typeof v === 'boolean' ? v : !!c.default; }
+    if (c.status) return Array.isArray(state.statuses) ? state.statuses.some((s) => normName(s?.name ?? s) === normName(c.status)) : null;
+    if (c.below) return ifNumber(state.pools?.[c.below]?.cur, (cur) => cur <= c.n);
+    if (c.counter) return state.counters ? ifNumber(Object.hasOwn(state.counters, c.counter) ? state.counters[c.counter] : 0, (v) => COMPARE[c.op](v, c.n)) : null;
+    if (c.arc) return typeof state.arc === 'string' ? state.arc === c.arc : null;
+    if (c.within !== undefined) return ifNumber(state.distance, (d) => d <= c.within);
     return null;
 }
 
@@ -270,7 +333,7 @@ const sameTarget = (have, want) => have.kind === want.kind && have.name === want
  * The typed entries that apply to one number.
  *   modifiers: a ship's modifier list (buildShip(...).modifiers) or its flat `parsed` items
  *   query: { kind, name, spec?, weapon?, cause?, incoming?: bool, arc?, receiver?: "ship" | "crew" | "squadrons" | "allies" | "enemies" | "ships" | "other_ships" | { role } }
- *   state: see evalCondition; plus distance (void units) for allies / enemies
+ *   state: see evalCondition; its distance also decides whether a receiver with a range (allies(10)) is reached
  * -> { entries, total, dice: [{count, sides, bonus}], min }   (min: the highest minimum the entries state, or null)
  * Entries whose condition the state leaves undecided are returned apart, as `undecided`, and never counted.
  */

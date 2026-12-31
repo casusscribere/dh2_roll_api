@@ -5,7 +5,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { compile, compileActions, compileRegisters, compileTables } from '../lib/dsl/compiler.mjs';
+import { checkPlayNames, compile, compileActions, compileRegisters, compileTables } from '../lib/dsl/compiler.mjs';
 import { DslError } from '../lib/dsl/tokenizer.mjs';
 import { parse } from '../lib/dsl/parser.mjs';
 import { evalNode } from '../lib/dsl/interpreter.mjs';
@@ -276,6 +276,22 @@ test('status names are checked only when the rule set declares statuses', () => 
         assert.deepEqual(loadErrors(declared + place('Shaken')), [null, null]);
         for (const e of loadErrors(declared + place('Shakne'))) assert.match(e, /"Shakne" is not a registered status in /);
     }
+});
+
+test('the counter and status names in a typed modifier\'s conditions are checked as well', () => {
+    const declared = 'register counter { "hits" } register status { "Shaken" }\n';
+    const modifier = (when) => `ship "Probe" { on ship_build.MODIFIERS when ${when} then modify stat("speed") -1 }`;
+    assert.deepEqual(loadErrors(declared + modifier('counter("hits") >= 2 or not status("Shaken")')), [null, null]);
+    for (const [when, re] of [['counter("hist") >= 2', /"hist" is not a registered counter in rule "Probe"/], ['ship.house_rules and not status("Shakne")', /"Shakne" is not a registered status in rule "Probe"/]]) {
+        for (const e of loadErrors(declared + modifier(when))) assert.match(e, re);
+        for (const e of loadErrors(modifier(when))) assert.match(e, re);          // nothing declared at all
+    }
+    // checked by checkPlayNames itself too, on a program whose conditions are already lifted out of `when`
+    const { programs: [program], registers } = compileRegisters([declared + modifier('aboard and (counter("hits") >= 2 or status("Shaken"))')]);
+    compile(program, { registers });
+    checkPlayNames(program, registers);
+    refused(() => checkPlayNames(program, compileRegisters(['register counter { "heat" } register status { "Shaken" }']).registers), /"hits" is not a registered counter/);
+    refused(() => checkPlayNames(program, compileRegisters(['register counter { "hits" } register status { "Crippled" }']).registers), /"Shaken" is not a registered status/);
 });
 
 test('meta { always } marks the compiled effect', () => {

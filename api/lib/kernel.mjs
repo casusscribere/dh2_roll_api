@@ -73,6 +73,10 @@ export function shipNow(actor) {
     };
 }
 
+/** The circumstances an actor is in: those of the encounter, then those its build lists. */
+const circumstancesNow = (encounter, { build }) =>
+    [...new Set([...(encounter.environment?.circumstances ?? []), ...(build?.circumstances ?? build?.situations ?? [])])];
+
 /**
  * The state of play the stored conditions of an actor's typed modifiers are read against (selectModifiers, evalCondition).
  * `damaged` and `toggles` are those of `shipNow`; `damaged` is left out for an actor with no build, so that a question about
@@ -84,7 +88,7 @@ export function playState(encounter, actorKey, otherKey = null) {
     const relation = own(encounter.relations, `${actorKey}>${otherKey}`);
     const ship = shipNow(actor);
     return {
-        aboard: true, circumstances: encounter.environment?.circumstances ?? [], toggles: ship?.toggles ?? actor.toggles ?? {},
+        aboard: true, circumstances: circumstancesNow(encounter, actor), toggles: ship?.toggles ?? actor.toggles ?? {},
         ...(ship ? { damaged: ship.damaged } : {}),
         distance: relation?.range ?? null, arc: relation?.arc ?? null,
         statuses: actor.statuses, pools: actor.pools, counters: actor.counters,
@@ -135,10 +139,11 @@ function intercept(change, standing) {
 function kernelContext(run, actorKey, { source, change = null, part = null }) {
     const actor = run.encounter.actors[actorKey];
     const sourceActor = own(run.encounter.actors, source);
+    const inPlay = (a) => (a?.build ? { ...shipNow(a), circumstances: circumstancesNow(run.encounter, a) } : null);
     return new RollContext({
         kernel: true, raised: [], effects: [], findings: run.findings, log: run.log, rng: run.rng, system: run.system,
-        actor, statuses: actor.statuses, change, part,
-        ship: shipNow(actor), sourceShip: sourceActor ? shipNow(sourceActor) : null,     // the `ship` and `source` scopes
+        actor, statuses: actor.statuses, circumstances: circumstancesNow(run.encounter, actor), change, part,
+        ship: inPlay(actor), sourceShip: inPlay(sourceActor),            // the `ship` and `source` scopes
     });
 }
 

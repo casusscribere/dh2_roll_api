@@ -291,7 +291,18 @@ Other pipelines use qualified ids:
   too, `other_ships` = every other ship; no range = the whole system). `undamaged("bridge")` is a play condition too: read from the ship's state, no switch. In a branch holding only `modify` / `note "…"`, the play
   conditions `aboard`, `in("circumstance")` and `toggle("id")` are lifted out of `when` and STORED on the entry
   (`typed.when`: `{is}`, `{in}`, `{toggle}`, `{all}`, `{any}`, `{not}`), never tested at build time; they may only
-  be joined to build-time facts with `and`. Each list item carries `typed: { target, for, when?, dice?, per? }`,
+  be joined to build-time facts with `and`. So are the conditions on a ship in play, whose numbers are plain numbers:
+
+  | condition | stored as | true when |
+  |---|---|---|
+  | `status("Crippled")` | `{ status: "Crippled" }` | the ship has that status (`register status`) |
+  | `below("morale", 70)` | `{ below: "morale", n: 70 }` | the pool's current value is 70 or less |
+  | `counter("hits") >= 2` (any comparison, the counter on the left) | `{ counter: "hits", op: ">=", n: 2 }` | the counter compares so (`register counter`; 0 when unset) |
+  | `arc("prow")` (prow, port, starboard, aft) | `{ arc: "prow" }` | the other ship is in that arc of this one |
+  | `within(5)` | `{ within: 5 }` | the other ship is 5 void units away or less |
+
+  When the state of play does not hold the answer (no relation to another ship, say), the condition is neither true nor
+  false and the entry is reported as undecided: never counted, and never taken as met. Each list item carries `typed: { target, for, when?, dice?, per? }`,
   `active` (true | false | null for the ship as built) and the older display fields. `evalCondition(cond, state)`
   and `selectModifiers(modifiers, query, state)` (`lib/ship-build.mjs`) pick the entries that apply to one roll.
   **Keyword blocks** (2026-12-29): `keyword "Name" [(n [= default], …)] [for hull|component|ship] { … }` is one

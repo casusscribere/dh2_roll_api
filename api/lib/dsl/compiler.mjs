@@ -14,7 +14,7 @@ import { DslError } from './tokenizer.mjs';
 import { CHECKPOINTS } from '../pipeline.mjs';
 import { FACTS, FUNCTIONS, evalNode, applyAction, collectNames } from './interpreter.mjs';
 import { policyFor } from '../policies.mjs';
-import { Registers, checkRegistered, liftConditions, checkTypedAction, typedItem } from './typed-modifiers.mjs';
+import { Registers, checkRegistered, conditionAtoms, liftConditions, checkTypedAction, typedItem } from './typed-modifiers.mjs';
 import { SCOPED_FACTS, SCOPED_FUNCTIONS, SCOPE_NAMES, SLOT_DEFS, FLAG_DEFS, FUNCTION_ARITY, FUNCTION_DEFS } from './vocabulary.mjs';
 
 const KNOWN_CHECKPOINTS = new Set(Object.values(CHECKPOINTS));
@@ -268,6 +268,10 @@ export function checkPlayNames(program, registers) {
             for (const a of withNested(br.actions ?? [])) {
                 if (Object.hasOwn(REGISTERED_VERBS, a.action)) check(REGISTERED_VERBS[a.action], a.name, where);
                 if (a.onFailApply) check('status', a.onFailApply.name, where);
+                for (const c of conditionAtoms(a.condition)) {           // what `compile` lifted out of a typed branch's `when`
+                    if (c.counter) check('counter', c.counter, where);
+                    if (c.status) check('status', c.status, where);
+                }
             }
             for (const { name, scope, args } of names.callNodes) {
                 if (!scope && Object.hasOwn(REGISTERED_CALLS, name) && args[0]?.type === 'String') check(REGISTERED_CALLS[name], args[0].value, where);

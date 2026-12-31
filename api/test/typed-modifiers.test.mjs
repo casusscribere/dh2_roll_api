@@ -295,3 +295,92 @@ test('ship.template: a rule can leave a template alone', () => {
     const run = (template) => buildShip(r, { source: 'custom', template, parts: [] }, { system: 'rt1' }).findings.filter((f) => f.kind === 'choice').length;
     assert.deepEqual([run(false), run(true)], [1, 0]);
 });
+
+// --- conditions on a ship in play: status(), below(), counter() >= n, arc(), within() ---
+const PLAY = `${REGISTERS}
+register status { "Crippled", "Lost Contact" as "Contact lost" }
+register counter { "hits" as "Hits taken" }
+`;
+const limp = (when, then = 'modify stat("manoeuvrability") -10') =>
+    shipModifiers(new Registry().addAll(compile(`${PLAY}\nship "Limp" { meta { ref "limp" } on ship_build.MODIFIERS when ${when} then ${then} }`)), ship('limp'), { system: 'rt1' });
+/** What a query for Manoeuvrability makes of the entry: 'on', 'off' or 'undecided'. */
+const verdict = (out, state) => {
+    const { entries, undecided, total } = selectModifiers(out.modifiers, { kind: 'stat', name: 'manoeuvrability' }, state);
+    assert.equal(total, entries.length ? -10 : 0);
+    return entries.length ? 'on' : undecided.length ? 'undecided' : 'off';
+};
+
+test('conditions on play are stored in the form a consumer reads, and are never decided while the ship is built', () => {
+    for (const [when, stored, gate] of [
+        ['status("Crippled")', { status: 'Crippled' }, 'Crippled'],
+        ['below("morale", 70)', { below: 'morale', n: 70 }, 'Morale 70 or less'],
+        ['counter("hits") >= 2', { counter: 'hits', op: '>=', n: 2 }, 'Hits taken >= 2'],
+        ['arc("prow")', { arc: 'prow' }, 'Prow arc'],
+        ['within(5)', { within: 5 }, 'Within 5 void units'],
+        ['within(0)', { within: 0 }, 'Within 0 void units'],
+    ]) {
+        const out = limp(when), [p] = flat(out);
+        assert.deepEqual([p.typed.when, p.gate, p.active, isSituational(p)], [stored, gate, null, true], when);
+        assert.deepEqual(out.tally, {}, when);                        // it depends on play: not part of the ship's own total
+    }
+});
+
+test('each condition on play follows the state, and is undecided when the state does not answer', () => {
+    const ship = (cur) => ({ pools: { morale: { cur, max: 100 } } });
+    for (const [when, on, off, unknown] of [
+        ['status("Crippled")', [{ statuses: ['Crippled'] }, { statuses: [{ name: 'Shaken' }, { name: 'crippled' }] }], [{ statuses: [] }, { statuses: [{ name: 'Crippled Pride' }] }], [{}, { statuses: null }]],
+        ['status("Lost Contact")', [{ statuses: [{ name: 'lost_contact' }] }, { statuses: ['Lost-Contact'] }], [{ statuses: ['Lost'] }], [{}]],
+        ['below("morale", 70)', [ship(70), ship(0)], [ship(71)], [{}, { pools: null }, { pools: {} }, ship(null)]],
+        ['counter("hits") >= 2', [{ counters: { hits: 2 } }], [{ counters: { hits: 1 } }, { counters: {} }], [{}, { counters: null }, { counters: { hits: 'x' } }]],
+        ['counter("hits") < 2', [{ counters: {} }, { counters: { hits: 1 } }], [{ counters: { hits: 2 } }], [{}]],
+        ['counter("hits") == 2', [{ counters: { hits: 2 } }], [{ counters: { hits: 3 } }], [{}]],
+        ['counter("hits") != 0', [{ counters: { hits: 2 } }], [{ counters: {} }], [{}]],
+        ['arc("prow")', [{ arc: 'prow' }], [{ arc: 'aft' }], [{}, { arc: null }]],
+        ['within(5)', [{ distance: 5 }, { distance: 0 }], [{ distance: 6 }], [{}, { distance: null }]],
+        ['within(0)', [{ distance: 0 }], [{ distance: 1 }], [{ distance: null }]],
+        ['not within(5)', [{ distance: 6 }], [{ distance: 5 }], [{}, { distance: null }]],
+        ['status("Crippled") and within(5)', [{ statuses: ['Crippled'], distance: 5 }], [{ statuses: [] }, { distance: 6 }], [{ statuses: ['Crippled'] }]],
+        ['arc("prow") or counter("hits") >= 2', [{ arc: 'prow' }, { counters: { hits: 2 } }], [{ arc: 'port', counters: {} }], [{ arc: 'port' }]],
+    ]) {
+        const out = limp(when);
+        for (const [want, states] of [['on', on], ['off', off], ['undecided', unknown]]) {
+            for (const s of states) assert.equal(verdict(out, s), want, `${when} with ${JSON.stringify(s)}`);
+        }
+    }
+});
+
+test('a condition on play still joins a build-time fact with and', () => {
+    const src = `${PLAY}\nship "Limp" { meta { ref "limp" } on ship_build.MODIFIERS when ship.house_rules and counter("hits") >= 2 then modify stat("speed") -1 }`;
+    const build = (houseRules) => flat(shipModifiers(new Registry().addAll(compile(src)), { ...ship('limp'), houseRules }, { system: 'rt1' }));
+    assert.deepEqual(build(true).map((p) => p.typed.when), [{ counter: 'hits', op: '>=', n: 2 }]);
+    assert.deepEqual(build(false), []);
+});
+
+test('the names and numbers of a condition on play are checked when the rules are compiled', () => {
+    const bad = (when, re) => assert.throws(() => limp(when), re, when);
+    bad('status("Cripled")', /"Cripled" is not a registered status.*Did you mean "Crippled"/s);
+    bad('status("crippled")', /not a registered status.*Did you mean "Crippled"/s);
+    bad('status("Unregistered")', /"Unregistered" is not a registered status in rule "Limp" — known: Crippled, Lost Contact/);
+    bad('counter("hist") >= 2', /"hist" is not a registered counter/);
+    bad('below("moral", 70)', /Unknown pool "moral".*Did you mean "morale"/s);
+    bad('arc("front")', /Unknown arc "front"/);
+    bad('arc("dorsal")', /Unknown arc "dorsal"/);                     // no other ship is ever in it
+    bad('below("morale")', /below\(\) takes a pool and a number/);
+    bad('below("morale", component.variable)', /below\(\) takes a pool and a number/);
+    bad('within("5")', /within\(\) takes a number/);
+    bad('within(5, 6)', /within\(\) takes a number/);
+    bad('status(2)', /status\(\) takes one quoted name/);
+    bad('counter("hits") >= component.variable', /counter\(\) is compared with a plain number/);
+    for (const when of ['counter("hits")', '2 <= counter("hits")', 'half(counter("hits")) >= 2', 'within(5) == true', 'status("Crippled") or ship.house_rules']) {
+        bad(when, /can only be joined to build-time facts with 'and'.*counter\("name"\) >= n/s);
+    }
+    assert.throws(() => compile('ship "X" { on ship_build.MODIFIERS when status("Shaken") then modify stat("speed") -1 }'), /no file declares any \(add: register status \{ "Shaken" \}\)/);
+});
+
+test('in a keyword block a condition on play keeps the change out of the stat line', () => {
+    const src = `${PLAY}\nkeyword "Faltering" { when status("Crippled") then modify stat("speed") -2  when counter("hits") >= 2 then modify stat("speed") -1 }`;
+    const part = { name: 'a', refs: ['kw:faltering'], working: true };
+    const out = buildShip(new Registry().addAll(compile(src)), { source: 'custom', hull: { stats: { speed: 5 } }, parts: [part], modifierSources: [part] });
+    assert.equal(out.current.speed, 5);
+    assert.deepEqual(flat(out).map((p) => p.typed.when), [{ status: 'Crippled' }, { counter: 'hits', op: '>=', n: 2 }]);
+});
