@@ -196,7 +196,7 @@ function kernelContext(run, actorKey, { source, change = null, part = null, args
  * `afterEach(change)` runs after every rule that fired. An upkeep checkpoint has no event and no change (both null).
  */
 function runRules(run, checkpoint, actorKey, event, change, { source, chain, replaced, indirect, afterEach = () => {} }) {
-    const fired = [], raised = [];
+    const fired = [], raised = [], ran = [];
     let replacedBy = {};
     const ctx = kernelContext(run, actorKey, { source, change });
     // Could a skipped rule have fired? Asked on copies whose dice all roll lowest, then highest, so the run's own dice
@@ -219,6 +219,7 @@ function runRules(run, checkpoint, actorKey, event, change, { source, chain, rep
         },
         apply: () => {
             eff.apply(ctx);
+            ran.push(eff.qualifiedId);
             if (!fired.includes(eff.qualifiedId)) fired.push(eff.qualifiedId);
             const from = { part: eff.part?.uid ?? null, args: eff.args ?? null };
             for (const record of ctx.raised.splice(0)) raised.push({ record, by: eff.qualifiedId, ...from });
@@ -228,7 +229,7 @@ function runRules(run, checkpoint, actorKey, event, change, { source, chain, rep
     }));
     const logged = run.log.length;
     runCheckpoint({ at: () => guarded }, checkpoint, ctx);
-    for (const entry of run.log.slice(logged)) entry.actor = actorKey;
+    run.log.slice(logged).forEach((entry, i) => { entry.actor = actorKey; entry.rule = ran[i]; });      // one entry for each rule that ran
     for (const e of ctx.effects) run.log.push({ checkpoint, actor: actorKey, report: e.name, text: e.effect });
     return { fired, raised, replacedBy };
 }

@@ -1,0 +1,59 @@
+{
+  "schema": "ship-scenario/1",
+  "title": "Lost integrity chains to population and morale, and morale below 90 rattles the crew",
+  "cites": ["invented: scenario fixture"],
+  "system": "rt2",
+  "basis": "campaign",
+  "rules": [],
+  "ships": {
+    "a": {
+      "name": "Invented Ship",
+      "build": {
+        "hull": { "stats": { "speed": 4, "manoeuvrability": 10, "detection": 5, "armour": 12, "turrets": 1, "integrity": 40 }, "hullClass": "frigate" },
+        "parts": [{ "uid": "p1", "name": "Invented Engine", "type": "Drive", "refs": [] }],
+        "modifierSources": [{ "name": "Standing Orders", "refs": [], "kind": "other" }]
+      }
+    }
+  },
+  "setup": [{ "set": { "actor": "a", "pools": { "integrity": 30 } } }],
+  "steps": [
+    {
+      "apply": "a",
+      "effects": ["lose integrity 4"],
+      "expect": {
+        "events": [
+          { "kind": "lose", "pool": "integrity", "amount": 4 },
+          { "kind": "lose", "pool": "population", "amount": 4 },
+          { "kind": "lose", "pool": "morale", "requested": 4, "amount": 3 }
+        ],
+        "fired": ["Breach"],
+        "not_fired": ["Nerves"],
+        "a.pools.integrity.cur": 26,
+        "a.pools.population.cur": 96,
+        "a.pools.morale.cur": 97,
+        "a.statuses.length": 0
+      }
+    },
+    {
+      "apply": "a",
+      "effects": ["lose integrity 2d10"],
+      "dice": { "apply": [4, 5] },
+      "expect": {
+        "fired": ["Breach", "Nerves"],
+        "a.pools.morale.cur": 89,
+        "a.statuses.0": { "name": "Rattled", "severity": null, "duration": 2 }
+      }
+    },
+    {
+      "tick": true,
+      "dice": { "Embers": 3 },
+      "expect": {
+        "fired": ["Embers"],
+        "not_fired": ["Breach", "Nerves"],
+        "round": 2,
+        "a.pools.morale.cur": 87,
+        "a.statuses.0.duration": 1
+      }
+    }
+  ]
+}

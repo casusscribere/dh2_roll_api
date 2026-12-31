@@ -47,6 +47,7 @@ import {
     emptyEncounter, encounterActor, tickEncounter, mergeActorState, harvestEngagement,
 } from './encounter.mjs';
 import { applyToShip, isShipEncounter, newShipEncounter, playNames, setShipEncounter, tickShipEncounter } from './ship-encounter.mjs';
+import { scenarioRoute } from './scenario.mjs';
 
 /** Built-in spec lists merged with any spec_list declarations the caller's
  *  campaign DSL carries (customRules — the D-L layer authors new weapon
@@ -119,6 +120,8 @@ const GET = {
 // set can never be served, or replace, someone else's.
 const SHIP_RULES = new Map();
 export const _SHIP_RULES = SHIP_RULES;              // tests only
+/** A compiled rule set by its key, while it is kept. */
+export const shipRuleSet = (dslKey) => SHIP_RULES.get(dslKey);
 let shipSeq = 0;
 const fnv = (str) => {                              // FNV-1a over the rule text: a readable key prefix only
     let h = 0xcbf29ce484222325n;
@@ -335,6 +338,8 @@ const POST = {
         out.rollTrace = rng.trace;
         return out;
     },
+    // A scenario: a script of encounter steps with forced dice and expectations (scenario.mjs). Rule text comes in the body only.
+    '/api/scenario/run': (body) => scenarioRoute(body),
     // Configuration sanity: RAW prerequisite violations in the active talent/
     // trait toggles (the Roll page's Warnings/errors log). Prerequisites not in
     // the DSL (or characteristics not supplied) are skipped — see dependencies.mjs.
@@ -490,7 +495,7 @@ export const POST_ROUTES = [...Object.keys(POST_OWN_STATUS), ...Object.keys(POST
 /** The POST routes whose body may carry a whole rule set (`dsl: [texts]`): an HTTP
  *  transport allows them a larger body than the rest. */
 export const LARGE_BODY_ROUTES = Object.freeze(['/api/ship', '/api/ship/action',
-    '/api/encounter/new', '/api/encounter/apply', '/api/encounter/set', '/api/encounter/tick']);
+    '/api/encounter/new', '/api/encounter/apply', '/api/encounter/set', '/api/encounter/tick', '/api/scenario/run']);
 
 /**
  * Resolve one API call. `path` is the pathname only (no query string).

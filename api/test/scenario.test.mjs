@@ -1,0 +1,257 @@
+/**
+ * Scenarios: a JSON script of encounter steps with forced dice and expectations, run by runScenario, by
+ * POST /api/scenario/run and by tools/run-scenarios.mjs. Every ship and rule is invented.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { dispatch } from '../lib/api-router.mjs';
+import { MAX_SCENARIO_STEPS, runScenario } from '../lib/scenario.mjs';
+
+const REPO = fileURLToPath(new URL('../..', import.meta.url));
+const FIXTURES = join(REPO, 'api/test/fixtures/scenarios');
+const RULES = readFileSync(join(FIXTURES, 'invented.dsl'), 'utf8');
+const FIXTURE = JSON.parse(readFileSync(join(FIXTURES, 'chain-and-threshold.json'), 'utf8'));
+
+/** The fixture scenario, changed. */
+const scenario = (change = () => {}) => { const s = structuredClone(FIXTURE); change(s); return s; };
+const run = (change, more = {}) => runScenario(scenario(change), { rules: [RULES], ...more });
+/** The fixture with these steps in place of its own. */
+const steps = (...list) => run((s) => { s.steps = list; });
+const lose = (expect, more = {}) => ({ apply: 'a', effects: ['lose integrity 4'], expect, ...more });
+const refused = (change, match) => assert.throws(() => run(change), (err) => { assert.match(err.message, match); return true; });
+
+// --- a run -------------------------------------------------------------------------
+test('the fixture scenario passes, step by step', () => {
+    const given = scenario();
+    const out = runScenario(given, { rules: [RULES] });
+    assert.deepEqual([out.title, out.ok, out.failures, out.expectations], [FIXTURE.title, true, [], 19]);
+    assert.deepEqual(out.steps.map((s) => [s.index, s.ok, s.failures]), [[0, true, []], [1, true, []], [2, true, []]]);
+    assert.deepEqual(out.setup.map((s) => [s.index, s.ok, s.encounter.actors.a.pools.integrity.cur]), [[0, true, 30]]);
+    assert.deepEqual(out.steps[0].events.map((e) => [e.kind, e.pool, e.amount]), [['lose', 'integrity', 4], ['lose', 'population', 4], ['lose', 'morale', 3]]);
+    assert.equal(out.steps[1].encounter.actors.a.pools.morale.cur, 89);
+    assert.deepEqual(given, FIXTURE);
+});
+
+test('the rules of the scenario come after those prepended', () => {
+    const own = 'ship "Late" { on ship_change.AFTER when change.is("morale") then lose population 1 }';
+    const out = run((s) => { s.rules = [own]; s.steps = [lose({ fired: ['Late', 'Breach'] })]; });
+    assert.deepEqual([out.ok, out.failures], [true, []]);
+    assert.equal(runScenario(scenario((s) => { s.rules = [RULES]; })).ok, true);
+});
+
+test('a wrong number fails, with the step, the path, the expected and the actual value', () => {
+    const out = run((s) => { s.steps[0].expect['a.pools.morale.cur'] = 96; });
+    assert.deepEqual([out.ok, out.steps.map((s) => s.ok)], [false, [false, true, true]]);
+    assert.deepEqual(out.steps[0].failures, ['a.pools.morale.cur: expected 96, got 97']);
+    assert.deepEqual(out.failures, ['steps[0]: a.pools.morale.cur: expected 96, got 97']);
+});
+
+test('a path that is not in the encounter fails, whatever value it expects', () => {
+    const failures = (expect) => { const out = steps(lose(expect)); assert.equal(out.ok, false); return out.steps[0].failures; };
+    assert.deepEqual(failures({ 'a.pools.moral.cur': 97 }), ['a.pools.moral.cur: no such path in the encounter']);
+    assert.deepEqual(failures({ 'z.pools.morale.cur': null }), ['z.pools.morale.cur: no such path in the encounter']);
+    assert.deepEqual(failures({ event: [] }), ['event: no such path in the encounter']);
+    assert.deepEqual(failures({ 'a.constructor.name': 'Object' }), ['a.constructor.name: no such path in the encounter']);
+    assert.deepEqual(failures({ 'a.name.length': 13 }), ['a.name.length: no such path in the encounter']);
+});
+
+test('a path starts at a ship or at the document, and may go through a key that holds a dot', () => {
+    const out = run((s) => {
+        s.rules = ['register counter { "hits.prow" }'];
+        s.ships.b = { build: { hull: { stats: null }, parts: [] } };
+        s.setup = [{ set: { relations: { 'a>b': { range: 4 } } } }];
+        s.steps = [lose({ round: 1, 'relations.a>b.range': 4, 'actors.a.pools.morale.cur': 100, 'b.pools.integrity': { max: null, cur: null }, 'a.counters.hits.prow': 2 },
+            { effects: ['set counter "hits.prow" = 2'] })];
+    });
+    assert.deepEqual([out.failures, out.expectations], [[], 5]);
+    assert.deepEqual(steps(lose({ 'a.pools.morale': { cur: 97 } })).failures, ['steps[0]: a.pools.morale: expected {"cur":97}, got {"cur":97,"max":100}']);   // a value is compared whole
+});
+
+test('expected events must each match one, in order', () => {
+    const failures = (...events) => steps(lose({ events })).steps[0].failures;
+    assert.deepEqual(failures({ pool: 'integrity' }, { pool: 'morale' }), []);
+    assert.deepEqual(failures({ pool: 'morale' }, { pool: 'integrity' }), ['events[1]: no event after e3 matches {"pool":"integrity"}']);
+    assert.deepEqual(failures({ pool: 'morale' }, { pool: 'morale' }), ['events[1]: no event after e3 matches {"pool":"morale"}']);
+    assert.deepEqual(failures({ pool: 'morale', amount: 4 }), ['events[0]: no event matches {"pool":"morale","amount":4}']);
+    assert.deepEqual(failures({ pool: 'integrity', colour: null }), ['events[0]: no event matches {"pool":"integrity","colour":null}']);
+    assert.deepEqual(failures({ rules: ['invented.scenario/breach'] }), []);
+});
+
+test('fired and not_fired know a rule by its name or its id, and fail on a name no rule in play has', () => {
+    const failures = (expect) => steps(lose(expect)).steps[0].failures;
+    assert.deepEqual(failures({ fired: ['Breach', 'breach', 'invented.scenario/breach'], not_fired: ['Nerves', 'nerves'] }), []);
+    assert.deepEqual(failures({ not_fired: ['Breach'] }), ['not_fired: "Breach" fired']);
+    assert.deepEqual(failures({ fired: ['Nerves'] }), ['fired: "Nerves" did not fire']);
+    assert.match(failures({ not_fired: ['Breech'] })[0], /^not_fired: no rule in play is named "Breech" \(known: Breach, Nerves, Embers\)$/);
+    assert.match(failures({ fired: ['Baseline'] })[0], /^fired: no rule in play is named "Baseline"/);      // a build rule never fires in a step
+    // an upkeep rule is on no event
+    const tick = steps(lose({ fired: ['Breach'] }, { effects: ['lose integrity 12'] }), { tick: true, expect: { not_fired: ['Embers'] } });
+    assert.deepEqual(tick.failures, ['steps[1]: not_fired: "Embers" fired']);
+});
+
+test('rules of the same name in two packages are told apart by their id', () => {
+    const other = 'package "invented.other" { system "rt2" }\nship "Embers" { on upkeep.ROUND_END then lose population 1 }';
+    const out = run((s) => { s.rules = [other]; s.steps = [{ tick: true, expect: { fired: ['Embers', 'invented.other/embers'], not_fired: ['invented.scenario/embers'] } }]; });
+    assert.deepEqual(out.failures, []);
+});
+
+test('findings are expected by kind', () => {
+    const tested = (kinds) => steps({ apply: 'a', effects: ['require_test "Command" 0 "panic"'], expect: { findings: kinds } });
+    assert.equal(tested(['no_test_target']).ok, true);
+    assert.deepEqual(tested(['event_limit']).failures, ['steps[0]: findings: no "event_limit" (found: no_test_target)']);
+});
+
+test('a forced die that is never rolled fails its step, in the setup too', () => {
+    const out = steps(lose({ 'a.pools.morale.cur': 97 }, { dice: { 'test:Command': 5 } }));
+    assert.deepEqual([out.ok, out.steps[0].failures], [false, ['unused forced die: test:Command']]);
+    assert.deepEqual(steps({ apply: 'a', effects: ['lose integrity 1d5'], dice: { apply: [2, 3] }, expect: { 'a.pools.integrity.cur': 28 } }).steps[0].failures, ['unused forced die: apply']);
+    const early = run((s) => { s.setup = [{ tick: true, dice: { nope: 1 } }]; });
+    assert.deepEqual([early.ok, early.failures[0]], [false, 'setup[0]: unused forced die: nope']);
+});
+
+test('dice that are not forced fall the same way every time', () => {
+    const step = { apply: 'a', effects: ['lose integrity 3d10'], expect: { round: 1 } };
+    const rolled = () => steps(step, step).steps.map((s) => s.rollTrace.map((t) => [t.label, t.value]));
+    assert.deepEqual(rolled(), rolled());
+    assert.notDeepEqual(rolled()[0], rolled()[1]);
+});
+
+test('a scenario that expects nothing has not passed', () => {
+    for (const list of [[], [{ tick: true }], [{ tick: true, expect: {} }]]) {
+        const out = steps(...list);
+        assert.deepEqual([out.ok, out.expectations, out.failures], [false, 0, ['the scenario has no expectations: nothing was checked']]);
+    }
+});
+
+test('a step the engine refuses fails the scenario and ends it', () => {
+    const out = steps(lose({ round: 1 }), lose({ round: 1 }, { effects: ['lose hull 3'] }), lose({ round: 1 }));
+    assert.deepEqual([out.ok, out.steps.length, out.steps[1].events, out.failures.length], [false, 2, [], 2]);
+    assert.match(out.steps[1].failures[0], /^refused: effects\[0\] \(lose hull 3\): Unknown pool 'hull'/);
+    assert.equal(out.steps[1].encounter.actors.a.pools.integrity.cur, 26);
+    assert.equal(out.failures[1], '1 later step was not run');
+    const setup = run((s) => { s.setup = [{ set: { actor: 'nobody', pools: { morale: 1 } } }]; });
+    assert.match(setup.failures[0], /^setup\[0\]: refused: Unknown actor "nobody"/);
+    assert.deepEqual([setup.steps, setup.failures[1]], [[], '3 later steps were not run']);
+});
+
+test('a source, a relation and inputs go to the engine', () => {
+    const near = 'ship "Near" { on ship_change.BEFORE when change.is("integrity") and relation.range == 4 then set change = 1 }\nship "Glare" { on upkeep.ROUND_END when source.faction == "Ork" then lose population 5 }';
+    const out = run((s) => {
+        s.rules = [near];
+        s.ships.b = { build: { hull: { stats: null }, parts: [], faction: 'Ork' } };
+        s.steps = [
+            lose({ fired: ['Near'], 'a.pools.integrity.cur': 29 }, { source: 'b', relation: { distance: 4 } }),
+            { apply: 'a', effects: ['component chosen becomes damaged'], inputs: { component: 'p1' }, expect: { 'a.components.p1.state': 'damaged' } },
+            { tick: true, source: 'b', expect: { fired: ['Glare'] } },
+        ];
+    });
+    assert.deepEqual(out.failures, []);
+});
+
+// --- the file ----------------------------------------------------------------------
+test('a scenario of another shape is refused, with the path of what is wrong', () => {
+    assert.throws(() => runScenario(null), /scenario must be an object/);
+    refused((s) => { s.schema = 'ship-scenario/2'; }, /scenario\.schema: .*"ship-scenario\/2".*ship-scenario\/1/);
+    refused((s) => { s.rulesFile = 'x.dsl'; }, /scenario has an unknown field 'rulesFile'/);
+    refused((s) => { s.title = ''; }, /scenario\.title must be a name/);
+    refused((s) => { s.cites = 'p.1'; }, /scenario\.cites must be an array/);
+    refused((s) => { s.cites = [1]; }, /scenario\.cites\[0\] must be a name/);
+    refused((s) => { s.rules = [1]; }, /scenario\.rules\[0\] must be text/);
+    refused((s) => { delete s.steps; }, /scenario\.steps must be an array/);
+    refused((s) => { s.steps = Array(MAX_SCENARIO_STEPS).fill({ tick: true }); }, /has 201 steps, the setup included \(at most 200\)/);
+    refused((s) => { s.ships = []; }, /scenario\.ships must be an object/);
+    refused((s) => { s.ships.a.build.parts = 'x'; }, /ships\.a\.build\.parts must be an array/);
+    refused((s) => { s.rules = ['ship "Broken" {']; }, /./);
+    const step = (given, match) => refused((s) => { s.steps[1] = given; }, match);
+    step('tick', /scenario\.steps\[1\] must be an object/);
+    step({ act: 'a' }, /scenario\.steps\[1\] must be one of set, apply, tick/);
+    step({ tick: true, apply: 'a', effects: [] }, /scenario\.steps\[1\] must be one of set, apply, tick/);
+    step({ tick: false }, /scenario\.steps\[1\]\.tick must be true/);
+    step({ tick: true, effects: [] }, /scenario\.steps\[1\] has an unknown field 'effects'/);
+    step({ apply: 3, effects: [] }, /scenario\.steps\[1\]\.apply must be a name/);
+    step({ apply: 'a' }, /scenario\.steps\[1\]\.effects must be an array/);
+    step({ set: 'a' }, /scenario\.steps\[1\]\.set must be an object/);
+    for (const field of ['encounter', 'dsl']) step({ set: { [field]: {} } }, new RegExp(`scenario\\.steps\\[1\\]\\.set cannot hold '${field}'`));
+    step({ tick: true, dice: [5] }, /scenario\.steps\[1\]\.dice must be an object/);
+    for (const face of ['x', 0, 1.5, null]) step({ tick: true, dice: { d: [3, face] } }, /scenario\.steps\[1\]\.dice\.d\[1\] must be a whole number, 1 or more/);
+    step({ tick: true, dice: { d: [] } }, /scenario\.steps\[1\]\.dice\.d is empty/);
+    step({ tick: true, expect: [] }, /scenario\.steps\[1\]\.expect must be an object/);
+    for (const field of ['events', 'fired', 'not_fired', 'findings']) {
+        step({ tick: true, expect: { [field]: [] } }, new RegExp(`scenario\\.steps\\[1\\]\\.expect\\.${field} is empty and checks nothing`));
+        step({ tick: true, expect: { [field]: 'x' } }, new RegExp(`scenario\\.steps\\[1\\]\\.expect\\.${field} must be an array`));
+    }
+    step({ tick: true, expect: { events: [{}] } }, /scenario\.steps\[1\]\.expect\.events\[0\] is empty and checks nothing/);
+    step({ tick: true, expect: { fired: [''] } }, /scenario\.steps\[1\]\.expect\.fired\[0\] must be a name/);
+});
+
+// --- the route ---------------------------------------------------------------------
+test('POST /api/scenario/run gives what runScenario gives; it reads no file', () => {
+    const post = (body) => dispatch('POST', '/api/scenario/run', body);
+    const { status, body } = post({ scenario: scenario((s) => { s.rules = [RULES]; }) });
+    assert.deepEqual([status, body.ok, body.title, body.steps.length], [200, true, FIXTURE.title, 3]);
+    assert.equal(post({ scenario: FIXTURE, rules: [RULES] }).body.ok, true);
+    const failed = post({ scenario: FIXTURE });                                    // no rules: a failed scenario, not a failed request
+    assert.deepEqual([failed.status, failed.body.ok], [200, false]);
+    assert.equal(post({ scenario: FIXTURE, rules: [join(FIXTURES, 'invented.dsl')] }).status, 400);      // a path is no rule text
+    for (const [bad, match] of [[{}, /scenario must be an object/], [{ scenario: FIXTURE, rulesFile: 'x' }, /unknown field 'rulesFile'/], [{ scenario: FIXTURE, rules: 'x' }, /rules must be an array/],
+        [{ scenario: { ...FIXTURE, steps: 3 } }, /scenario\.steps must be an array/]]) {
+        const res = post(bad);
+        assert.equal(res.status, 400);
+        assert.match(res.body.error, match);
+    }
+});
+
+// --- the command -------------------------------------------------------------------
+const cli = (...args) => {
+    const r = spawnSync(process.execPath, [join(REPO, 'tools/run-scenarios.mjs'), ...args], { encoding: 'utf8' });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+};
+const DSL = join(FIXTURES, 'invented.dsl');
+
+test('the command exits 0 on the fixtures', () => {
+    const r = cli(FIXTURES, '--rules', DSL);
+    assert.deepEqual([r.code, r.err], [0, '']);
+    assert.match(r.out, /^PASS {2}chain-and-threshold\.json: Lost integrity .* \(19 expectations\)\n1 scenario, 1 passed\n$/);
+});
+
+test('the command exits 1 on any failure and names it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'scenarios-'));
+    const write = (name, s) => writeFileSync(join(dir, name), typeof s === 'string' ? s : JSON.stringify(s));
+    try {
+        cpSync(FIXTURES, dir, { recursive: true });
+        write('broken.json', scenario((s) => { s.steps[0].expect['a.pools.morale.cur'] = 96; }));
+        write('garbage.json', '{');
+        write('nothing.json', scenario((s) => { s.title = 'Checks nothing'; s.steps = [{ tick: true }]; }));
+        const r = cli(dir, '--rules', DSL);
+        assert.equal(r.code, 1);
+        const lines = r.out.split('\n');
+        assert.match(lines[0], /^FAIL {2}broken\.json: Lost integrity/);
+        assert.equal(lines[1], '      steps[0]: a.pools.morale.cur: expected 96, got 97');
+        assert.match(lines[2], /^PASS {2}chain-and-threshold\.json/);
+        assert.match(lines[3], /^FAIL {2}garbage\.json$/);
+        assert.deepEqual(lines.slice(5), ['NONE  nothing.json: Checks nothing', '      the scenario has no expectations: nothing was checked', '4 scenarios, 1 passed', '']);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the command takes several rule files, and refuses a call that would run nothing', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'scenarios-'));
+    try {
+        assert.deepEqual([cli(dir).code, cli(dir).err], [1, `no scenario (*.json) in ${dir}\n`]);
+        const extra = join(dir, 'extra.dsl');
+        writeFileSync(extra, 'ship "Late" { on ship_change.AFTER when change.is("morale") then lose population 1 }');
+        writeFileSync(join(dir, 's.json'), JSON.stringify(scenario((s) => { s.steps = [lose({ fired: ['Late', 'Breach'] })]; })));
+        assert.equal(cli(dir, '--rules', DSL, '--rules', extra).code, 0);
+        assert.equal(cli(dir, '--rules', DSL, extra).code, 0);
+        assert.equal(cli(dir, '--rules', DSL).code, 1);
+        for (const args of [[], [dir, dir], [dir, '--rules'], [dir, '--rulez', DSL], [join(dir, 'gone')], [dir, '--rules', join(dir, 'gone.dsl')]]) {
+            const r = cli(...args);
+            assert.deepEqual([r.code, r.out], [2, ''], args.join(' '));
+            assert.ok(r.err.length > 0 && !/^\s+at /m.test(r.err), r.err);
+        }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+});

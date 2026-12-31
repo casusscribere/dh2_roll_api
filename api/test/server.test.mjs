@@ -328,7 +328,7 @@ test('a ~150 KB body to a route that carries no rule set is refused (413)', asyn
 
 test('LARGE_BODY_ROUTES names routes the router serves', () => {
     assert.deepEqual(LARGE_BODY_ROUTES, ['/api/ship', '/api/ship/action',
-        '/api/encounter/new', '/api/encounter/apply', '/api/encounter/set', '/api/encounter/tick']);
+        '/api/encounter/new', '/api/encounter/apply', '/api/encounter/set', '/api/encounter/tick', '/api/scenario/run']);
     assert.ok(Object.isFrozen(LARGE_BODY_ROUTES));
     for (const path of LARGE_BODY_ROUTES) assert.ok(POST_ROUTES.includes(path), path);
 });

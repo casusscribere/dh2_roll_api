@@ -35,22 +35,23 @@ export const MAX_EFFECTS = 200;
 export const isShipEncounter = (encounter) => encounter?.schemaVersion === SHIP_ENCOUNTER_VERSION || encounter?.kind === 'encounter';
 
 // ---- checks ---------------------------------------------------------------------------------------------------------
-const fail = (message) => { throw new Error(message); };
+// (those exported serve scenario.mjs too)
+export const fail = (message) => { throw new Error(message); };
 const isObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 const isBlank = (x) => x === null || x === undefined;
 const show = (x) => JSON.stringify(x) ?? String(x);
 
-function objectAt(x, what) {
+export function objectAt(x, what) {
     if (!isObject(x)) fail(`${what} must be an object (received ${show(x)?.slice(0, 80)})`);
     return x;
 }
-function listAt(x, what) {
+export function listAt(x, what) {
     if (!Array.isArray(x)) fail(`${what} must be an array (received ${show(x)?.slice(0, 80)})`);
     return x;
 }
 function atMost(n, most, what) { if (n > most) fail(`${what} has ${n} entries (at most ${most})`); }
 /** An object with no field outside `fields`. */
-function only(x, fields, what) {
+export function only(x, fields, what) {
     const extra = Object.keys(objectAt(x, what)).find((k) => !fields.includes(k));
     if (extra !== undefined) fail(`${what} has an unknown field '${extra}' (known: ${fields.join(', ')})`);
     return x;
@@ -59,7 +60,7 @@ function numberAt(x, what, min = -Infinity) {
     if (!Number.isFinite(x) || x < min) fail(`${what} must be a number${min > -Infinity ? `, ${min} or more` : ''} (received ${show(x)})`);
     return x;
 }
-function nameAt(x, what) {
+export function nameAt(x, what) {
     if (typeof x !== 'string' || !x.trim()) fail(`${what} must be a name (received ${show(x)})`);
     return x;
 }
