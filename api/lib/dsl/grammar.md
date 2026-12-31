@@ -339,21 +339,22 @@ Other pipelines use qualified ids:
 
   | in an example | meaning |
   |---|---|
-  | `given pool "morale" 75` | the pool starts there; otherwise full: at the maximum the rules give it, or 100 where they give none (the hull has 100 integrity) |
+  | `given pool "morale" 75` | the pool starts there; otherwise full: at the maximum the rules give it, or 100, with no maximum, where they give none (the hull has 100 integrity) |
   | `given status "Crippled"` | the ship has the status from the start |
+  | `given crew_rating 40` | the rating of the crew's seat, which a `require_test` is made on as it is; otherwise the ship's Crew Rating, which is 0 before modifiers |
   | `given apply lose morale 3` | an effect: `lose`, `restore`, `component`, `set counter`, `apply_status`, `clear_status`, `roll_on` or `require_test`. Several are applied in order |
-  | `given dice "apply" 4` | the face of the next die with that label; given again, of the one after it. Dice in a `given apply` are labelled `apply` |
+  | `given tick` | one round passes, as `/api/encounter/tick` has it: ROUND_END, TURN_END, the countdown of statuses and counters, ROUND_START, TURN_START. It stands in the written order with `given apply` |
+  | `given dice "apply" 4` | the face of the next die with that label; given again, of the one after it, whatever step rolls it. Dice in a `given apply` are labelled `apply` |
   | `expect event lose [morale] 2` | an event (`lose` or `restore`) of that amount, after modifiers and rules; several must come in that order |
   | `expect pool "morale" 72` | what the pool holds at the end |
   | `expect status "Shaken"`, `expect no status "Shaken"` | at the end |
-  | `expect fired`, `expect not fired` | whether any `ship_change` event rule of this keyword ran |
+  | `expect fired`, `expect not fired` | whether any event rule of this keyword ran; one at `upkeep` can only with a `given tick` |
 
-  The keyword is on one part, named after it: `given apply component named("<keyword>") becomes damaged` breaks it. The ship's
-  Crew Rating is 0, so the number in a `require_test` is the target. A parameter of the keyword cannot be used in `given apply`; write
-  the number. `stat`, `modify`, `builtin` and `no finding` still look at the ship as built, `finding` at both. No round passes, so
-  `upkeep` rules do not run. An example fails when a forced die is left over, the kernel reports a finding the example does not
+  The keyword is on one part, named after it: `given apply component named("<keyword>") becomes damaged` breaks it. `given pool`,
+  `status` and `crew_rating` are how the ship starts, and go before the first `given apply` or `given tick`. A parameter of the keyword cannot be used in `given apply`; write
+  the number. `stat`, `modify`, `builtin` and `no finding` still look at the ship as built, `finding` at both. An example fails when a forced die is left over, the kernel reports a finding the example does not
   expect, the example gives no value for a parameter the keyword needs, or an expectation cannot be checked (an unknown pool or status, `fired`
-  on a keyword with no `ship_change` rule, `no status` when no status is registered). The effects of `given apply` are checked
+  on a keyword with no event rule that could run, `no status` when no status is registered). The effects of `given apply` are checked
   when the rules are loaded, as a rule's are: a misspelt pool or an undeclared counter is an error there.
   **`ship_build.VALIDATE`** runs the checks: rules bound by ref once per part, then
   unbound rules once — `declare finding "kind" <message> [value <expr>] [expected <expr>] [field <expr>]

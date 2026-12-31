@@ -145,7 +145,7 @@ test('a step the engine refuses fails the scenario and ends it', () => {
 
 test('a result carries the encounter of the first failed step and of the last; detail "full" that of every step', () => {
     const carries = (out) => [...out.setup, ...out.steps].map((s) => 'encounter' in s);
-    const fields = ['index', 'ok', 'failures', 'events', 'findings', 'undecided', 'unused', 'rollTrace'];
+    const fields = ['index', 'ok', 'failures', 'events', 'fired', 'findings', 'undecided', 'unused', 'rollTrace'];
     const brief = run();
     assert.deepEqual([carries(brief), carries(run(undefined, { detail: 'full' }))], [[false, false, false, true], [true, true, true, true]]);
     assert.deepEqual(brief.steps.map((s) => Object.keys(s)), [fields, fields, [...fields, 'encounter']]);
@@ -395,4 +395,13 @@ test('the command takes several rule files, and refuses a call that would run no
             assert.ok(r.err.length > 0 && !/^\s+at /m.test(r.err), r.err);
         }
     } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('dice given for the whole run go from step to step, and a result names the rules that ran', () => {
+    const s = (dice, ...effects) => runScenario(scenario((x) => { x.steps = effects.map((e) => ({ apply: 'a', effects: [e], expect: { round: 1 } })); }), { rules: [RULES], dice });
+    const out = s({ apply: [2, 3] }, 'lose integrity 1d5', 'lose integrity 1d5');
+    assert.deepEqual([out.ok, out.steps.map((r) => r.events[0].amount)], [true, [2, 3]]);
+    assert.ok(out.steps[0].fired.some((id) => /breach/.test(id)));
+    assert.deepEqual(s({ apply: [2, 3, 4] }, 'lose integrity 1d5', 'lose integrity 1d5').failures, ['unused forced die: apply']);
+    assert.throws(() => s({ apply: 0 }, 'lose integrity 1d5'), /^Error: dice\.apply must be a whole number/);
 });

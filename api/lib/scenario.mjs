@@ -232,18 +232,27 @@ function requestOf(step, encounter, seed) {
     return 'tick' in step ? ['/api/encounter/tick', common] : ['/api/encounter/apply', { ...common, actor: step.apply, effects, relation, inputs }];
 }
 
+/** Take the faces a step used off `left` (label -> faces): the nth die rolled with a label took the nth. */
+function takeFaces(left, rollTrace) {
+    for (const { label } of rollTrace) if (own(left, label)) left[label].shift();
+    for (const label of Object.keys(left)) if (!left[label].length) delete left[label];
+}
+
 /**
  * Run a scenario. `rules`: DSL texts that go before the scenario's own. `detail: 'full'`: every result has its encounter.
+ * `dice`: forced dice, as a step's, for the steps that give none of their own: what one leaves goes on to the next.
  * -> { title, ok, expectations: how many were checked, noExpectations: true when there were none in the whole scenario,
  *      pathVisits: how many objects the paths led through, failures: ["steps[0]: …"], setup: [result], steps: [result] }
- *    a result = { index, ok, failures, events, findings, undecided, unused, rollTrace, encounter? }: `encounter` on the first
+ *    a result = { index, ok, failures, events, fired: the qualified ids of the rules that ran, findings, undecided, unused, rollTrace, encounter? }: `encounter` on the first
  *    step that failed and on the last one run.
  * A step the engine refuses, or that takes the run past MAX_SCENARIO_EVENTS or MAX_PATH_VISITS, ends the run. A scenario that
  * checks nothing is not `ok`. What is no scenario, and ships or rules the engine refuses, throw.
  */
-export function runScenario(scenario, { rules = [], detail } = {}) {
+export function runScenario(scenario, { rules = [], detail, dice = {} } = {}) {
     if (detail !== undefined && detail !== 'full') fail(`detail: unknown value ${show(detail)} ("full", or left out)`);
     checkScenario(scenario);
+    checkDice(dice, 'dice');
+    const forced = Object.fromEntries(Object.entries(dice).map(([label, faces]) => [label, [faces].flat()]));
     const { title, system, basis, ships } = scenario;
     const begun = dispatch('POST', '/api/encounter/new', { dsl: [...textsAt(rules, 'rules'), ...scenario.rules], ships, system, basis });
     if (begun.status !== 200) fail(begun.body.error);
@@ -255,11 +264,14 @@ export function runScenario(scenario, { rules = [], detail } = {}) {
     const todo = ['setup', 'steps'].flatMap((list) => scenario[list].map((step, index) => ({ list, step, index })));
 
     for (const [n, { list, step, index }] of todo.entries()) {
-        const { status, body } = dispatch('POST', ...requestOf(step, encounter, n + 1));
+        const { status, body } = dispatch('POST', ...requestOf('set' in step ? step : { dice: forced, ...step }, encounter, n + 1));
         const refused = status !== 200;
         const answer = { encounter, events: [], findings: [], undecided: [], log: [], rollTrace: [], unused: [], ...(refused ? {} : body) };
         ({ encounter } = answer);
-        const { events, findings, undecided, unused, rollTrace } = answer;
+        const { events, findings, undecided, rollTrace } = answer;
+        const unused = step.dice ? answer.unused : [];
+        if (!step.dice) takeFaces(forced, rollTrace);
+        const fired = [...new Set(answer.log.flatMap((entry) => entry.rule ?? []))];
         total += events.length;
         const over = total > MAX_SCENARIO_EVENTS;
         const met = refused ? { failures: [`refused: ${body.error}`], checked: 0 } : check(step.expect ?? {}, answer, inPlay, run);
@@ -274,12 +286,13 @@ export function runScenario(scenario, { rules = [], detail } = {}) {
         const stops = refused || over || run.visits.spent;
         const shown = detail === 'full' || stops || n === todo.length - 1 || (failures.length > 0 && !failed);
         failed ||= failures.length > 0;
-        out[list].push({ index, ok: !failures.length, failures, events, findings, undecided, unused, rollTrace, ...(shown ? { encounter } : {}) });
+        out[list].push({ index, ok: !failures.length, failures, events, fired, findings, undecided, unused, rollTrace, ...(shown ? { encounter } : {}) });
         if (!stops) continue;
         const left = todo.length - n - 1;
         if (left) out.failures.push(left === 1 ? '1 later step was not run' : `${left} later steps were not run`);
         return out;
     }
+    out.failures.push(...Object.keys(forced).map((label) => `unused forced die: ${cut(label)}`));
     out.noExpectations = !out.expectations;
     if (out.noExpectations) out.failures.push('the scenario has no expectations: nothing was checked');
     out.ok = !out.failures.length;

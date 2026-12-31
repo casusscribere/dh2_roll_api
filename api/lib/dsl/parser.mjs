@@ -296,7 +296,7 @@ class Parser {
     // come out (run by runKeywordExamples, lib/keyword-examples.mjs; never part of a ship build).
     //   given category "GC" | hull_class "cruiser" | faction "Ork" | location "dorsal" | craftsmanship "Good" | variable 2
     //         | house_rules | in "circumstance" | toggle "id" on|off | part "<record id>" [count n] [at "prow"]
-    //         | pool "morale" 75 | status "Crippled" | apply <effect> | dice "label" n          (in play: run through the kernel)
+    //         | pool "morale" 75 | status "Crippled" | crew_rating 40, then apply <effect> | tick, in order; dice "label" n   (in play: run through the kernel)
     //   expect stat("armour") ±n | modify <target> ±n | ±NdM [for …] | finding ["kind"] | no finding | builtin "<record id>" [count n]
     //         | event lose|restore [<pool>] n | pool "morale" 72 | status "Shaken" | no status "Shaken" | fired | not fired
     parseExample(params) {
@@ -316,7 +316,7 @@ class Parser {
         }
         if (args.length > params.length) throw this.err(`Example "${label}" gives ${args.length} values; the keyword takes ${params.length}`, kw);
         this.expectPunct('{');
-        const given = { ship: {}, part: {}, parts: [], circumstances: [], toggles: {}, pools: [], statuses: [], apply: [], dice: [] }, expect = [];
+        const given = { ship: {}, part: {}, parts: [], circumstances: [], toggles: {}, pools: [], statuses: [], crewRating: null, play: [], dice: [] }, expect = [];
         const nextClause = () => this.isKw('given') || this.isKw('expect');
         const STRINGS = { category: 'ship', hull_class: 'ship', faction: 'ship', location: 'part', craftsmanship: 'part', type: 'part' };
         while (!this.isPunct('}')) {
@@ -326,6 +326,7 @@ class Parser {
                 const t = this.peek();
                 if (t.type !== 'ident') throw this.err('Expected what is given');
                 this.next();
+                if (['pool', 'status', 'crew_rating'].includes(t.value) && given.play.length) throw this.err(`'given ${t.value}' is how the ship starts: it goes before every 'given apply' and 'given tick'`, t);
                 if (Object.hasOwn(STRINGS, t.value)) given[STRINGS[t.value]][t.value] = this.expectString('a quoted value');
                 else if (t.value === 'variable') given.part.variable = number();
                 else if (t.value === 'house_rules') given.ship.houseRules = true;
@@ -341,6 +342,8 @@ class Parser {
                     given.parts.push(o);
                 } else if (t.value === 'pool') { const pool = this.expectString('a quoted pool'); given.pools.push([pool, number()]); }
                 else if (t.value === 'status') given.statuses.push(this.expectString('a quoted status'));
+                else if (t.value === 'crew_rating') given.crewRating = number();
+                else if (t.value === 'tick') given.play.push({ tick: true });
                 else if (t.value === 'dice') { const die = this.expectString('the label of a die'); given.dice.push([die, number()]); }
                 else if (t.value === 'apply') {
                     // the effect goes to the kernel as text, as a caller sends it, so a parameter of the keyword means nothing in it
@@ -348,8 +351,8 @@ class Parser {
                     this.params = null;
                     const action = this.parseEffect(nextClause);
                     this.params = outer;
-                    given.apply.push({ text: this.toks.slice(from, this.pos).map(written).join(' '), action });
-                } else throw this.err(`Unknown given '${t.value}' (category, hull_class, faction, location, craftsmanship, type, variable, house_rules, in, toggle, part, pool, status, apply, dice)`, t);
+                    given.play.push({ text: this.toks.slice(from, this.pos).map(written).join(' '), action });
+                } else throw this.err(`Unknown given '${t.value}' (category, hull_class, faction, location, craftsmanship, type, variable, house_rules, in, toggle, part, pool, status, crew_rating, apply, tick, dice)`, t);
             } else if (this.isKw('expect')) {
                 this.next();
                 if (this.isKw('no')) {

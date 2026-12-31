@@ -247,7 +247,7 @@ export function compile(src, { registers = null } = {}) {
 }
 
 /** What the examples of a Program's keywords apply (`given apply …`) -> [{ effects: [action], where: { label, line, col } }], one for each effect. */
-const exampleEffects = (program) => (program.keywords ?? []).flatMap((k) => k.examples.flatMap((ex) => (ex.given.apply ?? []).map(({ action }) =>
+const exampleEffects = (program) => (program.keywords ?? []).flatMap((k) => k.examples.flatMap((ex) => (ex.given.play ?? []).filter((x) => x.action).map(({ action }) =>
     ({ effects: [action], where: { label: `example "${ex.label}" of keyword "${k.name}"`, line: ex.line, col: ex.col } }))));
 
 /** The registers several rule files declare together (typed modifiers are checked against all of them):

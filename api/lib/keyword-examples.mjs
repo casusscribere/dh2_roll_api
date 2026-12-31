@@ -34,10 +34,10 @@ export function exampleShip(kw, ex) {
 }
 
 // ---- examples in play -------------------------------------------------------------------------------------------------
-const PLAY_GIVEN = ['pools', 'statuses', 'apply', 'dice'];
+const PLAY_GIVEN = ['pools', 'statuses', 'play', 'dice'];
 const PLAY_EXPECT = ['event', 'pool', 'status', 'no_status', 'fired', 'not_fired'];
 /** Does an example give or expect something in play? */
-const isPlayed = (ex) => PLAY_GIVEN.some((field) => ex.given[field].length) || ex.expect.some((e) => PLAY_EXPECT.includes(e.what));
+const isPlayed = (ex) => ex.given.crewRating !== null || PLAY_GIVEN.some((field) => ex.given[field].length) || ex.expect.some((e) => PLAY_EXPECT.includes(e.what));
 /** What a pool of the example ship holds where the rules give it none; and its hull's integrity. */
 const FULL_POOL = 100;
 /** The uid of the part that carries the keyword; its modifiers count while that part works. */
@@ -57,6 +57,17 @@ function facesOf(dice) {
     return Object.fromEntries(faces);
 }
 
+/** The steps of an example in play, in the written order: effects that follow each other are one step, a tick is another. */
+function stepsOf(play) {
+    const steps = [];
+    for (const { tick, text } of play) {
+        if (tick) steps.push({ tick: true });
+        else if (steps.at(-1)?.effects) steps.at(-1).effects.push(text);
+        else steps.push({ apply: 'ship', effects: [text] });
+    }
+    return steps.length ? steps : [{ apply: 'ship', effects: [] }];
+}
+
 /**
  * Run an example in play. `rules`: the text of every rule file; `ruleSet`: { registry, index } of the same rules.
  * -> { failures, findings }: what the run itself found wrong or failed to meet, and the kinds of finding the kernel reported.
@@ -65,44 +76,44 @@ function playExample(kw, ex, rules, { registry, index }, system) {
     const failed = (...failures) => ({ failures, findings: [] });
     if (rules.some((text) => typeof text !== 'string')) return failed('an example in play needs the text of every rule file (parse() keeps it on the program)');
     const build = playedShip(kw, ex);
-    const carrier = build.parts.find((p) => p.refs.includes(kw.ref));
-    if (!carrier) return failed(`the example ship does not carry "${kw.name}"`);
-    if (bindParams(kw, carrier) === MISSING) {
+    if (bindParams(kw, build.parts[0]) === MISSING) {
         const missing = kw.params.filter((p, i) => p.default === null && ex.args[i] === undefined).map((p) => p.name);
         return failed(`the example ship does not carry "${kw.name}": the example gives no value for ${missing.join(', ')}`);
     }
     const { nominal } = buildShip(registry, build, { index, system: system ?? 'rt2' });
     const pools = { ...Object.fromEntries(LOSS_POOLS.filter((pool) => typeof nominal[pool] !== 'number').map((pool) => [pool, FULL_POOL])), ...Object.fromEntries(ex.given.pools) };
+    const { crewRating } = ex.given, steps = stepsOf(ex.given.play);
     let result;
     try {
         result = runScenario({
             schema: SCENARIO_SCHEMA, title: `${kw.name}: ${ex.label}`, cites: [], system, basis: build.houseRules ? 'campaign' : 'book', rules,
             ships: { ship: { name: kw.name, build } },
-            setup: [{ set: { actor: 'ship', statuses: ex.given.statuses.map((name) => ({ name })), pools } }],
-            steps: [{ apply: 'ship', effects: ex.given.apply.map((a) => a.text), dice: facesOf(ex.given.dice) }],
-        });
+            setup: [{ set: { actor: 'ship', statuses: ex.given.statuses.map((name) => ({ name })), pools, ...(crewRating === null ? {} : { seats: { crew: { crew_rating: crewRating } } }) } }],
+            steps,
+        }, { dice: facesOf(ex.given.dice) });
     } catch (err) { return failed(err.message); }
-    // the scenario itself expects nothing: what its steps say is what the run refused, or a forced die that was left
+    // the scenario itself expects nothing: what its steps say is what the run refused or why it stopped
     const ran = [...result.setup, ...result.steps].flatMap((step) => step.failures);
-    const [step] = result.steps;
-    const rolled = [...new Set((step?.rollTrace ?? []).map((die) => die.label))].join(', ') || 'none';
-    if (!step || ran.some((f) => f.startsWith('refused: '))) return failed(...ran);
+    if (ran.length || result.steps.length < steps.length) return failed(...ran);
+    const all = (field) => result.steps.flatMap((step) => step[field]);
+    const rolled = [...new Set(all('rollTrace').map((die) => die.label))].join(', ') || 'none';
+    const findings = all('findings');
     const wanted = ex.expect.filter((e) => e.what === 'finding');
-    const unexpected = step.findings.filter((f) => !wanted.some((e) => !e.kind || e.kind === f.kind));
-    const checked = ex.expect.some((e) => PLAY_EXPECT.includes(e.what)) || (wanted.length && step.findings.length);
+    const unexpected = findings.filter((f) => !wanted.some((e) => !e.kind || e.kind === f.kind));
+    const checked = ex.expect.some((e) => PLAY_EXPECT.includes(e.what)) || (wanted.length && findings.length);
     return {
         failures: [
-            ...ran.map((f) => (f.startsWith('unused forced die') ? `${f} (rolled: ${rolled})` : f)),
-            ...unexpected.map(({ kind, actor, ...rest }) => `finding "${kind}": ${JSON.stringify(rest).slice(0, 200)}`),
+            ...result.failures.filter((f) => f.startsWith('unused forced die')).map((f) => `${f} (rolled: ${rolled})`),
+            ...new Set(unexpected.map(({ kind, actor, ...rest }) => `finding "${kind}": ${JSON.stringify(rest).slice(0, 200)}`)),
             ...(checked ? [] : ['what is given in play is not checked (add: expect event, pool, status, no status, fired or not fired)']),
-            ...playFailures(kw, ex, step),
+            ...playFailures(kw, ex, { events: all('events'), fired: new Set(all('fired')), encounter: result.steps.at(-1).encounter }),
         ],
-        findings: step.findings.map((f) => f.kind),
+        findings: findings.map((f) => f.kind),
     };
 }
 
-/** Hold the answer of the step against what the example expects of it. The expected events must each match one, in order. */
-function playFailures(kw, ex, { events, encounter }) {
+/** Hold what came of the steps against what the example expects of it. The expected events must each match one, in order. */
+function playFailures(kw, ex, { events, fired, encounter }) {
     const { registers, registry } = shipRuleSet(encounter.dslKey);
     const { pools, statuses } = encounter.actors.ship;
     const failures = [];
@@ -112,7 +123,7 @@ function playFailures(kw, ex, { events, encounter }) {
             const same = events.filter((x) => x.kind === e.kind && (!e.pool || x.pool === e.pool));
             const at = events.findIndex((x, i) => i >= from && same.includes(x) && x.amount === e.amount);
             if (at >= 0) from = at + 1;
-            else failures.push(`event ${e.kind}${e.pool ? ` ${e.pool}` : ''}: expected ${e.amount}${from ? ` after ${events[from - 1].id}` : ''}, got ${same.map((x) => x.amount).join(', ') || 'none'}`);
+            else failures.push(`event ${e.kind}${e.pool ? ` ${e.pool}` : ''}: expected ${e.amount}${from ? ` after event ${from}` : ''}, got ${same.map((x) => x.amount).join(', ') || 'none'}`);
         } else if (e.what === 'pool') {
             if (!LOSS_POOLS.includes(e.pool)) failures.push(`pool "${e.pool}": no such pool (one of: ${LOSS_POOLS.join(', ')})`);
             else if (pools[e.pool].cur !== e.value) failures.push(`pool "${e.pool}": expected ${e.value}, got ${pools[e.pool].cur}`);
@@ -123,23 +134,22 @@ function playFailures(kw, ex, { events, encounter }) {
             if (known && !known.includes(e.name)) failures.push(`${what}: not a registered status (known: ${known.join(', ')})`);
             else if (!known && !wanted && !has) failures.push(`${what}: no status is registered, so the name cannot be checked (add: register status { "${e.name}" })`);
             else if (has !== wanted) failures.push(`${what}: the ship ${has ? 'has it' : `does not have it (it has: ${statuses.map((s) => s.name).join(', ') || 'none'})`}`);
-        } else if (e.what === 'fired' || e.what === 'not_fired') failures.push(...firedFailures(e.what === 'fired', kw, registry, events));
+        } else if (e.what === 'fired' || e.what === 'not_fired') failures.push(...firedFailures(e.what === 'fired', kw, registry, { events, fired, ticked: ex.given.play.some((x) => x.tick) }));
     }
     return failures;
 }
 
-/** `expect fired` / `expect not fired`: did any event rule of the keyword run? Those at upkeep never do: no round passes in an example. */
-function firedFailures(wanted, kw, registry, events) {
+/** `expect fired` / `expect not fired`: did any event rule of the keyword run? Those at upkeep can only when a round passes (`ticked`). */
+function firedFailures(wanted, kw, registry, { events, fired, ticked }) {
     const what = wanted ? 'fired' : 'not fired';
     const rules = registry.all().filter((r) => r.keyword === kw.name && r.ref === kw.ref && /^(ship_change|upkeep)\./.test(r.checkpoint));
-    const reached = rules.filter((r) => r.checkpoint.startsWith('ship_change.'));
+    const atUpkeep = rules.filter((r) => r.checkpoint.startsWith('upkeep.'));
     if (!rules.length) return [`${what}: the keyword has no event rule`];
-    if (!reached.length) return [`${what}: the event rules of the keyword run at upkeep, which no example reaches`];
-    if (!events.length) return [`${what}: nothing was applied (add: given apply …)`];
-    const ran = new Set(events.flatMap((x) => x.rules));
-    const fired = reached.filter((r) => ran.has(r.qualifiedId));
-    if (wanted === fired.length > 0) return [];
-    return [wanted ? 'fired: no event rule of the keyword ran' : `not fired: ${fired.map((r) => r.name).join(', ')} fired`];
+    if (!ticked && atUpkeep.length === rules.length) return [`${what}: the event rules of the keyword run at upkeep (add: given tick)`];
+    if (!events.length && !(ticked && atUpkeep.length)) return [`${what}: nothing happened to the ship (add: given apply …)`];
+    const ran = rules.filter((r) => fired.has(r.qualifiedId));
+    if (wanted === ran.length > 0) return [];
+    return [wanted ? 'fired: no event rule of the keyword ran' : `not fired: ${ran.map((r) => r.name).join(', ')} fired`];
 }
 
 // ---- the run ------------------------------------------------------------------------------------------------------------

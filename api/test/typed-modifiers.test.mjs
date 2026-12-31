@@ -423,8 +423,8 @@ test('an example in play runs its effects through the kernel and checks what cam
         right: [],
         wrong: ['event lose morale: expected 3, got 2', 'pool "morale": expected 97, got 98'],
         'no such event': ['event restore morale: expected 3, got none'],
-        'in order': ['event lose: expected 2 after e2, got 2, 4'],
-        'one event answers one expectation': ['event lose morale: expected 2 after e1, got 2'],
+        'in order': ['event lose: expected 2 after event 2, got 2, 4'],
+        'one event answers one expectation': ['event lose morale: expected 2 after event 1, got 2'],
     });
 });
 
@@ -466,7 +466,7 @@ test('an example in play that cannot be checked is reported as failed, with the 
     assert.deepEqual(one('given apply lose morale 3  given dice "aply" 3  expect pool "morale" 98'), ['unused forced die: aply (rolled: none)']);
     assert.deepEqual(one('given apply lose morale 1d5  given dice "apply" 3 given dice "apply" 4  expect pool "morale" 98'), ['unused forced die: apply (rolled: apply)']);
     assert.deepEqual(one('given dice "apply" 3  expect pool "morale" 100'), ['unused forced die: apply (rolled: none)']);
-    assert.match(one('given apply lose morale 1d5  given dice "apply" 0  expect pool "morale" 98').join(), /^scenario.*apply.*1 or more/);
+    assert.match(one('given apply lose morale 1d5  given dice "apply" 0  expect pool "morale" 98').join(), /^dice\.apply\[0\] must be a whole number, 1 or more/);
     assert.deepEqual(one('given apply lose morale 3  expect pool "moral" 98'), ['pool "moral": no such pool (one of: morale, population, integrity)']);
     assert.match(one('given pool "moral" 9  given apply lose morale 3  expect pool "morale" 98').join(), /^refused: pools has an unknown field 'moral'/);
     assert.match(one('given pool "integrity" 101  expect pool "integrity" 101').join(), /^refused: pools.integrity: 101 is above/);
@@ -477,9 +477,9 @@ test('an example in play that cannot be checked is reported as failed, with the 
     for (const what of ['fired', 'not fired']) {
         assert.deepEqual(one(`given apply lose morale 3  expect ${what}`), [`${what}: the keyword has no event rule`]);
         const upkeep = (examples) => `keyword "Slow" { on upkeep.ROUND_END then lose morale 1  ${examples} }`;
-        assert.deepEqual(one(`given apply lose morale 3  expect ${what}`, upkeep), [`${what}: the event rules of the keyword run at upkeep, which no example reaches`]);
+        assert.deepEqual(one(`given apply lose morale 3  expect ${what}`, upkeep), [`${what}: the event rules of the keyword run at upkeep (add: given tick)`]);
         const quick = (examples) => `keyword "Quick" { on ship_change.AFTER when change.is("morale") then lose population 1  ${examples} }`;
-        assert.deepEqual(one(`expect ${what}`, quick), [`${what}: nothing was applied (add: given apply …)`]);
+        assert.deepEqual(one(`expect ${what}`, quick), [`${what}: nothing happened to the ship (add: given apply …)`]);
     }
     assert.deepEqual(one('given apply lose morale 3  expect modify loss("morale") -1'), ['what is given in play is not checked (add: expect event, pool, status, no status, fired or not fired)']);
 });
@@ -498,8 +498,8 @@ test('without a registered status, the absence of one cannot be checked', () => 
 
 test('an example in play runs under the rule system asked for', () => {
     const src = `keyword "Drilled" { on ship_change.AFTER when change.kind == "test" then lose population 1
-        example "e" { given apply require_test "Command" 45 "shaken" on_pass restore morale 1; lose morale 2
-            given pool "morale" 50  given dice "test:Command" 39  expect event restore morale 1  expect event lose morale 2  expect pool "morale" 49 } }`;
+        example "e" { given pool "morale" 50  given apply require_test "Command" 45 "shaken" on_pass restore morale 1; lose morale 2
+            given dice "test:Command" 39  expect event restore morale 1  expect event lose morale 2  expect pool "morale" 49 } }`;
     for (const system of [undefined, 'rt1', 'rt2']) assert.deepEqual(played(src, '', { system }), { e: [] });
     assert.match(played(src, '', { system: 'rt9' }).e.join(), /Unknown system "rt9"/);
 });
@@ -547,5 +547,50 @@ test('what an example in play may say is checked by the grammar', () => {
     bad('expect pool morale 1', /Expected a quoted pool/);
     bad('expect no pool "morale"', /Expected 'finding' or 'status' after 'expect no'/);
     bad('expect not status "Shaken"', /Expected 'fired'/);
-    bad('given pol "morale" 1', /Unknown given 'pol' .*pool, status, apply, dice/);
+    bad('given pol "morale" 1', /Unknown given 'pol' .*pool, status, crew_rating, apply, tick, dice/);
+});
+
+test('given tick lets a round pass, in the written order', () => {
+    const rally = (examples) => `keyword "Rally" { on upkeep.ROUND_START then restore morale 1d5  ${examples} }`;
+    assert.deepEqual(played(rally(`
+        example "fires" { given pool "morale" 50  given tick  given dice "Rally (keyword event 1)" 3  expect fired  expect event restore morale 3  expect pool "morale" 53 }
+        example "before and after" { given pool "morale" 90  given tick  given apply lose morale 10  given tick
+            given dice "Rally (keyword event 1)" 2  given dice "Rally (keyword event 1)" 4
+            expect event restore morale 2  expect event lose morale 10  expect event restore morale 4  expect pool "morale" 86 }
+        example "not fired" { given tick  given apply component named("Rally") becomes damaged  given tick  expect not fired }
+        example "broken first" { given apply component named("Rally") becomes damaged  given tick  expect not fired }
+        example "die left" { given pool "morale" 50  given tick  given dice "Rally (keyword event 1)" 3  given dice "Rally (keyword event 1)" 3  expect fired }
+        example "die of a later step" { given apply lose morale 10  given tick  given dice "Rally (keyword event 1)" 2  expect pool "morale" 92 }
+    `)), {
+        fires: [], 'before and after': [], 'broken first': [], 'die of a later step': [],
+        'not fired': ['not fired: Rally (keyword event 1) fired'],
+        'die left': ['unused forced die: Rally (keyword event 1) (rolled: Rally (keyword event 1))'],
+    });
+    assert.deepEqual(played(STEADY(`
+        example "gone" { given apply apply_status "Shaken" duration 1  given tick  given tick  expect no status "Shaken" }
+        example "still there" { given apply apply_status "Shaken" duration 2  given tick  expect status "Shaken" }
+        example "after the ticks" { given tick  given tick  given apply apply_status "Shaken" duration 1  expect status "Shaken" }
+        example "faces run on" { given apply lose morale 1d10  given tick  given apply lose morale 1d10  given dice "apply" 5  given dice "apply" 7  expect event lose 4  expect event lose 6 }
+        example "no rule" { given tick  expect not fired }`)), {
+        gone: [], 'still there': [], 'after the ticks': [], 'faces run on': [], 'no rule': ['not fired: the keyword has no event rule'],
+    });
+});
+
+test('given tick runs under the limits of a scenario, and what it starts from comes first', () => {
+    const long = STEADY(`example "e" { ${'given tick '.repeat(200)} expect pool "morale" 100 }`);
+    assert.match(played(long).e.join(), /^scenario has 201 steps, the setup included \(at most 200\)$/);
+    for (const [what, clause] of [['pool', 'pool "morale" 5'], ['status', 'status "Shaken"'], ['crew_rating', 'crew_rating 40']]) for (const play of ['tick', 'apply lose morale 1']) {
+        assert.throws(() => parse(STEADY(`example "e" { given ${play} given ${clause} expect pool "morale" 1 }`)), new RegExp(`'given ${what}' is how the ship starts: it goes before every 'given apply' and 'given tick'`));
+    }
+    const bad = `${IN_PLAY}${STEADY('example "e" { given tick  given apply set counter "hist" = 1  expect pool "morale" 1 }')}`;
+    assert.throws(() => runKeywordExamples([bad]), /"hist" is not a registered counter in example "e"/);
+    assert.throws(() => parse(STEADY('example "e" { given tick 2 expect pool "morale" 1 }')), /Expected 'given' or 'expect'/);
+});
+
+test('given crew_rating is the target of a test in an example', () => {
+    const test = (given) => `given ${given}  given apply require_test "Command" 0 "shaken" => apply_status "Shaken" on_pass restore morale 1`;
+    assert.deepEqual(played(STEADY(`
+        example "passed" { given pool "morale" 50 ${test('crew_rating 45')}  given dice "test:Command" 39  expect event restore morale 1  expect no status "Shaken" }
+        example "failed" { ${test('crew_rating 38')}  given dice "test:Command" 39  expect status "Shaken" }`)), { passed: [], failed: [] });
+    assert.throws(() => parse(STEADY('example "e" { given crew_rating "good" expect pool "morale" 1 }')), /Expected a number/);
 });
